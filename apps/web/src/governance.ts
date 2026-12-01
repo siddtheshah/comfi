@@ -141,25 +141,32 @@ export async function fetchGovernance(connection: Connection, programId: string,
   return { pool: { ...decoded, vaultBalanceAtomic: balance, balanceUsdc: formatUsdc(balance) }, proposals, members, withdrawals, receipts, now: BigInt(time), usdcMint }
 }
 function metrics(pool: OnChainPool) { if (!pool.metrics) throw new Error('Governance requires the current pool account layout'); return pool.metrics }
+function governanceVoterCount(m: ReturnType<typeof metrics>) {
+  return m.votingMaturationCycles === 0n && m.votingMemberCount === 0
+    ? m.fundedMemberCount
+    : m.votingMemberCount
+}
 export function requiredVotes(pool: OnChainPool, p: Proposal): number {
   const m = metrics(pool)
   if (!Number.isInteger(p.voteThreshold) || p.voteThreshold < 100 || p.voteThreshold > 10_000) throw new Error('Invalid proposal vote threshold')
   const critical = ['SetSpenderLimit', 'ConfigurationModification', 'EvictMember'].includes(p.action.kind)
   const bps = Math.max(p.voteThreshold, critical ? 6667 : 5001)
-  const base = m.votingMemberCount || m.fundedMemberCount
+  const base = governanceVoterCount(m)
   const count = p.action.kind === 'ClosePool' ? (m.fundedMemberCount || pool.memberCount) : (p.action.kind === 'EvictMember' && p.targetIsVoter) ? base - 1 : base
   return Math.max(1, Math.ceil(Math.max(1, count) * bps / 10_000))
 }
 export function proposalEligibility(pool: OnChainPool, p: Proposal, now: bigint) {
   if (p.pool !== pool.address) throw new Error('Proposal belongs to another pool')
   if (typeof now !== 'bigint' || now < 0n) throw new Error('Invalid chain time')
-  const m = metrics(pool), required = requiredVotes(pool, p), passed = p.yesVotes >= required && p.yesVotes > p.noVotes
+  const m = metrics(pool), required = requiredVotes(pool, p)
+  const hasElectorate = p.action.kind === 'ClosePool' || governanceVoterCount(m) > 0
+  const passed = hasElectorate && p.yesVotes >= required && p.yesVotes > p.noVotes
   const cycleCurrent = pool.testingEnabled || m.isClosing || (!m.rolloverCursor && now < pool.cycleStartedAt + pool.cycleDurationSeconds)
   const allowed = cycleCurrent && (!m.isLocked || p.action.kind === 'ClosePool')
   const pending = p.state === 'Queued' || p.state === 'Open'
   const canFinalize = allowed && pending && (pool.currentCycle > p.deadlineCycle || (p.executionMode === 'threshold_met' && passed))
   const canExecute = allowed && p.state === 'Executable' && pool.currentCycle >= p.executableCycle && now >= p.executableAfter && (!m.isClosing || p.action.kind === 'ClosePool' || p.action.kind === 'EvictMember')
-  const canVote = allowed && !m.isClosing && pending && pool.currentCycle >= p.votingCycle && pool.currentCycle <= p.deadlineCycle
+  const canVote = allowed && !m.isClosing && hasElectorate && pending && pool.currentCycle >= p.votingCycle && pool.currentCycle <= p.deadlineCycle
   const status = pending && pool.currentCycle >= p.votingCycle ? 'Open' : p.state
   return { required, passed, cycleCurrent, canFinalize, canExecute, canVote, status }
 }
@@ -171,7 +178,8 @@ export function votingPower(pool: OnChainPool, member: VotingMember | undefined,
   if (!creating && action.kind === 'EvictMember' && (action.member === member.address || action.member === member.wallet)) return { eligible: false, reason: 'The eviction target cannot vote on this proposal.' }
   if (action.kind === 'ClosePool' && m.fundedMemberCount === 0) return { eligible: member.totalContributions > 0n, reason: member.totalContributions > 0n ? 'Contributor closure vote: 1 vote.' : 'Prior contributions are required.' }
   if (!member.isFunded || member.fundedCycle !== pool.currentCycle || member.depositedTotal < pool.memberObligationAmountAtomic) return { eligible: false, reason: 'You must be funded for the current cycle.' }
-  if ((creating || action.kind !== 'ClosePool') && m.votingMaturationCycles > 0n && m.votingMemberCount > 0 && !member.isMaturedVoter) return { eligible: false, reason: 'Your funded streak has not matured for voting.' }
+  if (action.kind === 'ClosePool') return { eligible: true, reason: 'Funded members can vote for closure.' }
+  if (m.votingMaturationCycles > 0n && !member.isMaturedVoter) return { eligible: false, reason: 'Your funded streak has not matured for voting.' }
   return { eligible: true, reason: '1 member = 1 vote. Streak establishes eligibility, not extra weight.' }
 }
 function u64(value: bigint, signed = false) {

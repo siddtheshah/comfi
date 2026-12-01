@@ -117,6 +117,14 @@ export function isProposalStateActive(state: any): boolean {
   return Boolean(state.queued || state.open)
 }
 
+function governanceVoterCount(pool: any): number {
+  const votingMembers = Number(pool.votingMemberCount ?? pool.voting_member_count ?? 0)
+  const maturationCycles = Number(pool.votingMaturationCycles ?? pool.voting_maturation_cycles ?? 0)
+  return maturationCycles === 0 && votingMembers === 0
+    ? Number(pool.fundedMemberCount ?? pool.funded_member_count ?? 0)
+    : votingMembers
+}
+
 export function calculateRequiredVotes(pool: any, proposal: any): number {
   if (!pool) throw new Error('Pool object required to calculate required votes')
   if (!proposal) throw new Error('Proposal object required to calculate required votes')
@@ -139,11 +147,10 @@ export function calculateRequiredVotes(pool: any, proposal: any): number {
     thresholdBps = Math.max(thresholdBps, 5001)
   }
 
-  const votingMemberCount = Number(pool.votingMemberCount ?? pool.voting_member_count ?? 0)
   const fundedMemberCount = Number(pool.fundedMemberCount ?? pool.funded_member_count ?? 0)
   const memberCount = Number(pool.memberCount ?? pool.member_count ?? 0)
 
-  const baseVotingMembers = votingMemberCount > 0 ? votingMemberCount : fundedMemberCount
+  const baseVotingMembers = governanceVoterCount(pool)
 
   let activeMembers: number
   if (fundedMemberCount === 0 && isClosePoolAction(action)) {
@@ -172,9 +179,10 @@ export function calculateRequiredVotes(pool: any, proposal: any): number {
 
 export function isProposalPassed(pool: any, proposal: any): boolean {
   const required = calculateRequiredVotes(pool, proposal)
+  const hasElectorate = isClosePoolAction(proposal.action) || governanceVoterCount(pool) > 0
   const yesVotes = Number(proposal.yesVotes ?? proposal.yes_votes ?? 0)
   const noVotes = Number(proposal.noVotes ?? proposal.no_votes ?? 0)
-  return yesVotes >= required && yesVotes > noVotes
+  return hasElectorate && yesVotes >= required && yesVotes > noVotes
 }
 
 export function shouldResolveProposal(pool: any, proposal: any, currentCycle: BN): boolean {

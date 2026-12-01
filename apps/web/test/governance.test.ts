@@ -63,7 +63,9 @@ test('vote power handles funding, maturation, eviction, closure and lock rules',
  const s=snapshot(),m=s.members[0],a:ProposalAction={kind:'ApproveWithdrawal',request:proposalAddress}
  assert.equal(votingPower(s.pool,m,a).eligible,true);m.isPaused=true;assert.equal(votingPower(s.pool,m,a).eligible,true)
  m.isMaturedVoter=false;assert.equal(votingPower(s.pool,m,a).eligible,false);assert.equal(votingPower(s.pool,m,{kind:'ClosePool'}).eligible,true)
- s.pool.metrics!.votingMemberCount=0;assert.equal(votingPower(s.pool,m,a).eligible,true)
+ s.pool.metrics!.votingMemberCount=0;assert.equal(votingPower(s.pool,m,a).eligible,false)
+ assert.equal(votingPower(s.pool,m,{kind:'ClosePool'}).eligible,true)
+ assert.equal(votingPower(s.pool,m,{kind:'ClosePool'},true).eligible,true)
  assert.equal(votingPower(s.pool,m,{kind:'EvictMember',member:memberAddress}).eligible,false)
  m.fundedCycle=8n;assert.equal(votingPower(s.pool,m,a).eligible,false)
  s.pool.metrics!.fundedMemberCount=0;assert.equal(votingPower(s.pool,m,{kind:'ClosePool'}).eligible,true)
@@ -71,6 +73,24 @@ test('vote power handles funding, maturation, eviction, closure and lock rules',
  m.fundedCycle=9n;s.pool.metrics!.isLocked=true;assert.equal(votingPower(s.pool,m,a).eligible,false)
  m.status='Leaving';assert.equal(votingPower(s.pool,m,{kind:'ClosePool'}).eligible,false)
  assert.equal(votingPower(s.pool,undefined,a).eligible,false)
+})
+test('an empty mature electorate cannot finalize a regular proposal by threshold', () => {
+ const s = snapshot(), p = s.proposals[0]
+ s.pool.metrics!.votingMemberCount = 0
+ p.action = { kind: 'ApproveWithdrawal', request: proposalAddress }
+ p.executionMode = 'threshold_met'
+ assert.equal(proposalEligibility(s.pool, p, s.now).passed, false)
+ assert.equal(proposalEligibility(s.pool, p, s.now).canFinalize, false)
+ assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'finalize', proposal: p }), /cannot be finalized/)
+
+ p.action = { kind: 'ClosePool' }
+ assert.equal(requiredVotes(s.pool, p), 2)
+ assert.equal(proposalEligibility(s.pool, p, s.now).passed, true)
+ s.pool.metrics!.votingMemberCount = 1
+ s.members[0].isMaturedVoter = false
+ assert.equal(requiredVotes(s.pool, p), 2)
+ assert.equal(votingPower(s.pool, s.members[0], p.action).eligible, true)
+ assert.equal(votingPower(s.pool, s.members[0], p.action, true).eligible, true)
 })
 test('overdue cycle and rollover block governance outside testing mode',()=>{
  const s=snapshot(),p=s.proposals[0];s.pool.testingEnabled=false;s.pool.cycleStartedAt=s.now-60n;s.pool.cycleDurationSeconds=60n

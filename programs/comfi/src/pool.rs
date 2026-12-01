@@ -842,6 +842,14 @@ impl Pool {
         current_bps >= (self.min_quorum_bps as u64)
     }
 
+    fn governance_voter_count(&self) -> u32 {
+        if self.voting_maturation_cycles == 0 && self.voting_member_count == 0 {
+            self.funded_member_count
+        } else {
+            self.voting_member_count
+        }
+    }
+
     pub fn ensure_not_locked(&self) -> Result<()> {
         require!(!self.is_locked, ComfiError::PoolLocked);
         Ok(())
@@ -1066,6 +1074,25 @@ impl Member {
             && self.deposited_total >= pool.member_obligation_amount
     }
 
+    fn meets_voting_maturation(&self, pool: &Pool) -> bool {
+        pool.voting_maturation_cycles == 0 || self.is_matured_voter
+    }
+
+    fn ensure_governance_eligibility(&self, pool: &Pool, action: ProposalAction) -> Result<()> {
+        // Closure uses the funded electorate, with contributor recovery when nobody is funded.
+        let closing = action == ProposalAction::ClosePool;
+        if closing && pool.funded_member_count == 0 {
+            require!(self.total_contributions > 0, ComfiError::Unauthorized);
+            return Ok(());
+        }
+        require!(self.is_funded_for_pool(pool), ComfiError::MemberNotFunded);
+        require!(
+            closing || self.meets_voting_maturation(pool),
+            ComfiError::MemberNotMatured
+        );
+        Ok(())
+    }
+
     pub fn non_conferred_amount(&self) -> u64 {
         if !self.is_funded && self.funded_cycle == 0 {
             self.total_contributions
@@ -1214,11 +1241,7 @@ impl Proposal {
             threshold_bps = threshold_bps.max(5001);
         }
 
-        let base_voting_members = if pool.voting_member_count > 0 {
-            pool.voting_member_count as u64
-        } else {
-            pool.funded_member_count as u64
-        };
+        let base_voting_members = u64::from(pool.governance_voter_count());
 
         let active_members = if pool.funded_member_count == 0 && self.action == ProposalAction::ClosePool {
             (pool.member_count as u64).max(1)
@@ -1269,7 +1292,9 @@ impl Proposal {
 
     pub fn is_passed_for_pool(&self, pool: &Pool) -> Result<bool> {
         let required = self.required_votes_for_pool(pool)?;
-        Ok(self.yes_votes >= required && self.yes_votes > self.no_votes)
+        let has_electorate =
+            self.action == ProposalAction::ClosePool || pool.governance_voter_count() > 0;
+        Ok(has_electorate && self.yes_votes >= required && self.yes_votes > self.no_votes)
     }
 }
 
@@ -2184,12 +2209,7 @@ pub fn validate_eviction_target(
     require_keys_eq!(target_member.pool, pool_key, ComfiError::Unauthorized);
     require!(target_member.status == MemberStatus::Active, ComfiError::MemberNotActive);
 
-    let is_voter = if pool.voting_member_count > 0 {
-        target_member.is_funded_for_pool(pool) && target_member.is_matured_voter
-    } else {
-        target_member.is_funded_for_pool(pool)
-    };
-    Ok(is_voter)
+    Ok(target_member.is_funded_for_pool(pool) && target_member.meets_voting_maturation(pool))
 }
 
 pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> Result<()> {
@@ -2235,23 +2255,9 @@ pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> 
             ComfiError::MemberCapReached
         );
     }
-    if ctx.accounts.pool.funded_member_count == 0 && action == ProposalAction::ClosePool {
-        require!(
-            ctx.accounts.proposer.total_contributions > 0,
-            ComfiError::Unauthorized
-        );
-    } else {
-        require!(
-            ctx.accounts.proposer.is_funded_for_pool(&ctx.accounts.pool),
-            ComfiError::MemberNotFunded
-        );
-        if ctx.accounts.pool.voting_maturation_cycles > 0 && ctx.accounts.pool.voting_member_count > 0 {
-            require!(
-                ctx.accounts.proposer.is_matured_voter,
-                ComfiError::MemberNotMatured
-            );
-        }
-    }
+    ctx.accounts
+        .proposer
+        .ensure_governance_eligibility(&ctx.accounts.pool, action)?;
     let deadline_cycles = ctx.accounts.pool.get_proposal_deadline_cycles(&action);
     require!(deadline_cycles > 0, ComfiError::InvalidProposalDeadline);
     if let ProposalAction::ConfigurationModification {
@@ -2334,28 +2340,7 @@ pub fn vote(ctx: Context<Vote>, approve: bool) -> Result<()> {
             ComfiError::TargetCannotVoteOnEviction
         );
     }
-    if pool.funded_member_count == 0 && proposal.action == ProposalAction::ClosePool {
-        require!(
-            voter.total_contributions > 0,
-            ComfiError::Unauthorized
-        );
-    } else if proposal.action == ProposalAction::ClosePool {
-        require!(
-            voter.is_funded_for_pool(pool),
-            ComfiError::MemberNotFunded
-        );
-    } else {
-        require!(
-            voter.is_funded_for_pool(pool),
-            ComfiError::MemberNotFunded
-        );
-        if pool.voting_maturation_cycles > 0 && pool.voting_member_count > 0 {
-            require!(
-                voter.is_matured_voter,
-                ComfiError::MemberNotMatured
-            );
-        }
-    }
+    voter.ensure_governance_eligibility(pool, proposal.action)?;
     require!(
         proposal.state == ProposalState::Queued || proposal.state == ProposalState::Open,
         ComfiError::ProposalNotOpen
@@ -8830,6 +8815,101 @@ mod tests {
     }
 
     #[test]
+    fn immature_funded_members_can_only_govern_closure() {
+        let mut pool = create_test_pool();
+        pool.member_count = 3;
+        pool.funded_member_count = 2;
+        pool.min_quorum_members = 1;
+        pool.min_quorum_bps = 5001;
+        pool.voting_maturation_cycles = 2;
+        let data = create_test_member_data(
+            pool.global,
+            Pubkey::new_unique(),
+            None,
+            MemberStatus::Active,
+            pool.member_obligation_amount,
+            true,
+        );
+        let mut member = Member::try_deserialize(&mut &data[..]).unwrap();
+        member.is_matured_voter = false;
+        let withdrawal = ProposalAction::ApproveWithdrawal {
+            request: Pubkey::new_unique(),
+        };
+        assert!(pool.is_quorum_satisfied());
+        assert_eq!(
+            member.ensure_governance_eligibility(&pool, withdrawal).unwrap_err(),
+            ComfiError::MemberNotMatured.into()
+        );
+        assert!(member.ensure_governance_eligibility(&pool, ProposalAction::ClosePool).is_ok());
+
+        let mut proposal = Proposal {
+            pool: pool.global,
+            id: 1,
+            proposer: Pubkey::new_unique(),
+            action: withdrawal,
+            yes_votes: 1,
+            no_votes: 0,
+            voting_cycle: 0,
+            deadline_cycle: 0,
+            executable_cycle: 0,
+            deadline: 0,
+            executable_after: 0,
+            state: ProposalState::Open,
+            bump: 255,
+            execution_mode: ExecutionMode::ThresholdMet,
+            vote_threshold: 5001,
+            target_is_voter: false,
+        };
+        assert!(!proposal.is_passed_for_pool(&pool).unwrap());
+        proposal.action = ProposalAction::ClosePool;
+        assert_eq!(proposal.required_votes_for_pool(&pool).unwrap(), 2);
+        assert!(!proposal.is_passed_for_pool(&pool).unwrap());
+        proposal.yes_votes = 2;
+        assert!(proposal.is_passed_for_pool(&pool).unwrap());
+
+        // One mature voter and two immature funded members can meet the funded closure majority.
+        pool.funded_member_count = 3;
+        pool.voting_member_count = 1;
+        assert_eq!(proposal.required_votes_for_pool(&pool).unwrap(), 2);
+        assert!(member.ensure_governance_eligibility(&pool, ProposalAction::ClosePool).is_ok());
+        assert!(proposal.is_passed_for_pool(&pool).unwrap());
+        assert_eq!(
+            member.ensure_governance_eligibility(&pool, withdrawal).unwrap_err(),
+            ComfiError::MemberNotMatured.into()
+        );
+
+        pool.voting_member_count = 0;
+        pool.funded_member_count = 0;
+        member.is_funded = false;
+        assert!(member.ensure_governance_eligibility(&pool, ProposalAction::ClosePool).is_ok());
+        member.total_contributions = 0;
+        assert_eq!(
+            member.ensure_governance_eligibility(&pool, ProposalAction::ClosePool).unwrap_err(),
+            ComfiError::Unauthorized.into()
+        );
+    }
+
+    #[test]
+    fn funded_pool_founder_remains_eligible_at_creation() {
+        let mut pool = create_test_pool();
+        pool.voting_maturation_cycles = 2;
+        pool.voting_member_count = 1;
+        let data = create_test_member_data(
+            pool.global,
+            pool.creator,
+            None,
+            MemberStatus::Active,
+            pool.member_obligation_amount,
+            true,
+        );
+        let mut founder = Member::try_deserialize(&mut &data[..]).unwrap();
+        founder.role = MemberRole::Admin;
+        founder.funded_cycle_streak = pool.voting_maturation_cycles;
+        let action = ProposalAction::ApproveWithdrawal { request: Pubkey::new_unique() };
+        assert!(founder.ensure_governance_eligibility(&pool, action).is_ok());
+    }
+
+    #[test]
     fn test_voting_maturation_schedule_anti_flash_join() {
         let mut pool = create_test_pool();
         pool.voting_maturation_cycles = 2;
@@ -11440,7 +11520,7 @@ mod tests {
         ).unwrap();
         assert!(!is_voter);
 
-        // 13. When voting_member_count == 0, funded member counts as target_is_voter = true
+        // 13. An empty mature electorate does not turn an immature target into a voter.
         pool.voting_member_count = 0;
         let is_voter_no_mature = pool_handlers::validate_eviction_target(
             pool_key,
@@ -11450,7 +11530,7 @@ mod tests {
             target_key,
             &[ai_immature],
         ).unwrap();
-        assert!(is_voter_no_mature);
+        assert!(!is_voter_no_mature);
     }
 
     #[test]

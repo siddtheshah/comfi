@@ -14,7 +14,6 @@ This tracker contains **open findings only**. The November 30, 2026 review used 
 |---|---|---|---|
 | COMFI-AUD-01 | High | Ending-cycle votes still use the next cycle’s electorate | Current rollover and threshold code trace |
 | COMFI-AUD-03 | High | Junior closure refunds can still depend on claim order | Current spend and settlement code trace |
-| COMFI-AUD-05 | High | Zero mature voters disables the voting maturation requirement | Eligibility/threshold trace |
 | COMFI-AUD-08 | High | Keeper and console can omit threshold-met proposals during rollover | Current client and rollover code trace |
 | COMFI-SEC-03 | Medium | Cycle-zero creator capital can still be reclassified as non-conferred | Native program-helper reproduction; impact conditions below |
 | COMFI-AUD-09 | Medium | Partial creator deposits are omitted from consumable surplus | Native helper reproduction using initialization/deposit accounting |
@@ -43,16 +42,6 @@ Commit `457f40e` attributes proposal-approved withdrawals to the funded group an
 **Remaining case:** Spending under a cycle cap is still attributed entirely to the requester. If that spend exceeds their lifetime conferred contribution, their junior claim floors at zero and the other members' claims can add up to more than the capital available for junior refunds. Each payout is capped by what remains in the vault after reserving senior liabilities, so junior claimants can receive different amounts depending on claim order.
 
 **Required fix/check:** Reconcile the denominator with aggregate junior claims, or constrain spends to prevent the mismatch. Test personal spends above the requester's contribution, unequal junior claims, and claim permutations through actual token transfers.
-
-### COMFI-AUD-05 — A zero-sized mature electorate grants immature members governance rights
-
-**Locations:** [proposal eligibility](programs/comfi/src/pool.rs#L2076), [vote eligibility](programs/comfi/src/pool.rs#L2179), [threshold fallback](programs/comfi/src/pool.rs#L1188).
-
-Both maturation checks are conditional on `pool.voting_member_count > 0`. When the count is zero, all currently funded members can propose/vote immediately, and threshold calculation falls back to `funded_member_count`.
-
-**Trigger:** Existing mature voters stop funding while a sufficient cohort of admitted newcomers funds for its first cycle. For example, two newly funded members in a three-member pool satisfy the default funding quorum but have zero mature voters. Despite `voting_maturation_cycles == 2`, they can vote on queued proposals and create new governance proposals. The founder's explicit initialization exception does not require this general fallback.
-
-**Required fix/check:** Enforce individual maturation regardless of the aggregate count. Keep any bootstrap exception explicit and limited; retain a deliberate recovery/closure path when no eligible electorate remains. Test zero mature voters with a healthy funding quorum, and a sole eligible founder separately.
 
 ### COMFI-AUD-08 — Rollover clients can omit threshold-met proposals
 

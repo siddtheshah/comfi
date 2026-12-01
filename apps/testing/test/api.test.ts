@@ -560,6 +560,17 @@ test('calculateRequiredVotes scales with electorate, cycles, and elevated thresh
   assert.equal(calculateRequiredVotes(poolUnfunded, closeProp), 3)
 })
 
+test('a funded cohort still maturing cannot pass a regular proposal', () => {
+  const pool = { votingMaturationCycles: new BN(2), votingMemberCount: 0, fundedMemberCount: 2, memberCount: 3 }
+  const proposal = { action: { approveWithdrawal: {} }, voteThreshold: 5001, yesVotes: 2, noVotes: 0 }
+  assert.equal(isProposalPassed(pool, proposal), false)
+  assert.equal(isProposalPassed({ ...pool, votingMaturationCycles: new BN(0) }, proposal), true)
+
+  const closure = { ...proposal, action: { closePool: {} } }
+  assert.equal(isProposalPassed(pool, closure), true)
+  assert.equal(calculateRequiredVotes({ ...pool, votingMemberCount: 1 }, closure), 2)
+})
+
 test('Early threshold resolution resolves proposals before deadline in threshold_met mode', () => {
   const pool = {
     votingMemberCount: 3,
