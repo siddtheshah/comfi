@@ -110,7 +110,7 @@
 - [x] [Completed: Subagent-aud08] COMFI-AUD-08: Align final-chunk proposal selection with the on-chain rollover rules.
 - [x] [Completed: Subagent-AUD-14] COMFI-AUD-14: Pre-funding a candidate member PDA blocks admission
 - [x] [Completed: Subagent-aud05] COMFI-AUD-05: Enforce voting maturation when the mature electorate is empty.
-- [ ] [Claimed: Subagent-principal | Deadline: 2026-12-01T07:47:00Z] COMFI-SEC-03: Keep previously conferred capital out of senior claims.
+- [x] [Completed: Subagent-principal] COMFI-SEC-03: Keep previously conferred capital out of senior claims.
 - [x] [Completed: Subagent-principal] COMFI-AUD-09: Include partial creator deposits in consumable surplus.
 - [ ] [Claimed: Subagent-aud11 | Deadline: 2026-12-01T07:47:00Z] COMFI-AUD-11: Require eligible active membership for sponsored alias changes.
 - [x] [Completed: Subagent-aud12] COMFI-AUD-12: Preserve invalid stored wallet keys and surface recovery.

@@ -14,7 +14,6 @@ This tracker contains **open findings only**. The November 30, 2026 review used 
 |---|---|---|---|
 | COMFI-AUD-01 | High | Ending-cycle votes still use the next cycle’s electorate | Current rollover and threshold code trace |
 | COMFI-AUD-03 | High | Junior closure refunds can still depend on claim order | Current spend and settlement code trace |
-| COMFI-SEC-03 | Medium | Cycle-zero creator capital can still be reclassified as non-conferred | Native program-helper reproduction; impact conditions below |
 | COMFI-AUD-10 | Medium | Sponsor service has no working on-chain quote format/signing adapter | Wire-format comparison |
 | COMFI-AUD-11 | Medium | Sponsored alias changes bypass inactive-member restrictions | Direct/sponsored handler comparison |
 | COMFI-AUD-13 | Medium | Wallet reports arbitrary SPL-token balances as USDC | Executed wallet/RPC reproduction |
@@ -40,18 +39,6 @@ Commit `457f40e` attributes proposal-approved withdrawals to the funded group an
 **Remaining case:** Spending under a cycle cap is still attributed entirely to the requester. If that spend exceeds their lifetime conferred contribution, their junior claim floors at zero and the other members' claims can add up to more than the capital available for junior refunds. Each payout is capped by what remains in the vault after reserving senior liabilities, so junior claimants can receive different amounts depending on claim order.
 
 **Required fix/check:** Reconcile the denominator with aggregate junior claims, or constrain spends to prevent the mismatch. Test personal spends above the requester's contribution, unequal junior claims, and claim permutations through actual token transfers.
-
-### COMFI-SEC-03 — `funded_cycle == 0` still confuses previously conferred capital with unfunded deposits
-
-**Locations:** [`non_conferred_amount`](programs/comfi/src/pool.rs#L1064), [creator initialization](programs/comfi/src/deployer.rs#L195), [`process_cycle_members`](programs/comfi/src/pool.rs#L1793), [`leave_pool`](programs/comfi/src/pool.rs#L2629).
-
-The former ghost-unfunded finding is narrower but not fully resolved. A creator funded at cycle 0 also has `funded_cycle == 0`. After their first unfunded/paused rollover, `non_conferred_amount()` returns **all lifetime contributions**, including capital already conferred in cycle 0; this is the same sentinel used for never-funded members.
-
-**Native reproduction:** Initialize a cycle-zero creator with 100 conferred units and no surplus, then process the first unfunded rollover. The member reports a 100-unit senior claim while `pool.total_non_conferred_capital == 0`. Both leave and closure use this classification, and senior refunds do not deduct prior benefits.
-
-**Impact qualification:** Current default gated admission and cycle delays constrain obtaining other members' deposits before that first rollover; this reproduction alone does not establish an unconditional drain of a default multi-member pool. It does establish inconsistent senior accounting, possible refund lockout after fees/spending, and an over-prioritized claim in pools whose admission/history permits other capital to be present.
-
-**Required fix/check:** Track actual never-conferred principal explicitly; do not infer it from funded status or a valid cycle number. Test the cycle-zero creator after funding loss, pause, sponsored charges, deposits, leave, eviction, and closure.
 
 ### COMFI-AUD-10 — Sponsor quotes cannot currently be consumed by the program
 

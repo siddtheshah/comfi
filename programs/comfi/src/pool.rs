@@ -1036,6 +1036,7 @@ pub struct Member {
     pub allowance_cycle: u64,
     pub action_allowance_used: u64,
     pub bump: u8,
+    /// Outstanding principal that has not been conferred into the pool.
     pub surplus_amount: u64,
     pub total_withdrawn: u64,
     pub closure_claimed: bool,
@@ -1094,11 +1095,7 @@ impl Member {
     }
 
     pub fn non_conferred_amount(&self) -> u64 {
-        if !self.is_funded && self.funded_cycle == 0 {
-            self.total_contributions
-        } else {
-            self.surplus_amount
-        }
+        self.surplus_amount
     }
 
     pub fn conferred_contribution(&self) -> u64 {
@@ -2841,7 +2838,7 @@ pub fn leave_pool(ctx: Context<LeavePool>) -> Result<()> {
     member.sync_surplus(pool);
     member.sync_benefit(pool)?;
 
-    // 100% refund of non-conferred capital (surplus for funded, total deposit for unfunded)
+    // Refund only the outstanding non-conferred principal.
     let refundable = member.non_conferred_amount();
     if refundable > 0 {
         transfer_from_vault_to_member(
@@ -5174,7 +5171,7 @@ mod tests {
             role: MemberRole::Member,
             is_funded: false,
             deposited_total: 20,
-            surplus_amount: 0,
+            surplus_amount: 20,
             total_withdrawn: 0,
             closure_claimed: false,
             last_benefit_index: 0,
@@ -5386,7 +5383,7 @@ mod tests {
             role: MemberRole::Member,
             is_funded: false,
             deposited_total: 40, // Unfunded 40 non-conferred
-            surplus_amount: 0,
+            surplus_amount: 40,
             total_withdrawn: 0,
             closure_claimed: false,
             last_benefit_index: 0,
@@ -10119,15 +10116,15 @@ mod tests {
 
         let m1 = Member {
             pool: pool.global,
-            wallet: Pubkey::new_unique(),
-            role: MemberRole::Member,
+            wallet: pool.creator,
+            role: MemberRole::Admin,
             is_funded: true,
             deposited_total: 50,
             surplus_amount: 0,
             total_withdrawn: 0,
             closure_claimed: false,
             last_benefit_index: 0,
-            cumulative_benefit_received: 0,
+            cumulative_benefit_received: 15, // Earlier sponsored action.
             total_contributions: 50,
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
@@ -10152,7 +10149,7 @@ mod tests {
         pool.head_member = Some(m1_key);
         pool.member_count = 1;
 
-        pool.cumulative_benefit_per_member = 50 * BENEFIT_SCALE;
+        pool.cumulative_benefit_per_member = 35 * BENEFIT_SCALE;
 
         pool.current_cycle = 1;
         let mut l1 = 1_000_000;
@@ -10166,7 +10163,9 @@ mod tests {
         assert!(!m1_after.is_funded);
         assert_eq!(m1_after.surplus_cycle, 1);
         assert_eq!(m1_after.cumulative_benefit_received, 50);
-        assert_eq!(m1_after.last_benefit_index, 50 * BENEFIT_SCALE);
+        assert_eq!(m1_after.last_benefit_index, 35 * BENEFIT_SCALE);
+        assert_eq!(m1_after.non_conferred_amount(), 0);
+        assert_eq!(m1_after.conferred_contribution(), 50);
 
         m1_after.sync_benefit(&pool).unwrap();
         assert_eq!(m1_after.cumulative_benefit_received, 50);
