@@ -31,7 +31,7 @@ cleanup() {
     kill "$VALIDATOR_PID"
     wait "$VALIDATOR_PID" || true
   fi
-  rm -f "$TEMP_DIR/payer.json"
+  rm -f "$TEMP_DIR/payer.json" "$TEMP_DIR/state/administrator.json"
   if (( result != 0 )); then
     echo "UserAccount test failed; validator log: $TEMP_DIR/validator.log" >&2
   else
@@ -82,6 +82,9 @@ solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program deploy --use-rp
 solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program show "$PROGRAM_ID"
 if [[ "$MODE" == pool || "$MODE" == pool-ui ]]; then
   export COMFI_LOCALNET_STATE_DIR="$TEMP_DIR/state"
+  # GlobalConfig initialization requires the ComFi upgrade authority.
+  mkdir -m 0700 "$COMFI_LOCALNET_STATE_DIR"
+  install -m 0600 "$TEMP_DIR/payer.json" "$COMFI_LOCALNET_STATE_DIR/administrator.json"
   solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program deploy --use-rpc --program-id target/deploy/comfi-keypair.json target/deploy/comfi.so
   solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program show 3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP
   node scripts/create-test-pool.mjs --rpc-url="$RPC_URL" --operation=initialize

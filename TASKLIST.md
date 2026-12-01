@@ -91,7 +91,7 @@
 - [ ] Filter displayed balances by the deployment USDC mint.
 - [ ] Preserve stored wallet identity on corruption.
 - [x] Add a live account-to-pool deployment test with real RPC and wallet signing (`npm run test:e2e:pool-setup`).
-- [ ] Align the upgrade authority used by localnet deployment scripts with the administrator used to initialize GlobalConfig, then rerun the live account-to-pool test.
+- [x] Align the upgrade authority used by localnet deployment scripts with the administrator used to initialize GlobalConfig, then rerun the live account-to-pool test.
 
 ## 8. Backend Audit
 - [x] [Completed: Codex-Backend-Audit] Audit current ComFi and UserAccount setup on next-release; leave verified findings in ISSUES.md and clear resolved issues.
