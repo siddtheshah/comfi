@@ -113,3 +113,4 @@
 - [ ] [Claimed: Subagent-principal | Deadline: 2026-12-01T07:47:00Z] COMFI-SEC-03: Keep previously conferred capital out of senior claims.
 - [ ] [Claimed: Subagent-principal | Deadline: 2026-12-01T07:47:00Z] COMFI-AUD-09: Include partial creator deposits in consumable surplus.
 - [ ] [Claimed: Subagent-aud11 | Deadline: 2026-12-01T07:47:00Z] COMFI-AUD-11: Require eligible active membership for sponsored alias changes.
+- [ ] [Claimed: Subagent-aud12 | Deadline: 2026-12-01T07:47:00Z] COMFI-AUD-12: Preserve invalid stored wallet keys and surface recovery.
