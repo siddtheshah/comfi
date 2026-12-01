@@ -31,13 +31,11 @@ Commit `a376440` scales vote weight and the denominator by proposal duration. Th
 
 ### COMFI-AUD-03 — Junior closure refunds can still depend on claim order
 
-**Locations:** [`spend`](programs/comfi/src/pool.rs#L2571), [`enter_closure`](programs/comfi/src/pool.rs#L923), [`claim_closure_refund`](programs/comfi/src/pool.rs#L2712).
+Proposal-approved withdrawals now attribute benefit to all funded members. Capped withdrawals attribute benefit to the other funded members and preserve the spender's prior accrual. Closure snapshots the vault before either refund path pays out and reserves unpaid eviction escrow once as part of non-conferred capital.
 
-Commit `457f40e` attributes proposal-approved withdrawals to the funded group and reserves outstanding senior and escrow liabilities before paying a junior claimant. The closure denominator still uses remaining conferred capital, which can differ from the sum of outstanding junior claims.
+**Remaining case.** Closure uses remaining conferred capital as its denominator. That amount can be smaller than the sum of outstanding junior claims when allocated benefits exceed an individual member's conferred principal or leave rounding differences. Each payout is capped at the remaining junior balance, so later claimants can receive less.
 
-**Remaining case:** Spending under a cycle cap is still attributed entirely to the requester. If that spend exceeds their lifetime conferred contribution, their junior claim floors at zero and the other members' claims can add up to more than the capital available for junior refunds. Each payout is capped by what remains in the vault after reserving senior liabilities, so junior claimants can receive different amounts depending on claim order.
-
-**Required fix/check:** Reconcile the denominator with aggregate junior claims, or constrain spends to prevent the mismatch. Test personal spends above the requester's contribution, unequal junior claims, and claim permutations through actual token transfers.
+**Required fix.** Establish a denominator from all outstanding junior claims, including eligible members who have left the linked list. Verify unequal claims and payout permutations against actual token transfers.
 
 ### COMFI-AUD-10 — Sponsor quotes cannot currently be consumed by the program
 

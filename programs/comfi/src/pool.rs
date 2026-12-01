@@ -935,6 +935,17 @@ impl Pool {
         self.closing_conferred_pool_capital = self.total_conferred_capital;
     }
 
+    fn snapshot_closure_vault(&mut self, vault_balance: u64) {
+        if !self.has_snapshotted_closure {
+            if self.closing_non_conferred_basis == 0 && self.closing_conferred_pool_capital == 0 {
+                self.closing_non_conferred_basis = self.total_non_conferred_capital;
+                self.closing_conferred_pool_capital = self.total_conferred_capital;
+            }
+            self.closing_vault_basis = vault_balance;
+            self.has_snapshotted_closure = true;
+        }
+    }
+
     pub fn get_proposal_deadline_cycles(&self, action: &ProposalAction) -> u64 {
         match action {
             ProposalAction::SetSpenderLimit { .. } => self.spender_limit_deadline_cycles,
@@ -2465,6 +2476,7 @@ pub fn finalize_proposal(ctx: Context<FinalizeProposal>) -> Result<()> {
 
 pub fn execute_close_pool(ctx: Context<ExecuteClosePool>) -> Result<()> {
     let pool = &mut ctx.accounts.pool;
+    pool.ensure_not_closing()?;
     pool.ensure_cycle_current()?;
     let proposal = &mut ctx.accounts.proposal;
     assert_executable(proposal, pool)?;
@@ -2474,8 +2486,7 @@ pub fn execute_close_pool(ctx: Context<ExecuteClosePool>) -> Result<()> {
     }
     pool.enter_closure();
     if let Some(vault) = &ctx.accounts.vault {
-        pool.closing_vault_basis = vault.amount;
-        pool.has_snapshotted_closure = true;
+        pool.snapshot_closure_vault(vault.amount);
     }
     proposal.state = ProposalState::Executed;
     Ok(())
@@ -2583,6 +2594,45 @@ pub fn execute_configuration_modification(
 }
 
 
+pub(super) fn record_spend_benefit(
+    pool: &mut Pool,
+    requester: &mut Member,
+    amount: u64,
+    requires_proposal: bool,
+) -> Result<()> {
+    require!(pool.funded_member_count > 0, ComfiError::MemberNotFunded);
+    let exempt_requester = !requires_proposal;
+    let beneficiaries = pool.funded_member_count - u32::from(exempt_requester);
+    let benefit_delta = if beneficiaries == 0 {
+        0
+    } else {
+        u128::from(amount) * BENEFIT_SCALE / u128::from(beneficiaries)
+    };
+
+    pool.cumulative_benefit_per_member = pool
+        .cumulative_benefit_per_member
+        .checked_add(benefit_delta)
+        .ok_or(ComfiError::MathOverflow)?;
+    if exempt_requester {
+        // Skip only this spend's share, preserving any unsettled benefit from other spends.
+        requester.last_benefit_index = requester
+            .last_benefit_index
+            .checked_add(benefit_delta)
+            .ok_or(ComfiError::MathOverflow)?;
+    }
+    requester.sync_benefit(pool)?;
+
+    requester.total_withdrawn = requester
+        .total_withdrawn
+        .checked_add(amount)
+        .ok_or(ComfiError::MathOverflow)?;
+    pool.total_conferred_capital = pool
+        .total_conferred_capital
+        .checked_sub(amount)
+        .ok_or(ComfiError::MathOverflow)?;
+    Ok(())
+}
+
 pub fn spend(ctx: Context<Spend>) -> Result<()> {
     let request = &mut ctx.accounts.request;
     require!(!ctx.accounts.pool.is_closing, ComfiError::PoolIsClosing);
@@ -2684,44 +2734,40 @@ pub fn spend(ctx: Context<Spend>) -> Result<()> {
     );
     token::transfer(cpi, request.amount)?;
 
-    let requester = &mut ctx.accounts.requester_member;
-    requester.total_withdrawn = requester
-        .total_withdrawn
-        .checked_add(request.amount)
-        .ok_or(ComfiError::MathOverflow)?;
-
-    if !request.requires_proposal {
-        // Unvoted personal withdrawal directly to requester wallet: attribute 100% directly to requester
-        requester.cumulative_benefit_received = requester
-            .cumulative_benefit_received
-            .checked_add(request.amount)
-            .ok_or(ComfiError::MathOverflow)?;
-    } else {
-        // Authorized withdrawal approved by governance: attribute to group benefit
-        require!(
-            ctx.accounts.pool.funded_member_count > 0,
-            ComfiError::MemberNotFunded
-        );
-        let active_funded_members = ctx.accounts.pool.funded_member_count as u128;
-        let benefit_delta = (request.amount as u128)
-            .checked_mul(BENEFIT_SCALE)
-            .ok_or(ComfiError::MathOverflow)?
-            .checked_div(active_funded_members)
-            .ok_or(ComfiError::MathOverflow)?;
-        ctx.accounts.pool.cumulative_benefit_per_member = ctx.accounts.pool
-            .cumulative_benefit_per_member
-            .checked_add(benefit_delta)
-            .ok_or(ComfiError::MathOverflow)?;
-
-        requester.sync_benefit(&ctx.accounts.pool)?;
-    }
-    ctx.accounts.pool.total_conferred_capital = ctx.accounts.pool
-        .total_conferred_capital
-        .checked_sub(request.amount)
-        .ok_or(ComfiError::MathOverflow)?;
+    record_spend_benefit(
+        &mut ctx.accounts.pool,
+        &mut ctx.accounts.requester_member,
+        request.amount,
+        request.requires_proposal,
+    )?;
 
     request.status = WithdrawalStatus::Spent;
     Ok(())
+}
+
+pub(super) fn closure_conferred_refund(
+    pool: &Pool,
+    net_conferred_share: u64,
+    vault_balance: u64,
+    non_conferred_refund: u64,
+) -> u64 {
+    let closing_vault_for_conferred = pool
+        .closing_vault_basis
+        .saturating_sub(pool.closing_non_conferred_basis);
+    if pool.closing_conferred_pool_capital == 0 || closing_vault_for_conferred == 0 {
+        return 0;
+    }
+
+    // Non-conferred capital already includes unpaid eviction escrow.
+    let vault_for_junior = vault_balance
+        .saturating_sub(pool.total_non_conferred_capital.max(non_conferred_refund));
+    let capped_share = if closing_vault_for_conferred < pool.closing_conferred_pool_capital {
+        (u128::from(net_conferred_share) * u128::from(closing_vault_for_conferred)
+            / u128::from(pool.closing_conferred_pool_capital)) as u64
+    } else {
+        net_conferred_share
+    };
+    capped_share.min(vault_for_junior)
 }
 
 pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
@@ -2746,15 +2792,7 @@ pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
     // Sync any accrued delegated spend benefit from pool
     member.sync_benefit(pool)?;
 
-    // Snapshot pro-rata basis on the initial closure claim
-    if !pool.has_snapshotted_closure {
-        pool.closing_vault_basis = ctx.accounts.vault.amount;
-        if pool.closing_non_conferred_basis == 0 && pool.closing_conferred_pool_capital == 0 {
-            pool.closing_non_conferred_basis = pool.total_non_conferred_capital;
-            pool.closing_conferred_pool_capital = pool.total_conferred_capital;
-        }
-        pool.has_snapshotted_closure = true;
-    }
+    pool.snapshot_closure_vault(ctx.accounts.vault.amount);
 
     // 1. Priority 1: Non-conferred capital (unfunded deposits + surplus)
     let non_conferred_share = member.non_conferred_amount();
@@ -2775,32 +2813,12 @@ pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
     let conferred_contribution = member.conferred_contribution();
     let net_conferred_share = conferred_contribution.saturating_sub(member.cumulative_benefit_received);
 
-    let remaining_senior_liabilities = pool
-        .total_non_conferred_capital
-        .saturating_sub(non_conferred_refund)
-        .saturating_add(pool.total_escrowed_surplus);
-    let vault_for_junior = ctx
-        .accounts
-        .vault
-        .amount
-        .saturating_sub(non_conferred_refund)
-        .saturating_sub(remaining_senior_liabilities);
-    let closing_vault_for_conferred = pool.closing_vault_basis.saturating_sub(pool.closing_non_conferred_basis);
-
-    let conferred_refund = if pool.closing_conferred_pool_capital > 0 && closing_vault_for_conferred > 0 {
-        if closing_vault_for_conferred < pool.closing_conferred_pool_capital {
-            let pro_rata = (net_conferred_share as u128)
-                .checked_mul(closing_vault_for_conferred as u128)
-                .ok_or(ComfiError::MathOverflow)?
-                .checked_div(pool.closing_conferred_pool_capital as u128)
-                .ok_or(ComfiError::MathOverflow)? as u64;
-            pro_rata.min(vault_for_junior)
-        } else {
-            net_conferred_share.min(vault_for_junior)
-        }
-    } else {
-        0u64
-    };
+    let conferred_refund = closure_conferred_refund(
+        pool,
+        net_conferred_share,
+        ctx.accounts.vault.amount,
+        non_conferred_refund,
+    );
 
     let total_refund = non_conferred_refund
         .checked_add(conferred_refund)
@@ -2991,6 +3009,10 @@ pub fn claim_eviction_refund(ctx: Context<ClaimEvictionRefund>) -> Result<()> {
     require!(member.status == MemberStatus::Evicted, ComfiError::Unauthorized);
     let amount = member.claimable_surplus_escrow;
     require!(amount > 0, ComfiError::NoRefundOwed);
+
+    if ctx.accounts.pool.is_closing {
+        ctx.accounts.pool.snapshot_closure_vault(ctx.accounts.vault.amount);
+    }
 
     transfer_from_vault_to_member(
         &ctx.accounts.token_program,
@@ -5734,59 +5756,6 @@ mod tests {
     }
 
     #[test]
-    fn test_individual_withdrawal_direct_attribution_in_spend() {
-        let mut pool = create_test_pool();
-        pool.funded_member_count = 3;
-        pool.cumulative_benefit_per_member = 0;
-        pool.total_conferred_capital = 300;
-
-        let mut requester = Member {
-            pool: Pubkey::new_unique(),
-            wallet: Pubkey::new_unique(),
-            role: MemberRole::Member,
-            is_funded: true,
-            deposited_total: 100,
-            alias_hash: [0u8; 32],
-            encryption_public_key: [0u8; 32],
-            alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
-            bump: 255,
-            surplus_amount: 0,
-            total_withdrawn: 0,
-            closure_claimed: false,
-            last_benefit_index: 0,
-            cumulative_benefit_received: 0,
-            total_contributions: 100,
-            surplus_cycle: 0,
-            funded_cycle: 0,
-            is_paused: false,
-            next_member: None,
-            status: MemberStatus::Active,
-            claimable_surplus_escrow: 0,
-            vouched_by: None,
-            lineage_depth: 0,
-            vouched_count: 0,
-            joined_cycle: 0,
-            funded_cycle_streak: 1,
-            is_matured_voter: true,
-        };
-
-        let withdrawal_amount: u64 = 60;
-        let requires_proposal = false;
-
-        if !requires_proposal {
-            requester.cumulative_benefit_received += withdrawal_amount;
-        }
-
-        assert_eq!(requester.cumulative_benefit_received, 60);
-        assert_eq!(pool.cumulative_benefit_per_member, 0);
-
-        let net_share = requester.conferred_contribution().saturating_sub(requester.cumulative_benefit_received);
-        assert_eq!(net_share, 40);
-    }
-
-    #[test]
     fn test_vote_totals_accrued_benefit_against_voter() {
         let mut pool = create_test_pool();
         pool.funded_member_count = 2;
@@ -6166,69 +6135,6 @@ mod tests {
     // =========================================================================
     // Regression Tests for Remediated Vulnerabilities (VULN-01 to VULN-08)
     // =========================================================================
-
-    #[test]
-    fn test_vuln_01_unvoted_spend_direct_attribution() {
-        let mut pool = create_test_pool();
-        pool.funded_member_count = 2;
-        let mut requester = Member {
-            pool: pool.global,
-            wallet: Pubkey::new_unique(),
-            role: MemberRole::Spender,
-            is_funded: true,
-            deposited_total: 100,
-            surplus_amount: 0,
-            total_withdrawn: 0,
-            closure_claimed: false,
-            last_benefit_index: 0,
-            cumulative_benefit_received: 0,
-            total_contributions: 100,
-            alias_hash: [0u8; 32],
-            encryption_public_key: [0u8; 32],
-            alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
-            bump: 255,
-            surplus_cycle: 0,
-            funded_cycle: 0,
-            is_paused: false,
-            next_member: None,
-            status: MemberStatus::Active,
-            claimable_surplus_escrow: 0,
-            vouched_by: None,
-            lineage_depth: 0,
-            vouched_count: 0,
-            joined_cycle: 0,
-            funded_cycle_streak: 1,
-            is_matured_voter: true,
-        };
-
-        let spend_amount: u64 = 40;
-        let requires_proposal = false;
-
-        // In an unvoted spend (requires_proposal == false), the benefit is directly
-        // attributed to requester.cumulative_benefit_received and NOT socialized
-        // into pool.cumulative_benefit_per_member.
-        if !requires_proposal {
-            requester.cumulative_benefit_received = requester
-                .cumulative_benefit_received
-                .checked_add(spend_amount)
-                .unwrap();
-        } else {
-            let per_member_scaled = (spend_amount as u128)
-                .checked_mul(BENEFIT_SCALE)
-                .unwrap()
-                .checked_div(pool.funded_member_count as u128)
-                .unwrap();
-            pool.cumulative_benefit_per_member = pool
-                .cumulative_benefit_per_member
-                .checked_add(per_member_scaled)
-                .unwrap();
-        }
-
-        assert_eq!(requester.cumulative_benefit_received, 40);
-        assert_eq!(pool.cumulative_benefit_per_member, 0); // Not socialized!
-    }
 
     #[test]
     fn test_vuln_02_vote_threshold_strict_majority_enforcement() {
@@ -9629,244 +9535,111 @@ mod tests {
 
 
     // =========================================================================
-    // Regression Tests for COMFI-AUD-03: Authorized Spends Group Attribution & Senior Liabilities Reservation
+    // Regression Tests for COMFI-AUD-03: Shared Spend Attribution and Senior Liabilities Reservation
     // =========================================================================
 
+    use pool_handlers::{closure_conferred_refund, record_spend_benefit};
+
+    fn audit_03_member(pool: &Pool, funded: bool) -> Member {
+        let data = create_test_member_data(
+            pool.global,
+            Pubkey::new_unique(),
+            None,
+            MemberStatus::Active,
+            100,
+            funded,
+        );
+        let mut member = Member::try_deserialize(&mut data.as_slice()).unwrap();
+        if funded {
+            member.surplus_amount = 0;
+        }
+        member
+    }
+
     #[test]
-    fn test_audit_03_authorized_withdrawal_attributes_to_group_benefit() -> Result<()> {
+    fn test_audit_03_authorized_withdrawal_benefits_all_funded_members() -> Result<()> {
         let mut pool = create_test_pool();
         pool.funded_member_count = 3;
-        pool.cumulative_benefit_per_member = 0;
         pool.total_conferred_capital = 300;
+        let mut requester = audit_03_member(&pool, true);
+        let mut first_peer = audit_03_member(&pool, true);
+        let mut second_peer = audit_03_member(&pool, true);
+        let mut unfunded = audit_03_member(&pool, false);
 
-        let mut requester = Member {
-            pool: pool.global,
-            wallet: Pubkey::new_unique(),
-            role: MemberRole::Member,
-            is_funded: true,
-            deposited_total: 100,
-            alias_hash: [0u8; 32],
-            encryption_public_key: [0u8; 32],
-            alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
-            bump: 255,
-            surplus_amount: 0,
-            total_withdrawn: 0,
-            closure_claimed: false,
-            last_benefit_index: 0,
-            cumulative_benefit_received: 0,
-            total_contributions: 100,
-            surplus_cycle: 0,
-            funded_cycle: 0,
-            is_paused: false,
-            next_member: None,
-            status: MemberStatus::Active,
-            claimable_surplus_escrow: 0,
-            vouched_by: None,
-            lineage_depth: 0,
-            vouched_count: 0,
-            joined_cycle: 0,
-            funded_cycle_streak: 1,
-            is_matured_voter: true,
-        };
+        record_spend_benefit(&mut pool, &mut requester, 60, true)?;
+        first_peer.sync_benefit(&pool)?;
+        second_peer.sync_benefit(&pool)?;
+        unfunded.sync_benefit(&pool)?;
 
-        let mut peer_member = Member {
-            pool: pool.global,
-            wallet: Pubkey::new_unique(),
-            role: MemberRole::Member,
-            is_funded: true,
-            deposited_total: 100,
-            alias_hash: [0u8; 32],
-            encryption_public_key: [0u8; 32],
-            alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
-            bump: 255,
-            surplus_amount: 0,
-            total_withdrawn: 0,
-            closure_claimed: false,
-            last_benefit_index: 0,
-            cumulative_benefit_received: 0,
-            total_contributions: 100,
-            surplus_cycle: 0,
-            funded_cycle: 0,
-            is_paused: false,
-            next_member: None,
-            status: MemberStatus::Active,
-            claimable_surplus_escrow: 0,
-            vouched_by: None,
-            lineage_depth: 0,
-            vouched_count: 0,
-            joined_cycle: 0,
-            funded_cycle_streak: 1,
-            is_matured_voter: true,
-        };
-
-        let withdrawal_amount: u64 = 60;
-        let requires_proposal = true;
-
-        // Execute spend handler logic
-        requester.total_withdrawn = requester
-            .total_withdrawn
-            .checked_add(withdrawal_amount)
-            .unwrap();
-
-        if !requires_proposal {
-            requester.cumulative_benefit_received = requester
-                .cumulative_benefit_received
-                .checked_add(withdrawal_amount)
-                .unwrap();
-        } else {
-            require!(pool.funded_member_count > 0, ComfiError::MemberNotFunded);
-            let active_funded_members = pool.funded_member_count as u128;
-            let benefit_delta = (withdrawal_amount as u128 * BENEFIT_SCALE) / active_funded_members;
-            pool.cumulative_benefit_per_member += benefit_delta;
-            requester.sync_benefit(&pool).unwrap();
-        }
-        pool.total_conferred_capital = pool
-            .total_conferred_capital
-            .checked_sub(withdrawal_amount)
-            .unwrap();
-
-        // Check attribution:
-        // 1. pool cumulative_benefit_per_member is 20 * BENEFIT_SCALE (60 / 3)
         assert_eq!(pool.cumulative_benefit_per_member, 20 * BENEFIT_SCALE);
-        // 2. requester received only their pro-rata 20 share, NOT 60!
-        assert_eq!(requester.cumulative_benefit_received, 20);
-        assert_eq!(requester.last_benefit_index, 20 * BENEFIT_SCALE);
-
-        // 3. peer member syncs benefit: also receives 20
-        peer_member.sync_benefit(&pool).unwrap();
-        assert_eq!(peer_member.cumulative_benefit_received, 20);
-        assert_eq!(peer_member.last_benefit_index, 20 * BENEFIT_SCALE);
-
-        // 4. Net conferred share remains symmetrical: 100 - 20 = 80 each
-        let req_net = requester.conferred_contribution().saturating_sub(requester.cumulative_benefit_received);
-        let peer_net = peer_member.conferred_contribution().saturating_sub(peer_member.cumulative_benefit_received);
-        assert_eq!(req_net, 80);
-        assert_eq!(peer_net, 80);
         assert_eq!(pool.total_conferred_capital, 240);
+        assert_eq!(requester.total_withdrawn, 60);
+        assert_eq!(requester.cumulative_benefit_received, 20);
+        assert_eq!(first_peer.cumulative_benefit_received, 20);
+        assert_eq!(second_peer.cumulative_benefit_received, 20);
+        assert_eq!(unfunded.cumulative_benefit_received, 0);
         Ok(())
     }
 
     #[test]
-    fn test_audit_03_unvoted_spender_limit_withdrawal_attributes_100_percent_personal() -> Result<()> {
+    fn test_audit_03_capped_withdrawal_benefits_only_funded_peers() -> Result<()> {
         let mut pool = create_test_pool();
-        pool.funded_member_count = 2;
-        pool.cumulative_benefit_per_member = 0;
-        pool.total_conferred_capital = 200;
+        pool.funded_member_count = 3;
+        pool.total_conferred_capital = 300;
+        let mut requester = audit_03_member(&pool, true);
+        let mut first_peer = audit_03_member(&pool, true);
+        let mut second_peer = audit_03_member(&pool, true);
 
-        let mut requester = Member {
-            pool: pool.global,
-            wallet: Pubkey::new_unique(),
-            role: MemberRole::Spender,
-            is_funded: true,
-            deposited_total: 100,
-            alias_hash: [0u8; 32],
-            encryption_public_key: [0u8; 32],
-            alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
-            bump: 255,
-            surplus_amount: 0,
-            total_withdrawn: 0,
-            closure_claimed: false,
-            last_benefit_index: 0,
-            cumulative_benefit_received: 0,
-            total_contributions: 100,
-            surplus_cycle: 0,
-            funded_cycle: 0,
-            is_paused: false,
-            next_member: None,
-            status: MemberStatus::Active,
-            claimable_surplus_escrow: 0,
-            vouched_by: None,
-            lineage_depth: 0,
-            vouched_count: 0,
-            joined_cycle: 0,
-            funded_cycle_streak: 1,
-            is_matured_voter: true,
-        };
+        record_spend_benefit(&mut pool, &mut requester, 2, true)?;
+        record_spend_benefit(&mut pool, &mut requester, 40, false)?;
+        assert_eq!(
+            pool.cumulative_benefit_per_member,
+            20 * BENEFIT_SCALE + 2 * BENEFIT_SCALE / 3
+        );
+        assert_eq!(requester.cumulative_benefit_received, 0);
+        assert_eq!(requester.last_benefit_index, 20 * BENEFIT_SCALE);
 
-        let mut peer = Member {
-            pool: pool.global,
-            wallet: Pubkey::new_unique(),
-            role: MemberRole::Member,
-            is_funded: true,
-            deposited_total: 100,
-            alias_hash: [0u8; 32],
-            encryption_public_key: [0u8; 32],
-            alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
-            bump: 255,
-            surplus_amount: 0,
-            total_withdrawn: 0,
-            closure_claimed: false,
-            last_benefit_index: 0,
-            cumulative_benefit_received: 0,
-            total_contributions: 100,
-            surplus_cycle: 0,
-            funded_cycle: 0,
-            is_paused: false,
-            next_member: None,
-            status: MemberStatus::Active,
-            claimable_surplus_escrow: 0,
-            vouched_by: None,
-            lineage_depth: 0,
-            vouched_count: 0,
-            joined_cycle: 0,
-            funded_cycle_streak: 1,
-            is_matured_voter: true,
-        };
-
-        let withdrawal_amount: u64 = 40;
-        let requires_proposal = false;
-
-        // Execute spend handler logic for unvoted spend
-        requester.total_withdrawn = requester
-            .total_withdrawn
-            .checked_add(withdrawal_amount)
-            .unwrap();
-
-        if !requires_proposal {
-            requester.cumulative_benefit_received = requester
-                .cumulative_benefit_received
-                .checked_add(withdrawal_amount)
-                .unwrap();
-        } else {
-            require!(pool.funded_member_count > 0, ComfiError::MemberNotFunded);
-            let active_funded_members = pool.funded_member_count as u128;
-            let benefit_delta = (withdrawal_amount as u128 * BENEFIT_SCALE) / active_funded_members;
-            pool.cumulative_benefit_per_member += benefit_delta;
-            requester.sync_benefit(&pool).unwrap();
-        }
-        pool.total_conferred_capital = pool
-            .total_conferred_capital
-            .checked_sub(withdrawal_amount)
-            .unwrap();
-
-        // 100% personal benefit on requester
-        assert_eq!(requester.cumulative_benefit_received, 40);
-        // Zero group attribution in pool
-        assert_eq!(pool.cumulative_benefit_per_member, 0);
-
-        // Peer member gets 0 benefit
-        peer.sync_benefit(&pool).unwrap();
-        assert_eq!(peer.cumulative_benefit_received, 0);
-
-        // Net share: requester 60, peer 100
-        let req_net = requester.conferred_contribution().saturating_sub(requester.cumulative_benefit_received);
-        let peer_net = peer.conferred_contribution().saturating_sub(peer.cumulative_benefit_received);
-        assert_eq!(req_net, 60);
-        assert_eq!(peer_net, 100);
+        // The requester kept the fractional share from the first group spend.
+        record_spend_benefit(&mut pool, &mut requester, 2, true)?;
+        first_peer.sync_benefit(&pool)?;
+        second_peer.sync_benefit(&pool)?;
+        assert_eq!(pool.total_conferred_capital, 256);
+        assert_eq!(requester.total_withdrawn, 44);
+        assert_eq!(requester.cumulative_benefit_received, 1);
+        assert_eq!(first_peer.cumulative_benefit_received, 21);
+        assert_eq!(second_peer.cumulative_benefit_received, 21);
         Ok(())
+    }
+
+    #[test]
+    fn test_audit_03_sole_funded_capped_spender_accrues_no_benefit() -> Result<()> {
+        let mut pool = create_test_pool();
+        pool.total_conferred_capital = 100;
+        let mut requester = audit_03_member(&pool, true);
+
+        record_spend_benefit(&mut pool, &mut requester, 40, false)?;
+
+        assert_eq!(pool.total_conferred_capital, 60);
+        assert_eq!(pool.cumulative_benefit_per_member, 0);
+        assert_eq!(requester.total_withdrawn, 40);
+        assert_eq!(requester.cumulative_benefit_received, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_audit_03_spend_rejects_zero_funded_members() {
+        let mut pool = create_test_pool();
+        pool.funded_member_count = 0;
+        let mut requester = audit_03_member(&pool, false);
+
+        let result = record_spend_benefit(&mut pool, &mut requester, 1, true);
+        assert_eq!(result.unwrap_err(), ComfiError::MemberNotFunded.into());
+        assert_eq!(pool.cumulative_benefit_per_member, 0);
+        assert_eq!(requester.total_withdrawn, 0);
     }
 
     #[test]
     fn test_audit_03_senior_non_conferred_preservation_order_independent() {
-        // Reproduce the scenario from ISSUES.md:58-67:
         // A/B/C each contributed 100 conferred units.
         // D has 100 unconsumed senior non-conferred units.
         // Authorized spend of 150 units occurred.
@@ -9886,106 +9659,14 @@ mod tests {
             pool.total_escrowed_surplus = 0;
             let mut vault_balance: u64 = 250;
 
-            let mut member_b = Member {
-                pool: pool.global,
-                wallet: Pubkey::new_unique(),
-                role: MemberRole::Member,
-                is_funded: true,
-                deposited_total: 100,
-                surplus_amount: 0,
-                total_withdrawn: 0,
-                closure_claimed: false,
-                last_benefit_index: 0,
-                cumulative_benefit_received: 50,
-                total_contributions: 100,
-                alias_hash: [0u8; 32],
-                encryption_public_key: [0u8; 32],
-                alias_version: 1,
-                allowance_cycle: 0,
-                action_allowance_used: 0,
-                bump: 255,
-                surplus_cycle: 0,
-                funded_cycle: 0,
-                is_paused: false,
-                next_member: None,
-                status: MemberStatus::Active,
-                claimable_surplus_escrow: 0,
-                vouched_by: None,
-                lineage_depth: 0,
-                vouched_count: 0,
-                joined_cycle: 0,
-                funded_cycle_streak: 1,
-                is_matured_voter: true,
-            };
+            let mut member_b = audit_03_member(&pool, true);
+            let mut member_c = audit_03_member(&pool, true);
+            let mut member_d = audit_03_member(&pool, false);
+            member_b.cumulative_benefit_received = 50;
+            member_c.cumulative_benefit_received = 50;
 
-            let mut member_c = Member {
-                pool: pool.global,
-                wallet: Pubkey::new_unique(),
-                role: MemberRole::Member,
-                is_funded: true,
-                deposited_total: 100,
-                surplus_amount: 0,
-                total_withdrawn: 0,
-                closure_claimed: false,
-                last_benefit_index: 0,
-                cumulative_benefit_received: 50,
-                total_contributions: 100,
-                alias_hash: [0u8; 32],
-                encryption_public_key: [0u8; 32],
-                alias_version: 1,
-                allowance_cycle: 0,
-                action_allowance_used: 0,
-                bump: 255,
-                surplus_cycle: 0,
-                funded_cycle: 0,
-                is_paused: false,
-                next_member: None,
-                status: MemberStatus::Active,
-                claimable_surplus_escrow: 0,
-                vouched_by: None,
-                lineage_depth: 0,
-                vouched_count: 0,
-                joined_cycle: 0,
-                funded_cycle_streak: 1,
-                is_matured_voter: true,
-            };
-
-            let mut member_d = Member {
-                pool: pool.global,
-                wallet: Pubkey::new_unique(),
-                role: MemberRole::Member,
-                is_funded: false,
-                deposited_total: 100,
-                surplus_amount: 0,
-                total_withdrawn: 0,
-                closure_claimed: false,
-                last_benefit_index: 0,
-                cumulative_benefit_received: 0,
-                total_contributions: 100,
-                alias_hash: [0u8; 32],
-                encryption_public_key: [0u8; 32],
-                alias_version: 1,
-                allowance_cycle: 0,
-                action_allowance_used: 0,
-                bump: 255,
-                surplus_cycle: 0,
-                funded_cycle: 0,
-                is_paused: false,
-                next_member: None,
-                status: MemberStatus::Active,
-                claimable_surplus_escrow: 0,
-                vouched_by: None,
-                lineage_depth: 0,
-                vouched_count: 0,
-                joined_cycle: 0,
-                funded_cycle_streak: 0,
-                is_matured_voter: false,
-            };
-
-            pool.closing_vault_basis = vault_balance; // 250
-            pool.closing_non_conferred_basis = pool.total_non_conferred_capital; // 100
-            pool.closing_conferred_pool_capital = pool.total_conferred_capital; // 150
-            pool.has_snapshotted_closure = true;
+            pool.enter_closure();
+            pool.snapshot_closure_vault(vault_balance);
 
             let claim_member = |p: &mut Pool, m: &mut Member, v: &mut u64| -> u64 {
                 let nc_share = m.non_conferred_amount();
@@ -10002,26 +9683,7 @@ mod tests {
                 let conf_contrib = m.conferred_contribution();
                 let net_conf_share = conf_contrib.saturating_sub(m.cumulative_benefit_received);
 
-                let remaining_senior = p
-                    .total_non_conferred_capital
-                    .saturating_sub(nc_refund)
-                    .saturating_add(p.total_escrowed_surplus);
-                let vault_for_junior = (*v)
-                    .saturating_sub(nc_refund)
-                    .saturating_sub(remaining_senior);
-                let closing_vault_for_conf = p.closing_vault_basis.saturating_sub(p.closing_non_conferred_basis);
-
-                let conf_refund = if p.closing_conferred_pool_capital > 0 && closing_vault_for_conf > 0 {
-                    if closing_vault_for_conf < p.closing_conferred_pool_capital {
-                        let pro_rata = (net_conf_share as u128 * closing_vault_for_conf as u128)
-                            / p.closing_conferred_pool_capital as u128;
-                        (pro_rata as u64).min(vault_for_junior)
-                    } else {
-                        net_conf_share.min(vault_for_junior)
-                    }
-                } else {
-                    0u64
-                };
+                let conf_refund = closure_conferred_refund(p, net_conf_share, *v, nc_refund);
 
                 let total = nc_refund + conf_refund;
                 *v -= total;
@@ -10063,104 +9725,39 @@ mod tests {
     }
 
     #[test]
-    fn test_audit_03_escrowed_surplus_and_senior_capital_preserved_under_junior_excess() {
-        // Vault has 120 USDC.
-        // Senior non-conferred capital = 30.
-        // Escrowed surplus = 40 (for an evicted member).
-        // Total senior liabilities = 70.
-        // Junior claimant has 100 net conferred claim.
-        // Junior refund must be capped by vault_for_junior = 120 - 0 - 70 = 50!
-        let mut pool = create_test_pool();
-        pool.is_closing = true;
-        pool.total_non_conferred_capital = 30;
-        pool.total_escrowed_surplus = 40;
-        pool.total_conferred_capital = 100;
-        let mut vault_balance: u64 = 120;
+    fn test_audit_03_eviction_escrow_and_junior_refund_pay_in_either_order() {
+        for escrow_first in [false, true] {
+            let mut pool = create_test_pool();
+            // Total senior liabilities include 30 of surplus and 40 of eviction escrow.
+            pool.total_non_conferred_capital = 70;
+            pool.total_escrowed_surplus = 40;
+            pool.total_conferred_capital = 100;
+            pool.enter_closure();
+            let mut vault_balance = 120;
 
-        let junior = Member {
-            pool: pool.global,
-            wallet: Pubkey::new_unique(),
-            role: MemberRole::Member,
-            is_funded: true,
-            deposited_total: 100,
-            surplus_amount: 0,
-            total_withdrawn: 0,
-            closure_claimed: false,
-            last_benefit_index: 0,
-            cumulative_benefit_received: 0,
-            total_contributions: 100,
-            alias_hash: [0u8; 32],
-            encryption_public_key: [0u8; 32],
-            alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
-            bump: 255,
-            surplus_cycle: 0,
-            funded_cycle: 0,
-            is_paused: false,
-            next_member: None,
-            status: MemberStatus::Active,
-            claimable_surplus_escrow: 0,
-            vouched_by: None,
-            lineage_depth: 0,
-            vouched_count: 0,
-            joined_cycle: 0,
-            funded_cycle_streak: 1,
-            is_matured_voter: true,
-        };
+            let release_escrow = |pool: &mut Pool, vault_balance: &mut u64| {
+                pool.snapshot_closure_vault(*vault_balance);
+                *vault_balance -= pool.total_escrowed_surplus;
+                pool.total_non_conferred_capital -= pool.total_escrowed_surplus;
+                pool.total_escrowed_surplus = 0;
+            };
 
-        pool.closing_vault_basis = vault_balance; // 120
-        pool.closing_non_conferred_basis = pool.total_non_conferred_capital; // 30
-        pool.closing_conferred_pool_capital = pool.total_conferred_capital; // 100
-        pool.has_snapshotted_closure = true;
+            if escrow_first {
+                release_escrow(&mut pool, &mut vault_balance);
+            }
+            pool.snapshot_closure_vault(vault_balance);
+            let conferred_refund = closure_conferred_refund(&pool, 100, vault_balance, 0);
+            assert_eq!(conferred_refund, 50);
+            vault_balance -= conferred_refund;
+            if !escrow_first {
+                release_escrow(&mut pool, &mut vault_balance);
+            }
 
-        let nc_refund = junior.non_conferred_amount().min(vault_balance); // 0
-        assert_eq!(nc_refund, 0);
-
-        let remaining_senior = pool
-            .total_non_conferred_capital
-            .saturating_sub(nc_refund)
-            .saturating_add(pool.total_escrowed_surplus);
-        assert_eq!(remaining_senior, 70); // 30 + 40
-
-        let vault_for_junior = vault_balance
-            .saturating_sub(nc_refund)
-            .saturating_sub(remaining_senior);
-        assert_eq!(vault_for_junior, 50); // 120 - 70 = 50
-
-        let closing_vault_for_conf = pool.closing_vault_basis.saturating_sub(pool.closing_non_conferred_basis); // 90
-        let net_conf_share = junior.conferred_contribution().saturating_sub(junior.cumulative_benefit_received); // 100
-
-        let conf_refund = if closing_vault_for_conf < pool.closing_conferred_pool_capital {
-            let pro_rata = (net_conf_share as u128 * closing_vault_for_conf as u128)
-                / pool.closing_conferred_pool_capital as u128;
-            (pro_rata as u64).min(vault_for_junior)
-        } else {
-            net_conf_share.min(vault_for_junior)
-        };
-
-        // Pro rata would have been (100 * 90) / 100 = 90, but capped by vault_for_junior = 50!
-        assert_eq!(conf_refund, 50);
-        vault_balance -= conf_refund;
-
-        // Exactly 70 remains in vault, preserving all 30 non-conferred capital and 40 escrowed surplus!
-        assert_eq!(vault_balance, 70);
-    }
-
-    #[test]
-    fn test_audit_03_negative_authorized_withdrawal_fails_with_zero_funded_members() {
-        let mut pool = create_test_pool();
-        pool.funded_member_count = 0;
-        assert_eq!(pool.funded_member_count, 0);
-
-        let check_spend = |p: &Pool| -> Result<()> {
-            require!(p.funded_member_count > 0, ComfiError::MemberNotFunded);
-            Ok(())
-        };
-
-        let res = check_spend(&pool);
-        assert!(res.is_err());
-        assert_eq!(res.unwrap_err(), ComfiError::MemberNotFunded.into());
+            assert_eq!(pool.closing_vault_basis, 120);
+            assert_eq!(pool.closing_non_conferred_basis, 70);
+            assert_eq!(pool.total_non_conferred_capital, 30);
+            assert_eq!(vault_balance, 30);
+        }
     }
 
     #[test]

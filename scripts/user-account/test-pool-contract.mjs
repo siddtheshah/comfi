@@ -76,6 +76,29 @@ const cycle = await program.account.spenderCycle.fetch(cycleAddress(2));
 assert(cycle.pool.equals(pool)); assert(cycle.member.equals(member));
 assert.equal(cycle.cap.toString(), '5000000'); assert.equal(cycle.cycle.toString(), '2'); assert.equal(cycle.spent.toString(), '0');
 assert.deepEqual((await program.account.proposal.fetch(proposal)).state, { executed: {} });
+
+const spendAmount = 1_000_000n;
+const beforeSpend = await program.account.pool.fetch(pool);
+const recipientBeforeSpend = BigInt((await connection.getTokenAccountBalance(source.address)).value.amount);
+const vaultBeforeSpend = BigInt((await connection.getTokenAccountBalance(vault)).value.amount);
+const request = pda(text('request'), pool.toBuffer(), number(beforeSpend.nextRequestId));
+await program.methods.requestWithdrawal({
+  recipient: source.address, amount: new BN(spendAmount.toString()), justificationHash: Array(32).fill(0), requiresProposal: false,
+}).accounts({ memberWallet: creator.publicKey, pool, member, request }).rpc();
+await program.methods.spend().accounts({
+  executor: creator.publicKey, global, pool, request, executorMember: member, requesterMember: member,
+  spenderCycle: cycleAddress(2), vault, recipientUsdc: source.address, proposal: null,
+}).rpc();
+const memberAfterSpend = await program.account.member.fetch(member);
+assert.equal(memberAfterSpend.totalWithdrawn.toString(), spendAmount.toString());
+assert.equal(memberAfterSpend.cumulativeBenefitReceived.toString(), '0');
+assert.equal((await program.account.pool.fetch(pool)).cumulativeBenefitPerMember.toString(), beforeSpend.cumulativeBenefitPerMember.toString());
+assert.equal((await program.account.spenderCycle.fetch(cycleAddress(2))).spent.toString(), spendAmount.toString());
+assert.equal(BigInt((await connection.getTokenAccountBalance(source.address)).value.amount), recipientBeforeSpend + spendAmount);
+assert.equal(BigInt((await connection.getTokenAccountBalance(vault)).value.amount), vaultBeforeSpend - spendAmount);
+assert.deepEqual((await program.account.withdrawalRequest.fetch(request)).status, { spent: {} });
+console.log('ComFi ordinary-build localnet: capped token transfer tracks withdrawal and preserves the spender’s benefit balance.');
+
 await assert.rejects(() => execute(2), /ProposalNotExecutable/);
 await testSponsoredAlias(program, {
   quoteAuthority: await keypair('quote-authority'), memberWallet: creator.publicKey,
@@ -113,9 +136,11 @@ await program.methods.vote(true).accounts({
 }).rpc();
 await deposit(partial, 10_000_000);
 await roll(partial, [closeProposal]);
-await program.methods.executeClosePool().accounts({
+const closePartialPool = () => program.methods.executeClosePool().accounts({
   caller: creator.publicKey, global, pool: partial.pool, proposal: closeProposal, vault: partial.vault,
 }).rpc();
+await closePartialPool();
+await assert.rejects(closePartialPool, /PoolIsClosing/);
 const closing = await program.account.pool.fetch(partial.pool);
 assert.equal(closing.closingNonConferredBasis.toString(), '0');
 assert.equal(closing.closingConferredPoolCapital.toString(), '40000000');

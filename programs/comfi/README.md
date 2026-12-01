@@ -118,7 +118,7 @@ Key architectural decisions, economic mechanisms, and security invariants are re
 
 | ID | Severity | Status | Title | Affected Area |
 | :--- | :--- | :--- | :--- | :--- |
-| **VULN-01** | `CRITICAL` | `[x] Remediated` | Disproportionate Benefit Socialization via `requires_proposal: false` in `spend` | [`src/pool.rs`](src/pool.rs) |
+| **VULN-01** | `CRITICAL` | Policy updated | Spend attribution and recipient authorization | [`src/pool.rs`](src/pool.rs) |
 | **VULN-02** | `CRITICAL` | `[x] Remediated` | Vote Threshold Scale / Basis Point Confusion Enabling Single-Vote DAO Takeover | [`src/pool.rs`](src/pool.rs), [`src/deployer.rs`](src/deployer.rs) |
 | **VULN-03** | `CRITICAL` | `[x] Remediated` | Timelock Bypass in Cycle Rollover (`process_cycle_proposals`) | [`src/pool.rs`](src/pool.rs) |
 | **VULN-04** | `CRITICAL` | `[x] Remediated` | `sync_surplus` Lockout on Closure Enabling Senior Tier Drainage | [`src/pool.rs`](src/pool.rs) |
@@ -131,12 +131,15 @@ Key architectural decisions, economic mechanisms, and security invariants are re
 
 ### Detailed Findings & Remediation Plan
 
-#### [x] VULN-01: Disproportionate Benefit Socialization in `spend` (CRITICAL)
-- **Location**: [`src/pool.rs`](src/pool.rs)
-- **Impact**: Spender extracts 100% of cash withdrawal into their own wallet, but the protocol assumes it is a "shared operating spend" whenever `requires_proposal == false`. The spender's personal `cumulative_benefit_received` is debited only by their $1/N$ share, while $(N-1)/N$ is socialized to innocent members. On pool closure, the spender claims almost their entire original deposit back, stealing other members' capital.
-- **Remediation**:
-  1. For unvoted member withdrawals (`requires_proposal == false`), enforced that `recipient_usdc.owner == requester_member.wallet` and debited 100% of the withdrawal amount directly to `requester.cumulative_benefit_received` (no socialization across innocent members).
-  2. For governance-voted spends (`requires_proposal == true`), benefit is socialized among all funded members.
+#### VULN-01: Spend attribution and recipient authorization
+
+Spending under a governance-approved cycle cap still requires the requester’s
+wallet to own the recipient account. The pool records the spend amount as
+shared benefit across the other funded members. If the requester is the sole
+funded member, there are no benefit recipients for that spend. Withdrawals
+approved by a proposal share benefit across every funded member, including the
+requester. Outstanding closure settlement work is tracked in
+[COMFI-AUD-03](../../ISSUES.md#comfi-aud-03--junior-closure-refunds-can-still-depend-on-claim-order).
 
 #### [x] VULN-02: Vote Threshold Basis Point Confusion (CRITICAL)
 - **Location**: [`src/pool.rs`](src/pool.rs), [`src/deployer.rs`](src/deployer.rs)
