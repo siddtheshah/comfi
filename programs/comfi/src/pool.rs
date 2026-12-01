@@ -327,7 +327,7 @@ pub struct CreateProposal<'info> {
     #[account(mut)]
     pub proposer_wallet: Signer<'info>,
     #[account(mut)]
-    pub pool: Account<'info, Pool>,
+    pub pool: Box<Account<'info, Pool>>,
     #[account(
         seeds = [b"member", pool.key().as_ref(), proposer_wallet.key().as_ref()],
         bump = proposer.bump,
@@ -350,7 +350,7 @@ pub struct CreateProposal<'info> {
 pub struct Vote<'info> {
     #[account(mut)]
     pub voter_wallet: Signer<'info>,
-    pub pool: Account<'info, Pool>,
+    pub pool: Box<Account<'info, Pool>>,
     #[account(mut, has_one = pool)]
     pub proposal: Account<'info, Proposal>,
     #[account(
