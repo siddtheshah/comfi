@@ -1105,6 +1105,23 @@ impl Member {
         self.total_contributions.saturating_sub(self.non_conferred_amount())
     }
 
+    fn restore_legacy_creator_surplus(&mut self, pool: &Pool, member_key: Pubkey) {
+        // Older pools could record the founder's partial initial deposit only
+        // at pool level. Attribute that reserve when the registry proves the
+        // creator is the sole member with an outstanding, unescrowed balance.
+        if self.wallet == pool.creator
+            && self.status == MemberStatus::Active
+            && pool.member_count == 1
+            && pool.head_member == Some(member_key)
+            && self.next_member.is_none()
+        {
+            let surplus = pool.total_non_conferred_capital.saturating_sub(pool.total_escrowed_surplus);
+            if surplus <= self.total_contributions {
+                self.surplus_amount = self.surplus_amount.max(surplus);
+            }
+        }
+    }
+
     pub fn sync_surplus(&mut self, pool: &mut Pool) {
         if pool.current_cycle > self.surplus_cycle {
             let was_funded_in_ending_cycle = self.is_funded && self.funded_cycle == self.surplus_cycle;
@@ -1504,6 +1521,9 @@ pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
     let member = &mut ctx.accounts.member;
     require!(member.status == MemberStatus::Active, ComfiError::MemberNotActive);
 
+    let member_key = member.key();
+    member.restore_legacy_creator_surplus(pool, member_key);
+
     transfer_user_tokens(
         &ctx.accounts.token_program,
         &ctx.accounts.source_usdc,
@@ -1851,6 +1871,7 @@ pub fn process_cycle_members<'info>(
 
         let next_ptr = member.next_member;
 
+        member.restore_legacy_creator_surplus(pool, *account_info.key);
         let ending_cycle = pool.current_cycle.saturating_sub(1);
         let was_funded_in_ending_cycle = member.is_funded && member.funded_cycle == ending_cycle;
         member.sync_benefit_settle(pool, was_funded_in_ending_cycle)?;
@@ -2701,6 +2722,9 @@ pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
     require!(!member.closure_claimed, ComfiError::ClosureRefundAlreadyClaimed);
     require!(member.status != MemberStatus::Evicted, ComfiError::MemberNotActive);
 
+    let member_key = member.key();
+    member.restore_legacy_creator_surplus(pool, member_key);
+
     // Settle ending cycle benefits if cycles advanced past member's surplus_cycle
     let ending_funded = member.is_funded && member.funded_cycle == member.surplus_cycle;
     if pool.current_cycle > member.surplus_cycle {
@@ -2810,6 +2834,9 @@ pub fn leave_pool(ctx: Context<LeavePool>) -> Result<()> {
     let member = &mut ctx.accounts.member;
     require!(member.status == MemberStatus::Active, ComfiError::MemberNotActive);
 
+    let member_key = member.key();
+    member.restore_legacy_creator_surplus(pool, member_key);
+
     // Sync surplus and benefit
     member.sync_surplus(pool);
     member.sync_benefit(pool)?;
@@ -2871,6 +2898,8 @@ pub fn execute_evict_member(ctx: Context<ExecuteEvictMember>) -> Result<()> {
     let target = &mut ctx.accounts.target_member;
     require!(target.status == MemberStatus::Active, ComfiError::MemberNotActive);
     require!(!target.closure_claimed, ComfiError::ClosureRefundAlreadyClaimed);
+
+    target.restore_legacy_creator_surplus(pool, target_key);
 
     target.sync_surplus(pool);
     target.sync_benefit(pool)?;
@@ -5183,6 +5212,54 @@ mod tests {
         // Member's non-conferred amount is their full 20 deposit; conferred contribution is 0:
         assert_eq!(member.non_conferred_amount(), 20);
         assert_eq!(member.conferred_contribution(), 0);
+    }
+
+    #[test]
+    fn test_restore_legacy_partial_deposit_only_for_sole_creator() {
+        let mut pool = create_test_pool();
+        pool.creator = Pubkey::new_unique();
+        let member_key = Pubkey::new_unique();
+        pool.head_member = Some(member_key);
+        pool.total_non_conferred_capital = 55;
+        pool.total_escrowed_surplus = 15;
+        let mut data = vec![0; Member::SPACE];
+        let mut creator = pool_handlers::initialize_candidate_member_record(
+            pool.global,
+            pool.current_cycle,
+            None,
+            0,
+            pool.creator,
+            Pubkey::new_unique(),
+            0,
+            255,
+            &mut data,
+        )
+        .unwrap();
+
+        creator.total_contributions = 40;
+        creator.deposited_total = 40;
+        pool.member_count = 2;
+        creator.restore_legacy_creator_surplus(&pool, member_key);
+        assert_eq!(creator.non_conferred_amount(), 0);
+
+        pool.member_count = 1;
+        pool.total_non_conferred_capital = 56;
+        creator.restore_legacy_creator_surplus(&pool, member_key);
+        assert_eq!(creator.non_conferred_amount(), 0);
+
+        pool.total_non_conferred_capital = 55;
+        creator.restore_legacy_creator_surplus(&pool, Pubkey::new_unique());
+        assert_eq!(creator.non_conferred_amount(), 0);
+
+        creator.status = MemberStatus::Exited;
+        creator.restore_legacy_creator_surplus(&pool, member_key);
+        assert_eq!(creator.non_conferred_amount(), 0);
+
+        creator.status = MemberStatus::Active;
+        creator.restore_legacy_creator_surplus(&pool, member_key);
+        assert_eq!(creator.non_conferred_amount(), 40);
+        assert_eq!(creator.conferred_contribution(), 0);
+        assert_eq!(pool.total_non_conferred_capital, 55);
     }
 
     #[test]

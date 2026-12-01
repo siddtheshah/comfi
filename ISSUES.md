@@ -15,7 +15,6 @@ This tracker contains **open findings only**. The November 30, 2026 review used 
 | COMFI-AUD-01 | High | Ending-cycle votes still use the next cycle’s electorate | Current rollover and threshold code trace |
 | COMFI-AUD-03 | High | Junior closure refunds can still depend on claim order | Current spend and settlement code trace |
 | COMFI-SEC-03 | Medium | Cycle-zero creator capital can still be reclassified as non-conferred | Native program-helper reproduction; impact conditions below |
-| COMFI-AUD-09 | Medium | Partial creator deposits are omitted from consumable surplus | Native helper reproduction using initialization/deposit accounting |
 | COMFI-AUD-10 | Medium | Sponsor service has no working on-chain quote format/signing adapter | Wire-format comparison |
 | COMFI-AUD-11 | Medium | Sponsored alias changes bypass inactive-member restrictions | Direct/sponsored handler comparison |
 | COMFI-AUD-13 | Medium | Wallet reports arbitrary SPL-token balances as USDC | Executed wallet/RPC reproduction |
@@ -53,16 +52,6 @@ The former ghost-unfunded finding is narrower but not fully resolved. A creator 
 **Impact qualification:** Current default gated admission and cycle delays constrain obtaining other members' deposits before that first rollover; this reproduction alone does not establish an unconditional drain of a default multi-member pool. It does establish inconsistent senior accounting, possible refund lockout after fees/spending, and an over-prioritized claim in pools whose admission/history permits other capital to be present.
 
 **Required fix/check:** Track actual never-conferred principal explicitly; do not infer it from funded status or a valid cycle number. Test the cycle-zero creator after funding loss, pause, sponsored charges, deposits, leave, eviction, and closure.
-
-### COMFI-AUD-09 — Below-obligation creator deposits disappear from usable surplus
-
-**Locations:** [`create_pool`](programs/comfi/src/deployer.rs#L195), [creator member fields](programs/comfi/src/deployer.rs#L310), [`deposit`](programs/comfi/src/pool.rs#L1441), [rollover funding](programs/comfi/src/pool.rs#L1765).
-
-The below-obligation creation branch records the initial deposit as pool non-conferred capital but initializes member surplus to zero. Subsequent deposits add only new amounts to surplus, while rollover funds members exclusively from surplus.
-
-**Reproduction:** With obligation 100 and a minimum permitting an initial deposit of 40, create the pool and deposit another 60. Lifetime deposited/contribution totals are 100, and the pool reserves 100, but usable surplus is only 60. The native rollover helper leaves the creator unfunded. They must supply an extra 40 to become funded, and the original 40 remains outside normal surplus accounting.
-
-**Required fix/check:** Initialize the unfunded creator's surplus with the entire initial deposit, consistently with admitted/direct-join deposits. Test partial initial deposits plus exact top-ups through actual handlers and reconcile aggregate non-conferred capital after rollover and closure.
 
 ### COMFI-AUD-10 — Sponsor quotes cannot currently be consumed by the program
 

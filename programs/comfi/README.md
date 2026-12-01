@@ -51,7 +51,7 @@ granting an administrator a shortcut around governance.
 | --- | --- | --- |
 | `initialize_global_config` | administrator, USDC mint, treasury ATA | Initializes the immutable-mint registry. |
 | `update_global_config`, `pause_new_pool_creation` | administrator | Changes registry metadata / stops only future pools. |
-| `create_pool` | creator, creator USDC ATA, `CreatePoolArgs` | Pays enrollment fee to treasury, creates PDA vault and funded admin member. |
+| `create_pool` | creator, creator USDC ATA, `CreatePoolArgs` | Pays the enrollment fee and creates the PDA vault and admin member. The initial deposit funds the admin only if it covers the obligation. |
 | `join_pool` | user, user USDC ATA, `JoinPoolArgs` | Adds a funded member and stores alias hash + encryption public key. |
 | `deposit` | member, source USDC ATA, amount | Transfers native USDC into that pool vault. |
 | `request_withdrawal` | spender/admin member, recipient, amount, hash, proposal flag | Records an immutable request; no funds move. |
@@ -64,6 +64,19 @@ granting an administrator a shortcut around governance.
 Clients should derive accounts from the PDA seeds documented beside each account
 type in `src/lib.rs`, fetch the pool's vault ATA from `Pool.vault`, and pass
 only the canonical native-USDC mint stored in `GlobalConfig`.
+
+### Creator principal accounting
+
+A creator's initial deposit below the obligation counts as surplus. Deposits
+can bring that surplus up to the obligation, and rollover converts it to
+conferred capital. The same surplus balance determines senior refund principal
+after a loss of funding, pause, or departure.
+
+For older pools with a partial initial deposit missing from the creator's
+surplus, the program reconciles the balance when an active creator is the sole
+linked member. It excludes unpaid eviction escrow from the aggregate reserve.
+Older pools that still have multiple linked members need a verified
+reconciliation of member balances before the missing principal can be assigned.
 
 ### Sponsored instruction layout
 
