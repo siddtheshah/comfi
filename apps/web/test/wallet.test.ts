@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { Keypair } from '@solana/web3.js'
 import {
   clearStoredWalletSecret,
@@ -12,6 +12,7 @@ import {
   getStoredWalletSecret,
   importKeypairFromSecret,
   requestSolAirdrop,
+  STORAGE_KEY_WALLET_SECRET,
   storeWalletSecret,
 } from '../src/in-browser-wallet.ts'
 import { toBase58 } from '../src/solana.ts'
@@ -150,23 +151,57 @@ test('mock storage persists and clears wallet secret', () => {
   assert.equal(getStoredWalletSecret(mockStorage), null)
 })
 
-test('getOrCreateInBrowserKeypair loads persisted keypair or creates new', () => {
-  const store: Record<string, string> = {}
-  const mockStorage = {
-    getItem: (key: string) => store[key] ?? null,
-    setItem: (key: string, val: string) => { store[key] = val },
-    removeItem: (key: string) => { delete store[key] },
-    clear: () => {},
-    key: () => null,
-    length: 0,
-  } as unknown as Storage
+function walletStorage(t: TestContext, initial: string | null = null) {
+  const entries = new Map<string, string>()
+  if (initial !== null) entries.set(STORAGE_KEY_WALLET_SECRET, initial)
+  return {
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: t.mock.fn((key: string, value: string) => { entries.set(key, value) }),
+    removeItem: t.mock.fn((key: string) => { entries.delete(key) }),
+    clear: t.mock.fn(() => { entries.clear() }),
+    key: (index: number) => Array.from(entries.keys())[index] ?? null,
+    get length() { return entries.size },
+  } satisfies Storage
+}
 
-  const kp1 = getOrCreateInBrowserKeypair(mockStorage)
-  assert.ok(kp1.publicKey.toBase58())
+test('getOrCreateInBrowserKeypair generates and persists a key when the slot is absent', t => {
+  const storage = walletStorage(t)
+  const keypair = getOrCreateInBrowserKeypair(storage)
+  assert.equal(storage.getItem(STORAGE_KEY_WALLET_SECRET), exportKeypair(keypair).secretKeyBase58)
+  assert.equal(storage.setItem.mock.callCount(), 1)
+})
 
-  // Calling again should load the exact same keypair
-  const kp2 = getOrCreateInBrowserKeypair(mockStorage)
-  assert.equal(kp2.publicKey.toBase58(), kp1.publicKey.toBase58())
+test('getOrCreateInBrowserKeypair loads valid stored formats without rewriting them', t => {
+  const keypair = Keypair.generate()
+  const { secretKeyBase58, secretKeyJson } = exportKeypair(keypair)
+  for (const stored of [secretKeyBase58, secretKeyJson]) {
+    const storage = walletStorage(t, stored)
+    assert.deepEqual(getOrCreateInBrowserKeypair(storage).secretKey, keypair.secretKey)
+    assert.equal(storage.getItem(STORAGE_KEY_WALLET_SECRET), stored)
+    assert.equal(storage.setItem.mock.callCount(), 0)
+  }
+})
+
+test('getOrCreateInBrowserKeypair rejects malformed, empty, and unsupported legacy data and preserves the value', t => {
+  for (const [stored, error] of [
+    ['', /Secret key input cannot be empty/],
+    ['[1,invalid]', /Invalid JSON format/],
+    ['{"secretKey":[1,2]}', /Invalid base58 character/],
+  ] as const) {
+    const storage = walletStorage(t, stored)
+    assert.throws(() => getOrCreateInBrowserKeypair(storage), error)
+    assert.equal(storage.getItem(STORAGE_KEY_WALLET_SECRET), stored)
+    assert.equal(storage.setItem.mock.callCount(), 0)
+  }
+})
+
+test('getOrCreateInBrowserKeypair propagates decoder failures for an existing key', t => {
+  const stored = exportKeypair(Keypair.generate()).secretKeyBase58
+  const storage = walletStorage(t, stored)
+  t.mock.method(Keypair, 'fromSecretKey', () => { throw new Error('Key decoder unavailable') })
+  assert.throws(() => getOrCreateInBrowserKeypair(storage), { message: 'Key decoder unavailable' })
+  assert.equal(storage.getItem(STORAGE_KEY_WALLET_SECRET), stored)
+  assert.equal(storage.setItem.mock.callCount(), 0)
 })
 
 test('fetchSolBalance escalates on missing or invalid parameters', async () => {

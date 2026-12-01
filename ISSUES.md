@@ -20,7 +20,6 @@ This tracker contains **open findings only**. The November 30, 2026 review used 
 | COMFI-AUD-09 | Medium | Partial creator deposits are omitted from consumable surplus | Native helper reproduction using initialization/deposit accounting |
 | COMFI-AUD-10 | Medium | Sponsor service has no working on-chain quote format/signing adapter | Wire-format comparison |
 | COMFI-AUD-11 | Medium | Sponsored alias changes bypass inactive-member restrictions | Direct/sponsored handler comparison |
-| COMFI-AUD-12 | Medium | Wallet load silently replaces invalid stored key material | Executed wallet/storage reproduction |
 | COMFI-AUD-13 | Medium | Wallet reports arbitrary SPL-token balances as USDC | Executed wallet/RPC reproduction |
 | UA-AUD-01 | Medium | A disclosed creation ID can be reserved by another authenticator/wallet | Actual UserAccount local-validator reproduction |
 | UA-AUD-02 | Medium | Successful pool recovery is blocked by subsequent legitimate Member/Pool changes | Executed recovery-helper reproduction |
@@ -104,16 +103,6 @@ Separately, the advertised `actionDigest` and program binding are absent from th
 The direct alias handler requires `MemberStatus::Active`. Its sponsored equivalent checks quote signature, member/pool binding, expiry, and allowance, but never checks member status. Member PDAs survive departure/eviction, so a Leaving/Exited/Evicted wallet can still mutate its alias and charge pool conferred funds using a valid unused quote. An off-chain policy check does not revoke a quote issued immediately before the status change. This path requires a valid Ed25519 quote; it is not a signature bypass.
 
 **Required fix/check:** Apply the same active-member restriction in both account/handler paths and explicitly define funded eligibility for pool-paid actions. Test a valid quote issued before leave/eviction and submitted afterward; assert no alias, receipt, allowance, or vault mutation on rejection.
-
-### COMFI-AUD-12 — Invalid persisted wallet data is overwritten instead of preserved for recovery
-
-**Location:** [`getOrCreateInBrowserKeypair`](apps/web/src/in-browser-wallet.ts#L193).
-
-If stored key import throws for any reason, loading the wallet silently generates another key and writes over the same storage slot. Startup neither surfaces an error nor retains the original bytes. A format/decoder regression can therefore replace an existing funded wallet's only locally stored recovery material and present the user with a different identity.
-
-**Executed reproduction:** Supply storage whose existing value fails import and count writes. A call to `getOrCreateInBrowserKeypair` completes successfully and performs one write replacing the existing value.
-
-**Required fix/check:** Generate only when no key exists. Preserve invalid material, fail visibly, and require an explicit recovery/replacement action. Test malformed/legacy values and decoder failure with zero storage writes; keep valid-key and missing-key cases separate.
 
 ### COMFI-AUD-13 — The displayed USDC balance sums all SPL mints
 

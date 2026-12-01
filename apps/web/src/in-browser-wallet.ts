@@ -192,13 +192,7 @@ export function clearStoredWalletSecret(storage?: Storage): void {
  */
 export function getOrCreateInBrowserKeypair(storage?: Storage): Keypair {
   const stored = getStoredWalletSecret(storage)
-  if (stored) {
-    try {
-      return importKeypairFromSecret(stored)
-    } catch {
-      // If corrupted in storage, re-generate below
-    }
-  }
+  if (stored !== null) return importKeypairFromSecret(stored)
 
   const { keypair, exportData } = generateNewKeypair()
   storeWalletSecret(exportData.secretKeyBase58, storage)

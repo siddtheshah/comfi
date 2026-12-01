@@ -44,6 +44,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
       }
       inBrowserWallet.importSecret(importInput)
       setImportInput('')
+      setConfirmGenerate(false)
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
       setImportError(msg)
@@ -55,11 +56,21 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
       setConfirmGenerate(true)
       return
     }
-    inBrowserWallet.generateNew()
     setConfirmGenerate(false)
+    setImportError(null)
+    try {
+      inBrowserWallet.generateNew()
+    } catch (error: unknown) {
+      setImportError(error instanceof Error ? error.message : String(error))
+    }
   }
 
+  const closeModal = () => {
+    setConfirmGenerate(false)
+    onClose()
+  }
   const activePubkey = wallet.publicKey
+  const browserWalletAvailable = Boolean(inBrowserWallet.publicKey)
   // The wallet API rejects failures; this boundary presents them in the modal.
   const runWalletAction = (action: () => Promise<void>) => {
     const requestedRevision = activeMode.current.revision
@@ -70,7 +81,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
   }
 
   return (
-    <div className="wallet-modal-overlay" onClick={onClose} role="dialog" aria-modal="true">
+    <div className="wallet-modal-overlay" onClick={closeModal} role="dialog" aria-modal="true">
       <div className="wallet-modal-card" onClick={e => e.stopPropagation()}>
         {/* Modal Header */}
         <div className="wallet-modal-header">
@@ -81,7 +92,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
             </div>
             <h2>ComFi Wallet Manager</h2>
           </div>
-          <button className="wallet-modal-close" onClick={onClose} aria-label="Close modal">
+          <button className="wallet-modal-close" onClick={closeModal} aria-label="Close modal">
             ✕
           </button>
         </div>
@@ -141,28 +152,31 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
         {/* In-Browser Wallet Content */}
         {walletMode === 'in-browser' ? (
           <>
+            {inBrowserWallet.loadError && (
+              <div className="wallet-alert error" role="alert">
+                {inBrowserWallet.loadError} Existing key data is preserved. Import a backed-up private key or confirm replacing the stored key.
+              </div>
+            )}
             {/* Balances Card */}
             <div className="wallet-balances-card">
               <div className="wallet-balance-row">
                 <div className="wallet-balance-col">
                   <span className="balance-token-label">SOL Balance</span>
                   <div className="balance-token-value">
-                    {inBrowserWallet.solBalance !== null
-                      ? `${inBrowserWallet.solBalance.toFixed(4)} SOL`
-                      : '0.0000 SOL'}
+                    {browserWalletAvailable ? `${(inBrowserWallet.solBalance ?? 0).toFixed(4)} SOL` : 'Unavailable'}
                   </div>
                 </div>
                 <div className="wallet-balance-col">
                   <span className="balance-token-label">USDC Balance</span>
                   <div className="balance-token-value">
-                    {inBrowserWallet.usdcBalance ?? '$0.00'}
+                    {browserWalletAvailable ? inBrowserWallet.usdcBalance ?? '$0.00' : 'Unavailable'}
                   </div>
                 </div>
                 <button
                   type="button"
                   className="refresh-balance-btn"
                   onClick={() => void inBrowserWallet.refreshBalances()}
-                  disabled={inBrowserWallet.isLoadingBalance}
+                  disabled={!browserWalletAvailable || inBrowserWallet.isLoadingBalance}
                   title="Refresh SOL & USDC balances"
                 >
                   {inBrowserWallet.isLoadingBalance ? '↻ …' : '↻ Refresh'}
@@ -195,7 +209,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
                   type="button"
                   className="faucet-btn primary-faucet"
                   onClick={() => void inBrowserWallet.requestAirdrop(1)}
-                  disabled={inBrowserWallet.isAirdropping}
+                  disabled={!browserWalletAvailable || inBrowserWallet.isAirdropping}
                 >
                   {inBrowserWallet.isAirdropping ? 'Requesting…' : '💧 Request 1 SOL'}
                 </button>
@@ -206,7 +220,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
                     setFaucetError('')
                     void inBrowserWallet.requestUsdcFaucet(100).catch(error => setFaucetError(error instanceof Error ? error.message : String(error)))
                   }}
-                  disabled={inBrowserWallet.isAirdropping || !wallet.useLocalnetApi}
+                  disabled={!browserWalletAvailable || inBrowserWallet.isAirdropping || !wallet.useLocalnetApi}
                 >
                   {inBrowserWallet.isAirdropping ? 'Minting…' : '💵 Mint 100 USDC'}
                 </button>
@@ -229,6 +243,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
                 <button
                   type="button"
                   className="btn-subtle"
+                  disabled={!browserWalletAvailable}
                   onClick={() => setShowExport(!showExport)}
                 >
                   {showExport ? 'Hide Export' : '📤 Export Secret Key'}
@@ -236,7 +251,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
               </div>
 
               {/* Export Panel */}
-              {showExport && (
+              {showExport && browserWalletAvailable && (
                 <div className="wallet-export-panel">
                   <div className="export-field">
                     <div className="export-field-head">
@@ -276,6 +291,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
                   <input
                     type="password"
                     className="import-input"
+                    aria-label="Private key"
                     placeholder="Paste Base58 string or [1,2,3...] JSON array"
                     value={importInput}
                     onChange={e => setImportInput(e.target.value)}
@@ -288,7 +304,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
                     Import Key
                   </button>
                 </div>
-                {importError && <p className="import-error-msg">{importError}</p>}
+                {importError && <p role="alert" className="import-error-msg">{importError}</p>}
               </div>
             </div>
           </>
@@ -372,12 +388,12 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
           <button
             type="button"
             className="disconnect-btn"
-            disabled={wallet.isConnecting || (walletMode === 'phantom' && !wallet.phantomAvailable) || (walletMode === 'backpack' && !wallet.backpackAvailable)}
+            disabled={wallet.isConnecting || (walletMode === 'in-browser' && !browserWalletAvailable) || (walletMode === 'phantom' && !wallet.phantomAvailable) || (walletMode === 'backpack' && !wallet.backpackAvailable)}
             onClick={() => runWalletAction(wallet.connected ? wallet.disconnect : wallet.connect)}
           >
             {wallet.connected ? 'Disconnect' : 'Connect Wallet'}
           </button>
-          <button type="button" className="close-btn" onClick={onClose}>
+          <button type="button" className="close-btn" onClick={closeModal}>
             Done
           </button>
         </div>

@@ -302,6 +302,15 @@ export function App() {
           )}
         </div>
       </header>
+      {wallet.inBrowserWallet.loadError && !walletModalOpen && (
+        <div className="wallet-alert error">
+          <span role="alert">{wallet.inBrowserWallet.loadError}</span>
+          <button type="button" onClick={() => {
+            wallet.setWalletMode('in-browser')
+            setWalletModalOpen(true)
+          }}>Recover wallet</button>
+        </div>
+      )}
       {wallet.connected && (
         <div className="localnet-banner" data-testid="localnet-wallet">
           {wallet.walletMode === 'mock'
