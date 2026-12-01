@@ -15,7 +15,6 @@ This tracker contains **open findings only**. The November 30, 2026 review used 
 | COMFI-AUD-01 | High | Ending-cycle votes still use the next cycle’s electorate | Current rollover and threshold code trace |
 | COMFI-AUD-03 | High | Junior closure refunds can still depend on claim order | Current spend and settlement code trace |
 | COMFI-AUD-10 | Medium | Sponsor service has no working on-chain quote format/signing adapter | Wire-format comparison |
-| COMFI-AUD-11 | Medium | Sponsored alias changes bypass inactive-member restrictions | Direct/sponsored handler comparison |
 | COMFI-AUD-13 | Medium | Wallet reports arbitrary SPL-token balances as USDC | Executed wallet/RPC reproduction |
 | UA-AUD-01 | Medium | A disclosed creation ID can be reserved by another authenticator/wallet | Actual UserAccount local-validator reproduction |
 | UA-AUD-02 | Medium | Successful pool recovery is blocked by subsequent legitimate Member/Pool changes | Executed recovery-helper reproduction |
@@ -49,14 +48,6 @@ The service signs sorted JSON strings and ships only an HMAC signer. The program
 Separately, the advertised `actionDigest` and program binding are absent from the on-chain quote, so the verifier cannot enforce the advertised binding to alias/encryption arguments and program domain after an adapter is added.
 
 **Required fix/check:** Define a shared, versioned signing payload with action-argument/domain binding, canonical binary encoding, Ed25519 signing, explicit ID/expiry conversion, and transaction construction. Test one API-issued quote through the real instruction, plus altered arguments, wrong authority/program, expiry, and replay rejection. Keep enrollment/capacity quotes documented as unsupported until corresponding program instructions exist.
-
-### COMFI-AUD-11 — Sponsored alias changes remain available to departed members
-
-**Locations:** [`set_alias`](programs/comfi/src/pool.rs#L1465), [`run_sponsored_set_alias`](programs/comfi/src/pool.rs#L1494), [`RunSponsoredSetAlias`](programs/comfi/src/pool.rs#L242).
-
-The direct alias handler requires `MemberStatus::Active`. Its sponsored equivalent checks quote signature, member/pool binding, expiry, and allowance, but never checks member status. Member PDAs survive departure/eviction, so a Leaving/Exited/Evicted wallet can still mutate its alias and charge pool conferred funds using a valid unused quote. An off-chain policy check does not revoke a quote issued immediately before the status change. This path requires a valid Ed25519 quote; it is not a signature bypass.
-
-**Required fix/check:** Apply the same active-member restriction in both account/handler paths and explicitly define funded eligibility for pool-paid actions. Test a valid quote issued before leave/eviction and submitted afterward; assert no alias, receipt, allowance, or vault mutation on rejection.
 
 ### COMFI-AUD-13 — The displayed USDC balance sums all SPL mints
 

@@ -99,6 +99,8 @@ This gives the frontend/API a stable construction order:
 3. Append `run_sponsored_set_alias(quote, aliasHash, encryptionPublicKey)` in
    the same transaction, directly after that verification instruction.
 
+Sponsored alias changes require active membership and funding for the current
+cycle. Active members can update their alias directly without current funding.
 The program independently checks the signed pool, member, action, expiry,
 charge cap, member allowance, treasury, and quote signer before its CPI charge.
 

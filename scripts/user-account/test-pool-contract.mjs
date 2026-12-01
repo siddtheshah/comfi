@@ -8,6 +8,7 @@ import BN from 'bn.js';
 import { Connection, Keypair, PublicKey } from '@solana/web3.js';
 import { getOrCreateAssociatedTokenAccount, mintTo } from '@solana/spl-token';
 import { requireLocalnet } from './client.mjs';
+import { testSponsoredAlias } from './test-sponsored-alias.mjs';
 import { confirmWalletTransaction } from '../../apps/web/src/transaction-confirmation.ts';
 
 const connection = new Connection(requireLocalnet(process.argv[2]), 'confirmed');
@@ -76,6 +77,11 @@ assert(cycle.pool.equals(pool)); assert(cycle.member.equals(member));
 assert.equal(cycle.cap.toString(), '5000000'); assert.equal(cycle.cycle.toString(), '2'); assert.equal(cycle.spent.toString(), '0');
 assert.deepEqual((await program.account.proposal.fetch(proposal)).state, { executed: {} });
 await assert.rejects(() => execute(2), /ProposalNotExecutable/);
+await testSponsoredAlias(program, {
+  quoteAuthority: await keypair('quote-authority'), memberWallet: creator.publicKey,
+  global, pool, member, vault, treasuryUsdc: config.treasuryUsdc, userUsdc: source.address,
+});
+console.log('ComFi localnet: active sponsored alias succeeded and Leaving member was rejected atomically.');
 console.log('ComFi ordinary-build localnet: pool, proposal, vote, two real cycle rolls, spender-limit execution, and 3 rejection/rollback checks passed.');
 
 const partial = await createPool(4_000_000, 10);

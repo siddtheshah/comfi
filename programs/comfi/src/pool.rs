@@ -1062,6 +1062,17 @@ pub struct Member {
 impl Member {
     pub const SPACE: usize = 8 + 325;
 
+    fn ensure_active(&self) -> Result<()> {
+        require!(self.status == MemberStatus::Active, ComfiError::MemberNotActive);
+        Ok(())
+    }
+
+    fn ensure_sponsored_alias_eligible(&self, pool: &Pool) -> Result<()> {
+        self.ensure_active()?;
+        require!(self.is_funded_for_pool(pool), ComfiError::MemberNotFunded);
+        Ok(())
+    }
+
     pub fn can_request_spend(&self) -> bool {
         matches!(
             self.role,
@@ -1570,7 +1581,7 @@ pub fn set_alias(
     ctx.accounts.pool.ensure_not_closing()?;
     ctx.accounts.pool.ensure_cycle_current()?;
     let member = &mut ctx.accounts.member;
-    require!(member.status == MemberStatus::Active, ComfiError::MemberNotActive);
+    member.ensure_active()?;
     member.alias_hash = alias_hash;
     member.encryption_public_key = encryption_public_key;
     member.alias_version = member
@@ -1600,6 +1611,7 @@ pub fn run_sponsored_set_alias(
     ctx.accounts.pool.ensure_not_closing()?;
     ctx.accounts.pool.ensure_not_locked()?;
     ctx.accounts.pool.ensure_cycle_current()?;
+    ctx.accounts.member.ensure_sponsored_alias_eligible(&ctx.accounts.pool)?;
     require!(
         quote.action == SponsoredAction::SetAlias,
         ComfiError::WrongSponsoredAction
@@ -3486,6 +3498,54 @@ mod tests {
 
         member.role = MemberRole::Admin;
         assert!(member.can_request_spend());
+    }
+
+    #[test]
+    fn test_alias_eligibility_tracks_current_member_status_and_funding() {
+        let mut pool = create_test_pool();
+        pool.current_cycle = 1;
+        let mut member_data = vec![0; Member::SPACE];
+        let mut member = pool_handlers::initialize_candidate_member_record(
+            Pubkey::new_unique(),
+            pool.current_cycle,
+            None,
+            0,
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            0,
+            255,
+            &mut member_data,
+        )
+        .unwrap();
+
+        // Active members can set an alias directly before they fund a cycle.
+        member.ensure_active().unwrap();
+        assert_eq!(
+            member.ensure_sponsored_alias_eligible(&pool).unwrap_err(),
+            ComfiError::MemberNotFunded.into()
+        );
+
+        member.is_funded = true;
+        member.funded_cycle = pool.current_cycle;
+        member.deposited_total = pool.member_obligation_amount;
+        member.ensure_sponsored_alias_eligible(&pool).unwrap();
+
+        // Status changes revoke eligibility immediately, even with current funding.
+        for status in [MemberStatus::Leaving, MemberStatus::Exited, MemberStatus::Evicted] {
+            member.status = status;
+            assert_eq!(member.ensure_active().unwrap_err(), ComfiError::MemberNotActive.into());
+            assert_eq!(
+                member.ensure_sponsored_alias_eligible(&pool).unwrap_err(),
+                ComfiError::MemberNotActive.into()
+            );
+        }
+
+        member.status = MemberStatus::Active;
+        pool.current_cycle += 1;
+        assert_eq!(
+            member.ensure_sponsored_alias_eligible(&pool).unwrap_err(),
+            ComfiError::MemberNotFunded.into()
+        );
     }
 
     #[test]
