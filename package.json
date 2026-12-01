@@ -13,6 +13,7 @@
     "build": "npm run build --workspace=@comfi/web",
     "build:testing": "npm run build --workspace=@comfi/testing",
     "test": "npm run test:user-account && npm run test:localnet-tools && npm run build --workspace=@comfi/sponsor-api && npm run test --workspaces --if-present",
+    "test:localnet:upgrades": "bash scripts/localnet-upgrades/run.sh",
     "test:localnet-tools": "bash scripts/test-localnet-tools.sh",
     "typecheck": "npm run typecheck --workspace=@comfi/web && npm run build --workspace=@comfi/sponsor-api && npm run check --workspace=@comfi/sponsor-api && npm run typecheck --workspace=@comfi/testing",
     "localnet:start": "bash scripts/localnet-start.sh",

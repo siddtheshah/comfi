@@ -155,6 +155,31 @@ npm run localnet:start
 
 ---
 
+### Rehearse program upgrades
+
+With workspace dependencies installed, run:
+
+```bash
+npm run test:localnet:upgrades
+```
+
+The suite builds ComFi and UserAccount from the checkout in a temporary workspace
+and starts a disposable validator on `127.0.0.1:18949`. Set
+`COMFI_UPGRADE_RPC_PORT` to run on a different port. The suite uses the next 33
+ports for WebSockets, the faucet, and validator networking.
+
+It tests adding an instruction and rolling back the binary under the same program
+IDs. It then adds a field to each of `Pool` and `UserAccount`, verifies that a
+binary upgrade leaves stored data untouched, runs an explicit account migration,
+and checks that deposits and authenticated profile updates still work. The
+migration checks rent, repeatability, and preservation of vault and link state.
+
+The temporary variants use the current checkout as the old layout. For a release
+with pre-existing data, use the actual deployed layout as a migration fixture.
+The new instructions and fields exist only in the temporary test builds.
+
+---
+
 ## 7. Run the Web Application
 
 Start the Vite development server:
