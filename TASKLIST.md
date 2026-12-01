@@ -110,3 +110,4 @@
 - [ ] [Claimed: Subagent-aud08 | Deadline: 2026-12-01T07:47:00Z] COMFI-AUD-08: Align final-chunk proposal selection with the on-chain rollover rules.
 - [x] [Completed: Subagent-AUD-14] COMFI-AUD-14: Pre-funding a candidate member PDA blocks admission
 - [ ] [Claimed: Subagent-aud05 | Deadline: 2026-12-01T07:47:00Z] COMFI-AUD-05: Enforce voting maturation when the mature electorate is empty.
+- [ ] [Claimed: Subagent-principal | Deadline: 2026-12-01T07:47:00Z] COMFI-SEC-03: Keep previously conferred capital out of senior claims.
