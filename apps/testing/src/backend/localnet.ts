@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import * as anchor from '@coral-xyz/anchor'
 import BN from 'bn.js'
 import { createMint, getAccount, getOrCreateAssociatedTokenAccount, mintTo } from '@solana/spl-token'
-import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.js'
+import { Connection, Keypair, LAMPORTS_PER_SOL, PACKET_DATA_SIZE, PublicKey } from '@solana/web3.js'
 import { canonicalQuote, HmacSha256QuoteSigner, InMemorySponsorPolicyRepository, SponsorQuoteService } from '@comfi/sponsor-api'
 import type { ExecutionMode, GlobalConfigInfo, MemberInfo, PoolInfo, ProposalInfo, SponsorQuoteResult, SystemStatus, WalletInfo, WithdrawalRequestInfo } from '../types.js'
 
@@ -209,6 +209,23 @@ export function shouldResolveProposal(pool: any, proposal: any, currentCycle: BN
   return isDeadline
 }
 
+function isRolloverProposalCandidate(proposal: any, endingCycle: BN): boolean {
+  if (!proposal || !isProposalStateActive(proposal.state)) return false
+
+  const votingCycle = new BN((proposal.votingCycle ?? proposal.voting_cycle ?? 0).toString())
+  if (endingCycle.lt(votingCycle)) return false
+
+  const deadlineCycle = new BN((proposal.deadlineCycle ?? proposal.deadline_cycle ?? 0).toString())
+  if (endingCycle.gte(deadlineCycle)) return true
+
+  // The final member transitions can change the electorate and unlock the pool.
+  // Leave threshold and lock checks to the program after those transitions.
+  const mode = parseExecutionMode(proposal.executionMode ?? proposal.execution_mode)
+  const yesVotes = Number(proposal.yesVotes ?? proposal.yes_votes ?? 0)
+  const noVotes = Number(proposal.noVotes ?? proposal.no_votes ?? 0)
+  return mode === 'threshold_met' && yesVotes > noVotes
+}
+
 export function traverseMemberChain(headOrCursor: any, poolMembers: any[]): any[] {
   if (!headOrCursor) return []
   if (!Array.isArray(poolMembers)) {
@@ -269,7 +286,8 @@ export interface RolloverPlan {
 
 export interface RolloverPlanOptions {
   chunkSize?: number
-  programId?: PublicKey
+  separateFeePayer?: boolean
+  atomic?: boolean
 }
 
 export function buildRolloverRemainingAccounts(
@@ -283,70 +301,73 @@ export function buildRolloverRemainingAccounts(
   if (!poolAccount) throw new Error('poolAccount is required')
 
   const timing = getPoolTiming(poolAccount)
-  const poolKey = typeof poolPubkey === 'string' ? new PublicKey(poolPubkey) : poolPubkey
-  const progId = options?.programId ?? programId
-
+  if (options?.atomic && timing.isResuming) {
+    throw new Error('Cannot advance test cycles during a chunked rollover')
+  }
+  const poolKey = new PublicKey(poolPubkey)
   const cursor = poolAccount.rolloverCursor ?? poolAccount.rollover_cursor
   const head = poolAccount.headMember ?? poolAccount.head_member
-  const startKey = cursor ?? head
+  const chainMembers = traverseMemberChain(cursor ?? head, poolMembers)
 
-  const chainMembers = traverseMemberChain(startKey, poolMembers)
-
-  const rawChunkSize = options?.chunkSize ?? DEFAULT_CHUNK_SIZE
+  // A regular rollover costs at most 211 bytes before remaining accounts,
+  // plus 96 for a distinct fee payer. Test advances add an eight-byte count
+  // and omit the cranker index. Each extra account needs a 32-byte key and a
+  // one-byte instruction index.
+  const fixedBytes = (options?.separateFeePayer === false ? 211 : 307) + (options?.atomic ? 7 : 0)
+  const accountLimit = Math.floor((PACKET_DATA_SIZE - fixedBytes) / 33)
+  const rawChunkSize = options?.chunkSize ?? (options?.atomic ? accountLimit : DEFAULT_CHUNK_SIZE)
   const chunkSize = Number(rawChunkSize)
-  if (isNaN(chunkSize) || chunkSize <= 0) {
-    throw new Error(`Invalid chunkSize: ${rawChunkSize}. Must be a positive number`)
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
+    throw new Error(`Invalid chunkSize: ${rawChunkSize}. Must be a positive integer`)
   }
-
-  const chunkMembers = chainMembers.slice(0, chunkSize)
-  const remainingMembersCount = chainMembers.length - chunkMembers.length
-  const isComplete = remainingMembersCount === 0
 
   const remainingAccounts: RolloverRemainingAccount[] = []
 
   // Predecessor at head of chunk if resuming and rolloverPrevMember is set (SEC-10)
-  let hasPredecessor = false
   if (timing.isResuming) {
     const prevMember = poolAccount.rolloverPrevMember ?? poolAccount.rollover_prev_member
     if (prevMember) {
-      const prevPubkey = typeof prevMember === 'string' ? new PublicKey(prevMember) : prevMember
-      remainingAccounts.push({ pubkey: prevPubkey, isWritable: true, isSigner: false })
-      hasPredecessor = true
+      remainingAccounts.push({ pubkey: new PublicKey(prevMember), isWritable: true, isSigner: false })
     }
   }
 
-  // Chunk members
-  for (const memberItem of chunkMembers) {
-    const pubkey = typeof memberItem.publicKey === 'string' ? new PublicKey(memberItem.publicKey) : memberItem.publicKey
-    remainingAccounts.push({ pubkey, isWritable: true, isSigner: false })
-  }
+  const predecessorCount = remainingAccounts.length
+  let memberCount = Math.min(chainMembers.length, chunkSize, accountLimit - predecessorCount)
+  let proposalAccounts: RolloverRemainingAccount[] = []
 
-  // Proposals only attached on the chunk completing member traversal
-  if (isComplete && Array.isArray(poolProposals)) {
+  if (memberCount === chainMembers.length) {
+    const endingCycle = timing.isResuming ? BN.max(timing.currentCycle.subn(1), new BN(0)) : timing.currentCycle
     for (const pItem of poolProposals) {
-      const p = pItem.account
-      if (!p) continue
-      if (shouldResolveProposal(poolAccount, p, timing.currentCycle)) {
-        const propPubkey = typeof pItem.publicKey === 'string' ? new PublicKey(pItem.publicKey) : pItem.publicKey
-        remainingAccounts.push({ pubkey: propPubkey, isWritable: true, isSigner: false })
-
-        if (p.action?.setSpenderLimit || p.action?.set_spender_limit) {
-          const targetMember = p.action.setSpenderLimit?.member ?? p.action.set_spender_limit?.member
-          if (!targetMember) {
-            throw new Error('Missing target member for setSpenderLimit proposal')
-          }
-          const targetPubkey = typeof targetMember === 'string' ? new PublicKey(targetMember) : targetMember
-          remainingAccounts.push({ pubkey: targetPubkey, isWritable: true, isSigner: false })
-
-          const nextCycle = timing.currentCycle.addn(1)
-          const [spenderCyclePda] = PublicKey.findProgramAddressSync(
-            [Buffer.from('cycle'), poolKey.toBuffer(), targetPubkey.toBuffer(), nextCycle.toArrayLike(Buffer, 'le', 8)],
-            progId
-          )
-          remainingAccounts.push({ pubkey: spenderCyclePda, isWritable: true, isSigner: false })
-        }
+      if (pItem.account?.pool && !poolKey.equals(new PublicKey(pItem.account.pool))) continue
+      if (isRolloverProposalCandidate(pItem.account, endingCycle)) {
+        proposalAccounts.push({ pubkey: new PublicKey(pItem.publicKey), isWritable: true, isSigner: false })
       }
     }
+
+    if (predecessorCount + memberCount + proposalAccounts.length > accountLimit) {
+      if (options?.atomic) {
+        throw new Error('Test cycle advance must fit all members and proposal candidates in one transaction')
+      }
+      // Leave the final member for a subsequent chunk so the program still
+      // resolves every candidate after completing the member traversal.
+      const finalMemberAccounts = memberCount > 1 ? 2 : predecessorCount + memberCount
+      if (finalMemberAccounts + proposalAccounts.length > accountLimit) {
+        throw new Error(`Rollover final chunk has ${proposalAccounts.length} proposal candidates, exceeding the legacy transaction account limit`)
+      }
+      memberCount -= 1
+      proposalAccounts = []
+    }
+  }
+
+  const chunkMembers = chainMembers.slice(0, memberCount)
+  for (const member of chunkMembers) {
+    remainingAccounts.push({ pubkey: new PublicKey(member.publicKey), isWritable: true, isSigner: false })
+  }
+  remainingAccounts.push(...proposalAccounts)
+
+  const remainingMembersCount = chainMembers.length - chunkMembers.length
+  if (options?.atomic && remainingMembersCount > 0) {
+    throw new Error('Test cycle advance must fit all members and proposal candidates in one transaction')
   }
 
   return {
@@ -355,8 +376,8 @@ export function buildRolloverRemainingAccounts(
     chainMembers,
     chunkMembers,
     remainingMembersCount,
-    isComplete,
-    hasPredecessor,
+    isComplete: remainingMembersCount === 0,
+    hasPredecessor: predecessorCount > 0,
   }
 }
 
@@ -1029,8 +1050,8 @@ export async function executeAction(action: string, payload: any): Promise<any> 
     case 'roll_cycle': {
       const { poolAddress, crankerWallet, chunkSize, allChunks } = payload
       if (!poolAddress) throw new Error('Missing poolAddress for roll_cycle')
-      if (chunkSize !== undefined && (typeof chunkSize !== 'number' || chunkSize <= 0)) {
-        throw new Error('Invalid chunkSize: must be a positive number')
+      if (chunkSize !== undefined && (!Number.isSafeInteger(chunkSize) || chunkSize <= 0)) {
+        throw new Error('Invalid chunkSize: must be a positive integer')
       }
       const poolPubkey = new PublicKey(poolAddress)
       const program = await getProgram()
@@ -1058,7 +1079,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           currentPool,
           poolMembers,
           poolProposals,
-          { chunkSize: effectiveChunkSize, programId }
+          { chunkSize: effectiveChunkSize, separateFeePayer: !wallets.administrator.publicKey.equals(crankerKp.publicKey) }
         )
 
         const tx = await program.methods
@@ -1094,8 +1115,8 @@ export async function executeAction(action: string, payload: any): Promise<any> 
     case 'test_roll_cycle': {
       const { poolAddress, chunkSize, allChunks } = payload
       if (!poolAddress) throw new Error('Missing poolAddress for test_roll_cycle')
-      if (chunkSize !== undefined && (typeof chunkSize !== 'number' || chunkSize <= 0)) {
-        throw new Error('Invalid chunkSize: must be a positive number')
+      if (chunkSize !== undefined && (!Number.isSafeInteger(chunkSize) || chunkSize <= 0)) {
+        throw new Error('Invalid chunkSize: must be a positive integer')
       }
       const poolPubkey = new PublicKey(poolAddress)
       const program = await getProgram()
@@ -1119,7 +1140,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           currentPool,
           poolMembers,
           poolProposals,
-          { chunkSize: effectiveChunkSize, programId }
+          { chunkSize: effectiveChunkSize, separateFeePayer: false }
         )
 
         const tx = await program.methods
@@ -1153,47 +1174,26 @@ export async function executeAction(action: string, payload: any): Promise<any> 
     case 'test_advance_cycles': {
       const { poolAddress, count = 1 } = payload
       if (!poolAddress) throw new Error('Missing poolAddress for test_advance_cycles')
-      if (typeof count !== 'number' || count <= 0) throw new Error(`Invalid count for test_advance_cycles: ${count}`)
+      if (!Number.isSafeInteger(count) || count <= 0) throw new Error(`Invalid count for test_advance_cycles: ${count}`)
       const poolPubkey = new PublicKey(poolAddress)
       const program = await getProgram()
       const poolAccount = await program.account.pool.fetch(poolPubkey)
-      const currentCycle = new BN(poolAccount.currentCycle.toString())
-      const nextCycle = currentCycle.addn(count)
-
-      const poolProposals = await program.account.proposal.all([
-        { memcmp: { offset: 8, bytes: poolPubkey.toBase58() } },
+      const filters = [{ memcmp: { offset: 8, bytes: poolPubkey.toBase58() } }]
+      const [poolMembers, poolProposals] = await Promise.all([
+        program.account.member.all(filters),
+        program.account.proposal.all(filters),
       ])
-      const remainingAccounts: { pubkey: PublicKey; isWritable: boolean; isSigner: boolean }[] = []
-      for (const item of poolProposals) {
-        const p = item.account
-        const stateIsActive = p.state.open || p.state.queued
-        const isVotingActive = nextCycle.gt(p.votingCycle)
-        const isDeadline = nextCycle.gt(p.deadlineCycle)
-        const isThresholdMetMode = parseExecutionMode(p.executionMode) === 'threshold_met'
-        const propThreshold = p.voteThreshold ?? poolAccount.voteThreshold
-        const passed = p.yesVotes >= propThreshold && p.yesVotes > p.noVotes
-        const shouldResolve = isThresholdMetMode ? (passed || isDeadline) : isDeadline
-
-        if (stateIsActive && isVotingActive && shouldResolve) {
-          remainingAccounts.push({ pubkey: item.publicKey, isWritable: true, isSigner: false })
-          if (p.action.setSpenderLimit) {
-            const targetMember = p.action.setSpenderLimit.member
-            remainingAccounts.push({ pubkey: targetMember, isWritable: true, isSigner: false })
-            const [spenderCyclePda] = PublicKey.findProgramAddressSync(
-              [Buffer.from('cycle'), poolPubkey.toBuffer(), targetMember.toBuffer(), nextCycle.toArrayLike(Buffer, 'le', 8)],
-              programId
-            )
-            remainingAccounts.push({ pubkey: spenderCyclePda, isWritable: true, isSigner: false })
-          }
-        }
-      }
+      const rolloverPlan = buildRolloverRemainingAccounts(
+        poolPubkey, poolAccount, poolMembers, poolProposals,
+        { separateFeePayer: false, atomic: true },
+      )
 
       const tx = await program.methods
         .testAdvanceCycles(new BN(count))
         .accounts({
           pool: poolPubkey,
         })
-        .remainingAccounts(remainingAccounts)
+        .remainingAccounts(rolloverPlan.remainingAccounts)
         .rpc()
 
       return { tx, pool: poolAddress, count }

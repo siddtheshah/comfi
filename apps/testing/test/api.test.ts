@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import BN from 'bn.js'
-import { Keypair, PublicKey } from '@solana/web3.js'
+import { Keypair, PACKET_DATA_SIZE, PublicKey, Transaction, TransactionInstruction } from '@solana/web3.js'
 import {
   executeAction,
   formatUsdc,
@@ -101,6 +101,10 @@ test('executeAction escalates on missing required poolAddress parameter for pool
       await executeAction('test_advance_cycles', { poolAddress: '11111111111111111111111111111111', count: -1 })
     },
     { message: /Invalid count/ }
+  )
+  await assert.rejects(
+    () => executeAction('test_advance_cycles', { poolAddress: '11111111111111111111111111111111', count: 1.5 }),
+    { message: 'Invalid count for test_advance_cycles: 1.5' },
   )
 
   await assert.rejects(
@@ -498,6 +502,149 @@ test('buildRolloverRemainingAccounts implements bounded chunking and handles SEC
   assert.equal(plan3.remainingAccounts[1].pubkey.toBase58(), pk5.toBase58())
 })
 
+test('rollover includes possible threshold decisions and deadlines from the ending cycle', () => {
+  const poolPk = Keypair.generate().publicKey
+  const predecessor = Keypair.generate().publicKey
+  const lastMember = Keypair.generate().publicKey
+  const pool = {
+    currentCycle: new BN(7),
+    cycleDurationSeconds: new BN(3600),
+    cycleStartedAt: new BN(1000),
+    rolloverCursor: lastMember,
+    rolloverPrevMember: predecessor,
+    isLocked: true,
+    votingMemberCount: 3,
+    voteThreshold: 6667,
+  }
+  const thresholdProposal = {
+    pool: poolPk,
+    state: { open: {} },
+    action: { setSpenderLimit: { member: lastMember } },
+    executionMode: { thresholdMet: {} },
+    votingCycle: new BN(6),
+    deadlineCycle: new BN(7),
+    yesVotes: 2,
+    noVotes: 1,
+  }
+  const proposals = [
+    thresholdProposal,
+    { ...thresholdProposal, executionMode: { onDeadline: {} }, deadlineCycle: new BN(6) },
+    { ...thresholdProposal, executionMode: { onDeadline: {} } },
+    { ...thresholdProposal, votingCycle: new BN(7) },
+    { ...thresholdProposal, yesVotes: 1 },
+  ].map(account => ({ publicKey: Keypair.generate().publicKey, account }))
+
+  assert.equal(shouldResolveProposal(pool, thresholdProposal, new BN(6)), false)
+  const updatedPool = { ...pool, isLocked: false, votingMemberCount: 1 }
+  assert.equal(shouldResolveProposal(updatedPool, thresholdProposal, new BN(6)), true)
+
+  const members = [{ publicKey: lastMember, account: { nextMember: null } }]
+  const plan = buildRolloverRemainingAccounts(poolPk, pool, members, proposals)
+  assert.equal(plan.isComplete, true)
+  assert.deepEqual(plan.remainingAccounts.map(account => account.pubkey), [
+    predecessor, lastMember, proposals[0].publicKey, proposals[1].publicKey,
+  ])
+})
+
+test('rollover splits members to fit proposal accounts in a legacy transaction', () => {
+  const poolPk = Keypair.generate().publicKey
+  const memberKeys = Array.from({ length: 3 }, () => Keypair.generate().publicKey)
+  const members = memberKeys.map((publicKey, index) => ({
+    publicKey,
+    account: { nextMember: memberKeys[index + 1] ?? null },
+  }))
+  const pool = {
+    currentCycle: new BN(5),
+    cycleDurationSeconds: new BN(3600),
+    cycleStartedAt: new BN(1000),
+    headMember: memberKeys[0],
+  }
+  const proposals = Array.from({ length: 27 }, () => ({
+    publicKey: Keypair.generate().publicKey,
+    account: {
+      state: { open: {} },
+      votingCycle: new BN(5),
+      deadlineCycle: new BN(5),
+    },
+  }))
+  const fittingProposals = proposals.slice(0, 26)
+  const first = buildRolloverRemainingAccounts(poolPk, pool, members, fittingProposals)
+  assert.equal(first.isComplete, false)
+  assert.deepEqual(first.remainingAccounts.map(account => account.pubkey), memberKeys.slice(0, 2))
+
+  const resumedPool = {
+    ...pool,
+    currentCycle: new BN(6),
+    rolloverPrevMember: memberKeys[1],
+    rolloverCursor: memberKeys[2],
+  }
+  const last = buildRolloverRemainingAccounts(poolPk, resumedPool, members, fittingProposals)
+  assert.equal(last.isComplete, true)
+  assert.deepEqual(last.remainingAccounts.map(account => account.pubkey), [
+    ...memberKeys.slice(1), ...fittingProposals.map(proposal => proposal.publicKey),
+  ])
+
+  const transaction = new Transaction({
+    feePayer: Keypair.generate().publicKey,
+    recentBlockhash: Keypair.generate().publicKey.toBase58(),
+  }).add(new TransactionInstruction({
+    programId: Keypair.generate().publicKey,
+    keys: [
+      { pubkey: poolPk, isWritable: true, isSigner: false },
+      { pubkey: Keypair.generate().publicKey, isWritable: true, isSigner: true },
+      ...last.remainingAccounts,
+    ],
+    data: Buffer.alloc(8),
+  }))
+  assert.equal(transaction.serialize({ requireAllSignatures: false }).length, PACKET_DATA_SIZE - 1)
+  assert.throws(
+    () => buildRolloverRemainingAccounts(poolPk, resumedPool, members, proposals),
+    { message: 'Rollover final chunk has 27 proposal candidates, exceeding the legacy transaction account limit' },
+  )
+
+  const singleSigner = buildRolloverRemainingAccounts(poolPk, pool, members, proposals, { separateFeePayer: false })
+  assert.equal(singleSigner.isComplete, true)
+  assert.equal(singleSigner.remainingAccounts.length, 30)
+})
+
+test('test cycle advance plans a single transaction against the starting cycle', () => {
+  const poolPk = Keypair.generate().publicKey
+  const memberKeys = Array.from({ length: 3 }, () => Keypair.generate().publicKey)
+  const members = memberKeys.map((publicKey, index) => ({
+    publicKey,
+    account: { nextMember: memberKeys[index + 1] ?? null },
+  }))
+  const pool = {
+    currentCycle: new BN(5),
+    cycleDurationSeconds: new BN(3600),
+    cycleStartedAt: new BN(1000),
+    headMember: memberKeys[0],
+  }
+  const due = {
+    publicKey: Keypair.generate().publicKey,
+    account: { state: { open: {} }, votingCycle: new BN(5), deadlineCycle: new BN(5) },
+  }
+  const future = {
+    publicKey: Keypair.generate().publicKey,
+    account: { ...due.account, votingCycle: new BN(6), deadlineCycle: new BN(6) },
+  }
+  const options = { separateFeePayer: false, atomic: true }
+
+  const plan = buildRolloverRemainingAccounts(poolPk, pool, members, [due, future], options)
+  assert.equal(plan.isComplete, true)
+  assert.deepEqual(plan.remainingAccounts.map(account => account.pubkey), [...memberKeys, due.publicKey])
+
+  const overflow = Array.from({ length: 28 }, () => ({ ...due, publicKey: Keypair.generate().publicKey }))
+  assert.throws(
+    () => buildRolloverRemainingAccounts(poolPk, pool, members, overflow, options),
+    { message: 'Test cycle advance must fit all members and proposal candidates in one transaction' },
+  )
+  assert.throws(
+    () => buildRolloverRemainingAccounts(poolPk, { ...pool, rolloverCursor: memberKeys[1] }, members, [due], options),
+    { message: 'Cannot advance test cycles during a chunked rollover' },
+  )
+})
+
 test('calculateRequiredVotes scales with electorate, cycles, and elevated threshold floors', () => {
   const pool = {
     votingMemberCount: 5,
@@ -710,6 +857,6 @@ test('Negative & Escalation Tests: rejects and escalates on invalid parameters w
   // executeAction('roll_cycle') escalation on invalid chunkSize
   await assert.rejects(
     () => executeAction('roll_cycle', { poolAddress: pkA.toBase58(), chunkSize: -1 }),
-    /Invalid chunkSize: must be a positive number/
+    /Invalid chunkSize: must be a positive integer/
   )
 })

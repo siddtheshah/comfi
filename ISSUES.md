@@ -6,7 +6,7 @@ Scope: both Anchor programs (`programs/comfi` and `programs/user-account`), thei
 
 **Current authority boundary:** UserAccount creation/profile updates are an explicitly localnet-only software-authenticator slice. Ordinary builds reject both operations. The browser checks active UserAccount wallet links before pool setup, but ComFi still authorizes pool operations through wallet-bound Member PDAs. Real WebAuthn, wallet/passkey lifecycle, withdrawal tickets, production cluster/origin policy, and UserAccount-based pool authority are documented follow-up work, not implemented security guarantees. Those deliberate scope limits are not counted as vulnerabilities here.
 
-This tracker contains **open findings only**. The November 30, 2026 review used `next-release` at `ab31db3` and reconciled the remediation commits in [TASKLIST.md](TASKLIST.md#9-backend-audit-remediation) with the current code. COMFI-AUD-01, COMFI-AUD-03, and COMFI-AUD-08 have partial fixes and remain open with updated scope.
+This tracker contains **open findings only**. The November 30, 2026 review used `next-release` at `ab31db3` and reconciled the remediation commits in [TASKLIST.md](TASKLIST.md#9-backend-audit-remediation) with the current code. COMFI-AUD-01 and COMFI-AUD-03 have partial fixes and remain open with updated scope.
 
 ## Findings
 
@@ -14,7 +14,6 @@ This tracker contains **open findings only**. The November 30, 2026 review used 
 |---|---|---|---|
 | COMFI-AUD-01 | High | Ending-cycle votes still use the next cycle’s electorate | Current rollover and threshold code trace |
 | COMFI-AUD-03 | High | Junior closure refunds can still depend on claim order | Current spend and settlement code trace |
-| COMFI-AUD-08 | High | Keeper and console can omit threshold-met proposals during rollover | Current client and rollover code trace |
 | COMFI-SEC-03 | Medium | Cycle-zero creator capital can still be reclassified as non-conferred | Native program-helper reproduction; impact conditions below |
 | COMFI-AUD-09 | Medium | Partial creator deposits are omitted from consumable surplus | Native helper reproduction using initialization/deposit accounting |
 | COMFI-AUD-10 | Medium | Sponsor service has no working on-chain quote format/signing adapter | Wire-format comparison |
@@ -42,16 +41,6 @@ Commit `457f40e` attributes proposal-approved withdrawals to the funded group an
 **Remaining case:** Spending under a cycle cap is still attributed entirely to the requester. If that spend exceeds their lifetime conferred contribution, their junior claim floors at zero and the other members' claims can add up to more than the capital available for junior refunds. Each payout is capped by what remains in the vault after reserving senior liabilities, so junior claimants can receive different amounts depending on claim order.
 
 **Required fix/check:** Reconcile the denominator with aggregate junior claims, or constrain spends to prevent the mismatch. Test personal spends above the requester's contribution, unequal junior claims, and claim permutations through actual token transfers.
-
-### COMFI-AUD-08 — Rollover clients can omit threshold-met proposals
-
-**Locations:** [`buildRolloverRemainingAccounts`](apps/testing/src/backend/localnet.ts#L267), [`processPoolCycleRoll`](scripts/crank-keeper.mjs#L70), [`roll_cycle`](programs/comfi/src/pool.rs#L1952).
-
-Commit `e64a126` updates the keeper and testing console to use the current timing fields, follow the member pointer chain, and resume bounded member chunks. Both clients select proposals for the final chunk using the pool state available before submitting that transaction. The program applies the last chunk's member transitions and reevaluates the lock before resolving proposals.
-
-**Remaining case:** For a threshold-triggered proposal before its deadline, a change in the electorate or lock state during the last chunk can make the proposal eligible under the program's calculation even though the clients omitted its account. When resuming, the clients also pass the already-advanced current cycle to proposal selection while the program resolves against the ending cycle.
-
-**Required fix/check:** Align proposal account selection with the program's ending-cycle and final-chunk rules. Cover eligibility changes during the last chunk and proposal accounts that approach the transaction size limit.
 
 ### COMFI-SEC-03 — `funded_cycle == 0` still confuses previously conferred capital with unfunded deposits
 

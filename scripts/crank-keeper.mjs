@@ -120,7 +120,7 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
       currentPool,
       poolMembers,
       poolProposals,
-      { chunkSize: effectiveChunkSize, programId }
+      { chunkSize: effectiveChunkSize, separateFeePayer: !program.provider?.publicKey?.equals(cranker.publicKey) }
     );
 
     let initialBalance = 0;
