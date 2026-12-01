@@ -6,22 +6,16 @@ Scope: both Anchor programs (`programs/comfi` and `programs/user-account`), thei
 
 **Current authority boundary:** UserAccount creation/profile updates are an explicitly localnet-only software-authenticator slice. Ordinary builds reject both operations. The browser checks active UserAccount wallet links before pool setup, but ComFi still authorizes pool operations through wallet-bound Member PDAs. Real WebAuthn, wallet/passkey lifecycle, withdrawal tickets, production cluster/origin policy, and UserAccount-based pool authority are documented follow-up work, not implemented security guarantees. Those deliberate scope limits are not counted as vulnerabilities here.
 
-This tracker contains **open findings only**. Previously resolved entries have been removed. COMFI-SEC-03 and COMFI-SEC-10 are retained with current, narrower reproductions; their previous “Resolved” labels were not sufficient evidence of correctness. This pass records findings and does not change application code. Historical web findings about mandatory mock-wallet deployment/signing have also been removed from `apps/web/ISSUES.md`: browser-wallet localnet setup now exists.
+This tracker contains **open findings only**. The November 30, 2026 review used `next-release` at `ab31db3` and reconciled the remediation commits in [TASKLIST.md](TASKLIST.md#9-backend-audit-remediation) with the current code. COMFI-AUD-01, COMFI-AUD-03, and COMFI-AUD-08 have partial fixes and remain open with updated scope.
 
 ## Findings
 
 | ID | Severity | Finding | Evidence |
 |---|---|---|---|
-| COMFI-AUD-01 | High | Ending-cycle votes are evaluated against the next cycle's electorate | Native program-helper reproduction |
-| COMFI-AUD-02 | High | Rollover loses or retroactively charges shared-spend benefits | Native program-helper reproductions |
-| COMFI-AUD-03 | High | Closure payouts depend on claim order and can consume other members' senior reserves | Settlement-formula reproduction |
-| COMFI-AUD-04 | High | Eviction can execute after closure and pay an already-refunded member again | Handler/state-transition trace |
-| COMFI-SEC-10 | High | Departures break the member registry within and across rollover chunks | Two native program-helper reproductions |
+| COMFI-AUD-01 | High | Ending-cycle votes still use the next cycle’s electorate | Current rollover and threshold code trace |
+| COMFI-AUD-03 | High | Junior closure refunds can still depend on claim order | Current spend and settlement code trace |
 | COMFI-AUD-05 | High | Zero mature voters disables the voting maturation requirement | Eligibility/threshold trace |
-| COMFI-AUD-06 | High | Evicting a nonvoter incorrectly reduces the eligible electorate | Native threshold reproduction |
-| COMFI-AUD-07 | High | First initializer can seize the singleton global configuration | Account-constraint/initialization trace; deployment-window condition |
-| COMFI-AUD-14 | High | Pre-funding a candidate PDA blocks governance admission | Handler trace + local-validator System Program test |
-| COMFI-AUD-08 | High | Keeper and console do not correctly crank the current rollover protocol | Executed keeper failure and client-code trace |
+| COMFI-AUD-08 | High | Keeper and console can omit threshold-met proposals during rollover | Current client and rollover code trace |
 | COMFI-SEC-03 | Medium | Cycle-zero creator capital can still be reclassified as non-conferred | Native program-helper reproduction; impact conditions below |
 | COMFI-AUD-09 | Medium | Partial creator deposits are omitted from consumable surplus | Native helper reproduction using initialization/deposit accounting |
 | COMFI-AUD-10 | Medium | Sponsor service has no working on-chain quote format/signing adapter | Wire-format comparison |
@@ -31,60 +25,25 @@ This tracker contains **open findings only**. Previously resolved entries have b
 | UA-AUD-01 | Medium | A disclosed creation ID can be reserved by another authenticator/wallet | Actual UserAccount local-validator reproduction |
 | UA-AUD-02 | Medium | Successful pool recovery is blocked by subsequent legitimate Member/Pool changes | Executed recovery-helper reproduction |
 
-### COMFI-AUD-01 — Ending-cycle approvals use the next cycle's voting denominator
+### COMFI-AUD-01 — Ending-cycle approvals still use the next cycle's voting denominator
 
-**Locations:** [`roll_cycle`](programs/comfi/src/pool.rs#L1830), [`process_cycle_proposals`](programs/comfi/src/pool.rs#L1593), [`required_votes_for_pool`](programs/comfi/src/pool.rs#L1166), [`finalize_proposal`](programs/comfi/src/pool.rs#L2222).
+**Locations:** [`roll_cycle`](programs/comfi/src/pool.rs#L1952), [`process_cycle_proposals`](programs/comfi/src/pool.rs#L1651), [`required_votes_for_pool`](programs/comfi/src/pool.rs#L1195).
 
-`roll_cycle` increments the cycle, applies pending configuration, and replaces funded/mature-voter counts before resolving proposals for the ending cycle. Proposals retain historical YES/NO totals, but store no electorate snapshot. Manual finalization also uses the live pool counts.
+Commit `a376440` scales vote weight and the denominator by proposal duration. The denominator still reads live member counts after rollover has rebuilt them for the next cycle. Manual finalization also uses live counts.
 
-**Reproduction:** Start with five registered members, three funded/mature voters, and an `ApproveWithdrawal` proposal with one YES, zero NO, threshold 5001 bps, and a deadline in the ending cycle. In the next cycle, one old voter remains funded, two old voters stop funding, and two previously unfunded members fund for their first cycle. The new funded quorum is **3/5**, so the pool stays unlocked; the new mature-voter count is **1**. The real helper sequence, including `evaluate_lock_and_auto_close`, changes the proposal from failing (1 YES versus 2 required) to `Executable` (1 required). The historical YES can belong to a member who is no longer eligible. The subsequent timelock delays this incorrect authorization but does not revalidate it.
+**Remaining case:** A one-cycle `ApproveWithdrawal` proposal with a 5001-bps threshold and one YES needs two votes with three mature voters. If the next cycle stays funded but has only one mature voter, it needs one vote. The added changing-cohort regression uses a two-cycle proposal, where duration scaling happens to preserve the two-vote requirement.
 
-**Impact:** A minority of the voting electorate can authorize withdrawals; changed cohorts can also invalidate previously sufficient approvals. Proposals spanning several cycles accumulate votes from different cohorts without a consistent denominator.
+**Required fix/check:** Use the electorate from the intended voting boundary in both rollover and manual finalization. Cover changing cohorts with one-cycle and multi-cycle proposals, including chunked rollovers.
 
-**Required fix/check:** Define and snapshot the eligible electorate/threshold at the intended voting boundary, bind receipts and multi-cycle eligibility to that policy, and use it in both finalization paths. Add regression tests with changing mature cohorts, satisfied funding quorum, opposing votes, multi-cycle deadlines, and chunked rollovers.
+### COMFI-AUD-03 — Junior closure refunds can still depend on claim order
 
-### COMFI-AUD-02 — Benefits are neither settled nor rebased when funded status changes
+**Locations:** [`spend`](programs/comfi/src/pool.rs#L2571), [`enter_closure`](programs/comfi/src/pool.rs#L923), [`claim_closure_refund`](programs/comfi/src/pool.rs#L2712).
 
-**Locations:** [`sync_benefit`](programs/comfi/src/pool.rs#L1095), [`process_cycle_members`](programs/comfi/src/pool.rs#L1661), [`roll_cycle`](programs/comfi/src/pool.rs#L1847), [`claim_closure_refund`](programs/comfi/src/pool.rs#L2530).
+Commit `457f40e` attributes proposal-approved withdrawals to the funded group and reserves outstanding senior and escrow liabilities before paying a junior claimant. The closure denominator still uses remaining conferred capital, which can differ from the sum of outstanding junior claims.
 
-Rollover overwrites `is_funded`/`funded_cycle` without settling the ending cycle's benefit index. `sync_benefit` decides whether to debit the entire outstanding index using only the member's **current** funded status, and always advances `last_benefit_index`.
+**Remaining case:** Spending under a cycle cap is still attributed entirely to the requester. If that spend exceeds their lifetime conferred contribution, their junior claim floors at zero and the other members' claims can add up to more than the capital available for junior refunds. Each payout is capped by what remains in the vault after reserving senior liabilities, so junior claimants can receive different amounts depending on claim order.
 
-**Reproductions against the actual helpers:** (1) A member has 50 units of unsettled benefits while funded in cycle 1. Rollover into cycle 2 without surplus makes them unfunded; the next sync records zero benefit and permanently discards the 50-unit index delta. (2) A previously unfunded member with a stale index becomes funded on rollover; their next sync debits 50 units of shared spending from the period when they were not funded.
-
-**Impact:** Former participants evade closure deductions, while newly funded participants subsidize earlier spending. Leaving members also miss benefits accruing between `leave_pool` and their rollover removal.
-
-**Required fix/check:** Settle against the ending cycle's actual funded cohort before changing the cycle/status; establish a fresh index baseline when funding begins or ends. Preserve fractional accruals. Test funded-to-unfunded, paused, leaving, unfunded-to-funded, and repeated-cycle transitions without intermediate votes/deposits.
-
-### COMFI-AUD-03 — Closure does not reserve outstanding senior claims or normalize junior liabilities
-
-**Locations:** [`spend`](programs/comfi/src/pool.rs#L2469), [`enter_closure`](programs/comfi/src/pool.rs#L918), [`claim_closure_refund`](programs/comfi/src/pool.rs#L2546).
-
-An authorized personal withdrawal can exceed its requester's lifetime conferred contribution. The requester's junior claim then saturates at zero, while other junior claims remain unchanged. Consequently, `total_conferred_capital` (remaining capital after spends) can be smaller than the sum of outstanding nonnegative junior claims. Closure treats that remaining-capital value as the denominator, and caps a junior payout only by the current vault after **that claimant's** senior payout; it does not reserve other members' outstanding senior capital.
-
-**Reproduction using the handler's settlement formulas:** A/B/C each contributed 100 conferred units. An authorized personal withdrawal pays A 150, leaving A's junior claim at zero. D has 100 unconsumed senior units. Closure records vault 250, non-conferred basis 100, conferred basis 150. Claims ordered B/C/D pay **100/100/50**; ordered D/B/C pay **100/100/50** to D/B/C instead. D loses half their protected principal solely by claiming last. No external vault loss or stale benefit index is needed.
-
-**Required fix/check:** Keep aggregate refundable junior liabilities consistent with per-member saturating net claims, or constrain personal withdrawals so that this divergence cannot arise. Always reserve all outstanding senior/escrow liabilities before a junior transfer. Test all claim permutations, personal benefits exceeding contribution, departed members, and senior escrows; verify both equal junior haircuts and senior preservation through actual token transfers.
-
-### COMFI-AUD-04 — Post-closure eviction bypasses refund idempotency
-
-**Locations:** [`execute_evict_member`](programs/comfi/src/pool.rs#L2663), [`ensure_cycle_current`](programs/comfi/src/pool.rs#L892), [`claim_closure_refund`](programs/comfi/src/pool.rs#L2607), [`non_conferred_amount`](programs/comfi/src/pool.rs#L1064).
-
-Unlike other execution handlers, eviction does not call `ensure_not_closing`. Closure clears `is_locked`, and the cycle gate permits operations on closing pools. A closure claim sets `closure_claimed` and clears surplus, but leaves `status == Active` and `total_contributions` unchanged. Eviction checks neither `closure_claimed` nor closure state.
-
-**Trigger:** Have an already-executable eviction for an active, never-funded member with a partial deposit (e.g. 50 units, `funded_cycle == 0`). Execute pool closure, let that member claim their 50-unit senior refund, then execute the eviction. `non_conferred_amount()` returns the same 50-unit lifetime contribution again. Eviction transfers it a second time, or credits a new escrow redeemable through `claim_eviction_refund`. The second payment comes from other members if the vault can cover it.
-
-**Required fix/check:** Reject eviction once closure begins and enforce shared settlement/idempotency across refund paths. Test closure-claim/eviction/escrow permutations, including withheld destination accounts and permissionless execution of previously approved proposals.
-
-### COMFI-SEC-10 — Member departures corrupt or block linked-list rollover
-
-**Locations:** [`process_cycle_members`](programs/comfi/src/pool.rs#L1680), especially [previous-member repair](programs/comfi/src/pool.rs#L1740) and [member serialization](programs/comfi/src/pool.rs#L1800).
-
-The omission checks added previously do not make departure processing correct.
-
-1. **Across chunks:** For `A(active) -> B(leaving) -> C(active)`, process `[A]`, then `[B,C]`. `prev_retained_idx` resets to `None` in the second call. Removing B therefore sets `pool.head_member = C` instead of repairing `A.next_member`. Native execution reproduces an orphaned A, stale `A -> B` link, and `member_count == 2` despite only C being reachable. Future rollover excludes A from funded/voting counts.
-2. **Within one chunk:** For `[A(active),B(leaving)]`, serializing A through `&mut *account_info.try_borrow_mut_data()?` advances the `&mut [u8]` stored inside its `AccountInfo` borrow. The later attempt to deserialize A to repair its link reads the remaining tail rather than its discriminator. The native helper returns `AccountDiscriminatorMismatch`; the rollover transaction fails. Several existing tests inspect original backing buffers or manually simulate unlinking, which misses this reuse error.
-
-**Required fix/check:** Persist/validate the retained predecessor across chunk boundaries, distinguish the real head from a chunk head, and serialize through a local slice cursor without advancing the stored account-data view. Test every split of a chain with head/interior/tail and consecutive departures, then run a second complete rollover and compare reachability with member/funded/voting counts.
+**Required fix/check:** Reconcile the denominator with aggregate junior claims, or constrain spends to prevent the mismatch. Test personal spends above the requester's contribution, unequal junior claims, and claim permutations through actual token transfers.
 
 ### COMFI-AUD-05 — A zero-sized mature electorate grants immature members governance rights
 
@@ -96,49 +55,15 @@ Both maturation checks are conditional on `pool.voting_member_count > 0`. When t
 
 **Required fix/check:** Enforce individual maturation regardless of the aggregate count. Keep any bootstrap exception explicit and limited; retain a deliberate recovery/closure path when no eligible electorate remains. Test zero mature voters with a healthy funding quorum, and a sole eligible founder separately.
 
-### COMFI-AUD-06 — Eviction always subtracts a voter even when its target is ineligible
+### COMFI-AUD-08 — Rollover clients can omit threshold-met proposals
 
-**Locations:** [`required_votes_for_pool`](programs/comfi/src/pool.rs#L1198), [`create_proposal`](programs/comfi/src/pool.rs#L2041), [`vote`](programs/comfi/src/pool.rs#L2157).
+**Locations:** [`buildRolloverRemainingAccounts`](apps/testing/src/backend/localnet.ts#L267), [`processPoolCycleRoll`](scripts/crank-keeper.mjs#L70), [`roll_cycle`](programs/comfi/src/pool.rs#L1952).
 
-The eviction denominator always subtracts one from the mature/funded electorate. The proposal carries only a target key; there is no verified target eligibility snapshot proving that this target was included in the denominator.
+Commit `e64a126` updates the keeper and testing console to use the current timing fields, follow the member pointer chain, and resume bounded member chunks. Both clients select proposals for the final chunk using the pool state available before submitting that transaction. The program applies the last chunk's member transitions and reevaluates the lock before resolving proposals.
 
-**Reproduction:** A healthy three-member pool has two mature funded voters and one unfunded/nonvoting target. With the 6667-bps eviction floor, the real threshold helper requires **one** YES rather than two: it evaluates `ceil((2 - 1) * 6667 / 10000)`. A single eligible voter can remove the third member without the advertised supermajority.
+**Remaining case:** For a threshold-triggered proposal before its deadline, a change in the electorate or lock state during the last chunk can make the proposal eligible under the program's calculation even though the clients omitted its account. When resuming, the clients also pass the already-advanced current cycle to proposal selection while the program resolves against the ending cycle.
 
-**Required fix/check:** Verify the target account and subtract it only when it belongs to the snapshotted eligible electorate. Reject nonexistent/foreign targets at proposal creation. Test funded mature, funded immature, unfunded, leaving, and invalid targets.
-
-### COMFI-AUD-07 — Singleton global initialization trusts the first arbitrary signer
-
-**Locations:** [`InitializeGlobalConfig`](programs/comfi/src/deployer.rs#L90), [`initialize_global_config`](programs/comfi/src/deployer.rs#L161).
-
-The singleton `["global"]` PDA is initialized by any signer, who becomes its permanent administrator and supplies the mint, treasury, and quote authority. Nothing ties initialization to the intended deployer or program upgrade authority. Later updates correctly require the stored administrator, so an attacker winning initialization cannot be displaced through normal instructions.
-
-**Impact condition:** This is a deployment/bootstrap vulnerability while GlobalConfig is absent, not a claim that an already-initialized deployment has been compromised. An attacker monitoring a fresh deployment can initialize first, choose a counterfeit “USDC” mint and their treasury, and control pool-creation pausing and quote authority. The setup script's fetch-before-initialize is not an authorization boundary.
-
-**Required fix/check:** Authenticate the intended bootstrap authority on-chain, for example against verified program upgrade-authority state or an explicit configured initializer. Test an unauthorized first initializer and the legitimate initializer, and verify deployed global addresses/authorities before accepting user funds.
-
-### COMFI-AUD-14 — Pre-funding a candidate member PDA blocks admission
-
-**Location:** [`execute_admit_member`](programs/comfi/src/pool.rs#L2833).
-
-Admission accepts an empty-data candidate PDA and unconditionally invokes System Program `create_account`. A third party can derive the public candidate address from the admission proposal and transfer enough SOL to make it an existing rent-exempt empty system account before execution. `data_is_empty()` still passes, but ordinary `create_account` rejects a destination with a nonzero lamport balance as already in use. Re-proposing the same wallet derives the same blocked PDA. The program has no recovery/allocation path for it; default gated admission also prevents falling back to direct join.
-
-**Local validation:** On an isolated Solana 3.1.10 validator, pre-funding an empty system account with its 890,880-lamport rent exemption left its data empty, and a subsequent ordinary `create_account` simulation failed with `already in use` (System Program error 0). This verifies the System Program precondition used by the trace; the ComFi admission CPI itself was not deployed/executed.
-
-**Impact:** An outsider can veto a governance-approved admission at low cost without any member vote or signature.
-
-**Required fix/check:** Use initialization that handles pre-funded, empty system-owned PDAs: top up rent, then allocate and assign with PDA seeds, validating owner/data carefully. Test admission with zero balance, a rent-exempt pre-funded balance, an already initialized member, and an invalid owner. Validate the complete admission CPI on a local validator.
-
-### COMFI-AUD-08 — Shipped rollover clients are incompatible with current account fields and chunking
-
-**Locations:** [`processPoolCycleRoll`](scripts/crank-keeper.mjs#L60), [keeper proposal selection](scripts/crank-keeper.mjs#L105), [console production rollover](apps/testing/src/backend/localnet.ts#L688).
-
-The keeper reads `pool.cycleDuration` and `pool.startTime`; current Pool fields are `cycleDurationSeconds` and `cycleStartedAt`. Calling the real exported keeper function with the current account shape throws `Cannot read properties of undefined (reading 'toString')` before any crank. The existing keeper test supplies the obsolete fields, so it passes.
-
-There are additional failures after correcting those names: the next boundary must be `cycleStartedAt + cycleDurationSeconds`, not an original-start formula; a pending rollover cursor needs immediate continuation; the console's production `roll_cycle` passes unsorted `.member.all()` results including departed accounts instead of traversing the pointer chain; both clients submit all accounts in one transaction rather than bounded chunks; and proposal selection compares YES counts directly with basis points such as 5001 instead of calculating the required vote count. Threshold-met proposals are consequently omitted until deadline even when they have passed.
-
-**Impact:** The provided automation cannot maintain current pools. Once a cycle expires, program gates block deposits, spending, voting, joining, and other active operations until someone supplies a correct crank manually.
-
-**Required fix/check:** Share a client implementation for current fields, pointer-chain traversal, bounded chunk submission/resumption, and the actual governance threshold rules. Test real decoded account shapes, at least two cycles, shuffled RPC results, departed accounts, a pool exceeding one transaction's account budget, and early threshold resolution.
+**Required fix/check:** Align proposal account selection with the program's ending-cycle and final-chunk rules. Cover eligibility changes during the last chunk and proposal accounts that approach the transaction size limit.
 
 ### COMFI-SEC-03 — `funded_cycle == 0` still confuses previously conferred capital with unfunded deposits
 
@@ -224,7 +149,15 @@ A saved deployment with a confirmed successful signature is reconciled by compar
 
 **Required fix/check:** Reconcile the recorded successful transaction and its immutable creation identity/arguments separately from current mutable state. Continue to reject substituted accounts and preserve genuinely pending receipts. Test successful creation followed by deposit, governance modification, pause/exit, reload, and recovery, plus a conflicting creator taking the same pool ID.
 
-## Verification and limits
+## November 30 review verification
+
+- `npm test` passed all 141 Node tests and the localnet tool checks.
+- `npm run typecheck` passed across all workspaces.
+- `cargo test --locked` passed all 150 Rust tests, including the regressions for the six cleared backend findings.
+- Playwright passed 14 targeted checks covering the People tab, wallet switching, network settings, and faucet errors.
+- `npm run test:e2e:pool-setup` built and deployed both programs to an isolated validator, then stopped before browser execution. `initialize_global_config` rejected the fixture administrator with `Unauthorized` (6009) because the deployment used a different signer as upgrade authority. The SBF build also reported stack offsets above 4,096 bytes in `CreateProposal` and `Vote`.
+
+## Original audit verification and limits
 
 - Baseline: `next-release` at `d7968cc9fc12107e91a5d33c314e83ac69d7dd44`; native probes compile against this checkout's programs and locked dependency versions. The discarded `work` audit commit was removed from local and remote `work` before this review.
 - `npm test`: **129 passed** (5 standalone UserAccount client + 9 console + 111 web + 4 sponsor), with no failed/skipped tests. The console now validates arguments without loading an IDL first; the missing-IDL test failure from the discarded branch audit does not apply here.
@@ -237,6 +170,6 @@ A saved deployment with a confirmed successful signature is reconciled by compar
 - `npm run test:e2e:pool-setup`: **passed**. Both programs built/deployed; the real browser flow created an account, funded its selected wallet, deployed a pool, verified payments, recovered membership after reload, and checked wallet switching. The runner also passed its account/profile negative cases and ordinary ComFi proposal/voting, two real cycle rolls, spender-limit execution, and three rejection/rollback checks.
 - Web production build: **passed**, with existing bundle-size/dynamic-import warnings.
 - `npm run user-account:test-production`: **passed**. The ordinary UserAccount binary built/deployed and rejected bootstrap with `LocalnetOnly`; all three prospective accounts remained absent. Both handlers also contain the explicit compile-feature gate.
-- Independent read-only report review: **APPROVED**. The reviewer independently passed all 129 Node tests and type checks, reran all eight native probes and the JavaScript probes, and checked source/evidence consistency. Approval covers this documentation, not remediation of the open vulnerabilities.
-- Current maximum serialized account sizes: Pool **542**, Member **333**, UserAccount **102**, WalletLink **74**, PasskeyLink **107** bytes. No allocation-size defect is claimed.
+- Independent read-only report review: **APPROVED**. The reviewer independently passed all 129 Node tests and type checks, reran all eight native probes and the JavaScript probes, and checked source/evidence consistency. The approval covered the original audit report.
+- Maximum serialized account sizes at the original audit baseline: Pool **542**, Member **333**, UserAccount **102**, WalletLink **74**, PasskeyLink **107** bytes. No allocation-size defect is claimed.
 - No Devnet/Mainnet transaction/deployment or external notification was performed. Production deployments, live authorities, migrations, real WebAuthn ceremonies, and future authority lifecycle/withdrawal-ticket code are outside this verification. All validator tests use temporary local test funds/signers.

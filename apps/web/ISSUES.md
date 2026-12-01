@@ -2,7 +2,7 @@
 
 This document details critical, high, medium, and architectural misalignments, bugs, and design discrepancies identified in [`apps/web`](../../apps/web) relative to the Solana smart contract, [`TASKLIST.md`](../../TASKLIST.md), and workspace verification rules.
 
-Audited on `next-release` at `d7968cc` (2026-10-29). Removed historical COMFI-WEB-02 and COMFI-WEB-03: browser-wallet localnet pool creation and signing now use `PoolAccountSetup`/`pool-setup.ts`. Public-cluster UserAccount setup remains explicitly deferred. Backend and UserAccount findings are tracked in the [root audit](../../ISSUES.md).
+Audited on `next-release` at `d7968cc` (2026-10-29). Removed historical COMFI-WEB-02 and COMFI-WEB-03: browser-wallet localnet pool creation and signing now use `PoolAccountSetup`/`pool-setup.ts`. Public-cluster UserAccount setup remains explicitly deferred. The November 30, 2026 review removed COMFI-WEB-07 after the People tab added the member directory, vouch lineage, and lifecycle controls in `ab31db3`. Deposit and direct-join controls and deposit history remain in [TASKLIST.md](../../TASKLIST.md#3-comprehensive-pool-understanding-web-app-appsweb). Backend and UserAccount findings are tracked in the [root audit](../../ISSUES.md).
 
 ---
 
@@ -11,10 +11,9 @@ Audited on `next-release` at `d7968cc` (2026-10-29). Removed historical COMFI-WE
 | Issue ID | Severity | Category | Description | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **COMFI-WEB-01** | **Critical** | Architecture / On-Chain State | Invitation webhook pipeline creates simulated mock proposals in `localStorage` instead of dispatching real on-chain `create_proposal(AdmitMember)` transactions | **Open** |
-| **COMFI-WEB-04** | **High** | Feature Completeness | Copilot Supervised (Tier 2) and Autonomous (Tier 3) modes are hardcoded disabled in the UI despite being marked completed | **Open** |
+| **COMFI-WEB-04** | **High** | Feature Completeness | Copilot Supervised (Tier 2) and Autonomous (Tier 3) modes are disabled in the UI | **Open** |
 | **COMFI-WEB-05** | **High** | Architecture / Automation | Copilot autonomous actions (cycle roll, proposal execute, auto-vote) are simulated in-memory audit logs without submitting Solana transactions | **Open** |
 | **COMFI-WEB-06** | **Medium** | React Integration | Disconnected props: `CopilotPanel` is rendered in `App.tsx` without passing `onExecuteProposal` or `onRollCycle` handlers | **Open** |
-| **COMFI-WEB-07** | **High** | Feature Gap | Missing Membership Directory, Vouch Lineage Visualizer, and Member Lifecycle Actions (`leave`, `claim_refund`, `set_paused`) in `apps/web` | **Resolved** |
 | **COMFI-WEB-08** | **Medium** | Feature Gap | Spends & Treasury View (Cycle Limits, Authorizations, Pending Withdrawals) is completely missing from `apps/web` | **Open** |
 | **COMFI-WEB-09** | **Medium** | Rule Violation / Zero-Evasion | `WalletModal.tsx` copyToClipboard silently catches errors and flags success on clipboard failure | **Open** |
 | **COMFI-WEB-10** | **Low** | Error Handling / UX | Submitting invitation acceptance where candidate equals inviter throws uncaught React runtime exception | **Open** |
@@ -30,7 +29,7 @@ Audited on `next-release` at `d7968cc` (2026-10-29). Removed historical COMFI-WE
 - **Severity:** Critical
 - **Category:** Architecture / On-Chain State
 - **Affected Files:** [`apps/web/src/invitation-engine.ts:341-369`](../../apps/web/src/invitation-engine.ts#L341-L369), [`apps/web/src/InviteAcceptanceView.tsx:88-105`](../../apps/web/src/InviteAcceptanceView.tsx#L88-L105), [`apps/web/src/GovernanceView.tsx:86-100`](../../apps/web/src/GovernanceView.tsx#L86-L100)
-- **Tasklist Reference:** Section 4, line 56: `- [x] Implement automated webhook-style listener that detects the recipient's wallet submission and dispatches an AdmitMember governance proposal on behalf of the inviter.`
+- **Tasklist Reference:** [Member invitation and onboarding pipeline](../../TASKLIST.md#4-member-invitation--webhook-like-onboarding-pipeline-appsweb)
 
 #### Description
 When a candidate accepts an invitation in `InviteAcceptanceView`, `submitRecipientWallet()` triggers the webhook listener `dispatchAdmitMemberProposal()`. 
@@ -73,10 +72,10 @@ Integrate `buildGovernanceTransaction` with `kind: 'create'` and `action: { kind
 - **Severity:** High
 - **Category:** Feature Completeness
 - **Affected Files:** [`apps/web/src/CopilotPanel.tsx:48, 92-98`](../../apps/web/src/CopilotPanel.tsx#L48-L98)
-- **Tasklist Reference:** Section 5, lines 63–64: `- [x] Tier 2: Supervised Automation`, `- [x] Tier 3: Autonomous Delegation`
+- **Tasklist Reference:** [ComFi Copilot](../../TASKLIST.md#5-browser-based-delegated-ai-pool-assistant-comfi-copilot-appsweb)
 
 #### Description
-In `TASKLIST.md`, user-configurable risk and autonomy tiers are marked completed. In reality, `CopilotPanel.tsx` contains explicit guard logic that forbids setting the tier to anything other than `advisory`:
+`CopilotPanel.tsx` initializes Copilot in advisory mode and rejects attempts to switch to supervised or autonomous mode:
 ```typescript
 // apps/web/src/CopilotPanel.tsx
 const [config, setConfig] = useState<CopilotConfig>(() => ({ ...loadCopilotConfig(), tier: 'advisory' }))
@@ -104,7 +103,7 @@ Wire transaction signing capabilities (via `wallet.sendTransaction`) into the co
 - **Severity:** High
 - **Category:** Architecture / Automation
 - **Affected Files:** [`apps/web/src/copilot-engine.ts:216-265`](../../apps/web/src/copilot-engine.ts#L216-L265)
-- **Tasklist Reference:** Section 5, lines 65–70: `- [x] Auto-roll cycle`, `- [x] Auto-execute passed proposals`
+- **Tasklist Reference:** [ComFi Copilot](../../TASKLIST.md#5-browser-based-delegated-ai-pool-assistant-comfi-copilot-appsweb)
 
 #### Description
 In `copilot-engine.ts`, evaluation routines for automated cycle rolls, proposal executions, and claims do not broadcast transactions to Solana. Instead, they synthesize local audit objects with `status: 'executed'`, `confidenceScore: 98`, and generated rationale text, appending them to `localStorage`.
@@ -151,48 +150,12 @@ Pass concrete `onExecuteProposal` and `onRollCycle` handlers that construct and 
 
 ---
 
-### COMFI-WEB-07: Unimplemented Membership Directory, Vouch Lineage & Member Lifecycle Actions
-
-- **Severity:** High
-- **Category:** Feature Gap
-- **Status:** Resolved
-- **Affected Files:** [`apps/web/src/App.tsx:592, 605`](../../apps/web/src/App.tsx#L592-L605)
-- **Tasklist Reference:** Section 3, lines 41–45: `- [x] Implement Membership & History View`
-
-#### Description
-While `@comfi/testing` implements comprehensive member management and tests, `apps/web` retains placeholder text:
-- Line 592: `<p>Activity history is not connected yet.</p>`
-- Line 605: `<p>Member directory is not connected yet.</p>`
-- Vouch lineage visualizer is absent.
-- There are no UI controls or transaction builders in `apps/web` for:
-  - `leave_pool`
-  - `claim_closure_refund`
-  - `claim_eviction_refund`
-  - `set_paused`
-  - `deposit`
-  - `join_pool`
-
-#### Impact
-Members cannot inspect the roster of participants, view vouch chains, deposit additional funds, pause their cycle participation, leave the pool, or claim owed liquidation refunds from the web application.
-
-#### Resolution
-Implemented `PeopleView.tsx` component providing:
-- **Member Directory**: Full roster with search filtering, status filtering (`Active`, `Leaving`, `Exited`, `Evicted`), voting maturation indicators, streak, and surplus/obligation accounting.
-- **Vouch Lineage Visualizer**: Hierarchy tree mapping vouch lineage chains from founding roots to invitee leaves.
-- **My Membership Controls**: Interactive lifecycle action execution for `set_paused` (pause/resume cycle rollover), `leave_pool` (voluntary exit), `claim_closure_refund` (post-closure liquidation payout), and `claim_eviction_refund`.
-- **Member Audit History**: Transaction and voting log.
-- Extended `governance.ts` with on-chain `Member` layout decoders and instruction builders for all lifecycle actions adhering strictly to zero-evasion rules.
-- Connected dedicated, accessible `Proposals` and `People` tabs in `App.tsx` alongside right-rail navigation shortcuts.
-- Fully verified via unit tests (`test/governance.test.ts`) and Playwright E2E suite (`e2e/pool-tabs.spec.ts`).
-
----
-
 ### COMFI-WEB-08: Spends & Treasury View Completely Missing from Web App
 
 - **Severity:** Medium
 - **Category:** Feature Gap
 - **Affected Files:** [`apps/web/src/App.tsx`](../../apps/web/src/App.tsx), [`apps/web/src/GovernanceView.tsx`](../../apps/web/src/GovernanceView.tsx)
-- **Tasklist Reference:** Section 3, lines 46–49: `- [ ] Implement Spends & Treasury View`
+- **Tasklist Reference:** [Comprehensive pool web app](../../TASKLIST.md#3-comprehensive-pool-understanding-web-app-appsweb)
 
 #### Description
 No tab, modal, or component exists in `apps/web` for:
