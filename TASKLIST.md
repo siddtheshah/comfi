@@ -99,7 +99,7 @@
 ## 9. Backend Audit Remediation
 - [x] [Completed: Subagent-AUD-04] COMFI-AUD-04: Enforce refund idempotency and reject post-closure eviction
 - [x] [Completed: Subagent-AUD-03] COMFI-AUD-03: Attribute authorized withdrawals to group benefit and reserve senior liabilities in closure
-- [ ] [COMFI-AUD-03](ISSUES.md#comfi-aud-03--junior-closure-refunds-can-still-depend-on-claim-order): Eliminate claim-order dependence for junior refunds after personal spending under a cycle cap.
+- [ ] [Claimed: Subagent-aud03 | Deadline: 2026-12-01T07:47:00Z] COMFI-AUD-03: Attribute spending as shared benefit and eliminate junior refund claim-order dependence.
 - [x] [Completed: Subagent-AUD-02] COMFI-AUD-02: Settle benefit index during rollover and baseline funded status transitions
 - [x] [Completed: Subagent-AUD-01] COMFI-AUD-01: Scale decision denominators and votes by voter funded cycles over proposal lifetime
 - [ ] [COMFI-AUD-01](ISSUES.md#comfi-aud-01--ending-cycle-approvals-still-use-the-next-cycles-voting-denominator): Use the intended voting electorate when resolving proposals across a cycle boundary.
