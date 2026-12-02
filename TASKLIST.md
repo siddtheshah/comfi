@@ -117,3 +117,4 @@
 - [ ] [Claimed: Subagent-Sponsor | Deadline: 2026-12-02T04:00:00Z] COMFI-AUD-10: Implement the versioned, action-bound on-chain sponsor quote signing and client flow.
 - [ ] [Claimed: Subagent-Balance | Deadline: 2026-12-02T04:00:00Z] COMFI-AUD-13: Filter displayed balances by the deployment USDC mint.
 - [ ] [Claimed: Subagent-Authority | Deadline: 2026-12-02T04:00:00Z] UA-AUD-01: Bind UserAccount bootstrap identity to an immutable creation authority.
+- [ ] [Claimed: Subagent-Receipt | Deadline: 2026-12-02T04:00:00Z] UA-AUD-02: Verify the confirmed creation transaction during pool setup recovery.
