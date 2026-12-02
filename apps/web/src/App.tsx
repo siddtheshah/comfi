@@ -328,9 +328,10 @@ export function App() {
         onClose={() => setCopilotOpen(false)}
         selectedPool={selected}
         networkName={NETWORK_LABELS[wallet.network]}
+        rpcUrl={wallet.endpoint}
+        programId={wallet.programId}
         walletConnected={wallet.connected}
         walletAddress={wallet.publicKey}
-
       />
       {accountPoolOpen && <PoolAccountSetup key={`${poolSource}:${wallet.walletMode}`} onClose={() => setAccountPoolOpen(false)} onAccount={() => { setAccountPoolOpen(false); setView('account') }} onCreated={address => {
         setAccountPoolOpen(false)

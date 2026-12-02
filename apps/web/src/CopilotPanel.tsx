@@ -1,6 +1,7 @@
 import { FC, FormEvent, useEffect, useMemo, useState } from 'react'
 import type { PoolItem } from './data'
 import { formatUsdc, quorumHealth } from './solana'
+import { AiBridgesPanel } from './AiBridgesPanel'
 import type {
   AutonomyTier,
   CapabilityToggles,
@@ -26,19 +27,23 @@ interface CopilotPanelProps {
   onClose: () => void
   selectedPool: PoolItem | null
   networkName: string
+  rpcUrl?: string
+  programId?: string
   walletConnected: boolean
   walletAddress?: string
   onExecuteProposal?: (proposalId: number) => Promise<void> | void
   onRollCycle?: () => Promise<void> | void
 }
 
-type Tab = 'chat' | 'autonomy' | 'audit' | 'insights'
+type Tab = 'chat' | 'bridges' | 'autonomy' | 'audit' | 'insights'
 
 export const CopilotPanel: FC<CopilotPanelProps> = ({
   isOpen,
   onClose,
   selectedPool,
   networkName,
+  rpcUrl,
+  programId,
   walletConnected,
   walletAddress,
   onExecuteProposal,
@@ -291,6 +296,13 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
             💬 Assistant
           </button>
           <button
+            className={`copilot-tab ${tab === 'bridges' ? 'active' : ''}`}
+            onClick={() => setTab('bridges')}
+            data-testid="copilot-bridges-tab"
+          >
+            🔌 AI Bridges
+          </button>
+          <button
             className={`copilot-tab ${tab === 'autonomy' ? 'active' : ''}`}
             onClick={() => setTab('autonomy')}
           >
@@ -386,6 +398,14 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
                 </button>
               </form>
             </div>
+          )}
+
+          {/* TAB 1B: Embedded AI Bridges & Local MCP */}
+          {tab === 'bridges' && (
+            <AiBridgesPanel
+              rpcUrl={rpcUrl ?? 'http://127.0.0.1:8899'}
+              programId={programId ?? '3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP'}
+            />
           )}
 
           {/* TAB 2: Autonomy & Risk Settings */}
