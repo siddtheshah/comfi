@@ -3,7 +3,7 @@ import test from 'node:test';
 import { randomBytes } from 'node:crypto';
 import { Keypair, PublicKey } from '@solana/web3.js';
 import { createPasskeyMock, clientData, sha256 } from './passkey-mock.mjs';
-import { addresses, creationPayload, prepareCreation, passkeyInstruction, requireLocalnet, createInstruction } from './client.mjs';
+import { addresses, creationPayload, prepareCreation, passkeyInstruction, requireLocalnet, requireTestRpc, createInstruction } from './client.mjs';
 
 const fixture = () => ({ userId: randomBytes(32), wallet: Keypair.generate().publicKey, payer: Keypair.generate().publicKey, mock: createPasskeyMock(), expiresAt: 1800000000 });
 
@@ -39,6 +39,12 @@ test('reject unsupported RPCs and malformed proof inputs explicitly', async () =
   }
   assert.throws(() => requireLocalnet('invalid'), /Invalid URL/);
   assert.equal(requireLocalnet('http://127.0.0.1:8899'), 'http://127.0.0.1:8899/');
+  assert.throws(() => requireTestRpc('https://api.devnet.solana.com'), /loopback localnet/);
+  assert.equal(requireTestRpc('https://api.devnet.solana.com', { allowDevnet: true }), 'https://api.devnet.solana.com/');
+  assert.equal(requireTestRpc('http://127.0.0.1:8899', { allowDevnet: true }), 'http://127.0.0.1:8899/');
+  for (const url of ['https://api.mainnet-beta.solana.com', 'http://api.devnet.solana.com', 'https://user:pass@api.devnet.solana.com', 'https://evil.example']) {
+    assert.throws(() => requireTestRpc(url, { allowDevnet: true }), /Devnet-enabled scripts|embedded credentials/);
+  }
   assert.throws(() => addresses(Buffer.alloc(31), fixture().wallet, Buffer.alloc(32)), /User ID must be 32 bytes/);
   assert.throws(() => addresses(Buffer.alloc(32), fixture().wallet, Buffer.alloc(31)), /Credential ID must be 32 bytes/);
   assert.throws(() => creationPayload({ ...fixture(), expiresAt: NaN }), /Expiry must/);

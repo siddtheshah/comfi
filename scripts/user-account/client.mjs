@@ -14,6 +14,20 @@ export function requireLocalnet(rpcUrl) {
   return url.toString();
 }
 
+export function requireTestRpc(rpcUrl, { allowDevnet = false } = {}) {
+  if (!allowDevnet) return requireLocalnet(rpcUrl);
+  const url = new URL(rpcUrl);
+  if (url.username || url.password) {
+    throw new Error('Test RPC URL must not contain embedded credentials');
+  }
+  const isLoopback = ['http:', 'https:'].includes(url.protocol) && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  const isDevnet = url.protocol === 'https:' && url.hostname === 'api.devnet.solana.com';
+  if (!isLoopback && !isDevnet) {
+    throw new Error('Devnet-enabled scripts require loopback localnet or https://api.devnet.solana.com');
+  }
+  return url.toString();
+}
+
 export function addresses(userId, wallet, credentialId) {
   if (!Buffer.isBuffer(userId) || userId.length !== 32) throw new Error('User ID must be 32 bytes');
   if (!Buffer.isBuffer(credentialId) || credentialId.length !== 32) throw new Error('Credential ID must be 32 bytes');

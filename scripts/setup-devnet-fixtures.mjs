@@ -8,7 +8,13 @@ import { Connection, Keypair, PublicKey } from '@solana/web3.js';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const runtimeDirectory = resolve(root, 'fixtures/devnet/runtime');
 const manifestPath = resolve(runtimeDirectory, 'public.json');
-const programId = new PublicKey('bBVF974y98aLPaj17NcAFzYSoCENZwaN1rAvt3HfXTY');
+const idl = JSON.parse(await readFile(resolve(root, 'target/idl/comfi.json'), 'utf8'));
+const programId = new PublicKey(idl.address);
+const userAccountIdl = JSON.parse(await readFile(resolve(root, 'target/idl/user_account.json'), 'utf8'));
+const userAccountProgramId = new PublicKey(userAccountIdl.address);
+const bpfLoaderUpgradeable = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
+const [programData] = PublicKey.findProgramAddressSync([programId.toBuffer()], bpfLoaderUpgradeable);
+const [userAccountProgramData] = PublicKey.findProgramAddressSync([userAccountProgramId.toBuffer()], bpfLoaderUpgradeable);
 const rpcUrl = 'https://api.devnet.solana.com';
 const decimals = 6;
 
@@ -60,7 +66,6 @@ const connection = new Connection(rpcUrl, 'confirmed');
 const balance = await connection.getBalance(deployer.publicKey, 'confirmed');
 if (balance === 0) throw new Error(`Deployer ${deployer.publicKey.toBase58()} has no Devnet SOL.`);
 
-const idl = JSON.parse(await readFile(resolve(root, 'target/idl/comfi.json'), 'utf8'));
 const provider = new anchor.AnchorProvider(connection, new anchor.Wallet(deployer), { commitment: 'confirmed' });
 const program = new anchor.Program(idl, provider);
 const [globalConfig] = PublicKey.findProgramAddressSync([Buffer.from('global')], programId);
@@ -74,8 +79,8 @@ let initializeGlobalConfig = null;
 if (existingGlobal) {
   testMint = existingGlobal.usdcMint;
   treasuryTokenAccount = existingGlobal.treasuryUsdc;
-  if (!existingGlobal.admin.equals(deployer.publicKey)) {
-    throw new Error(`GlobalConfig is already administered by ${existingGlobal.admin.toBase58()}, not this deployer.`);
+  if (!existingGlobal.administrator.equals(deployer.publicKey)) {
+    throw new Error(`GlobalConfig is already administered by ${existingGlobal.administrator.toBase58()}, not this deployer.`);
   }
   if (!existingGlobal.quoteAuthority.equals(quoteAuthority.publicKey)) {
     throw new Error(`GlobalConfig already uses quote authority ${existingGlobal.quoteAuthority.toBase58()}; refusing to replace it.`);
@@ -86,8 +91,6 @@ if (existingGlobal) {
   const treasury = await getOrCreateAssociatedTokenAccount(connection, deployer, testMint, deployer.publicKey);
   treasuryTokenAccount = treasury.address;
   createTreasuryTokenAccountSignature = await latestSignature(connection, treasuryTokenAccount);
-  const bpfLoaderUpgradeable = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
-  const [programData] = PublicKey.findProgramAddressSync([programId.toBuffer()], bpfLoaderUpgradeable);
   initializeGlobalConfig = await program.methods
     .initializeGlobalConfig(quoteAuthority.publicKey)
     .accounts({
@@ -106,8 +109,10 @@ const manifest = {
   cluster: 'devnet',
   rpcUrl,
   programId: programId.toBase58(),
-  programData: '6YnjNLg1SE9K4ggWsyT6ejPU1s8XFmozCyrw8232btbm',
-  upgradeAuthority: 'Cu5th5dsqqZ3hQ1MAfNPjwktgb4ktQ4z7yuD5Yvwu14f',
+  programData: programData.toBase58(),
+  userAccountProgramId: userAccountProgramId.toBase58(),
+  userAccountProgramData: userAccountProgramData.toBase58(),
+  upgradeAuthority: deployer.publicKey.toBase58(),
   globalConfig: globalConfig.toBase58(),
   testMint: testMint.toBase58(),
   treasuryAuthority: deployer.publicKey.toBase58(),

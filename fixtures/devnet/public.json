@@ -1,48 +1,88 @@
 {
   "cluster": "devnet",
   "rpcUrl": "https://api.devnet.solana.com",
-  "programId": "bBVF974y98aLPaj17NcAFzYSoCENZwaN1rAvt3HfXTY",
-  "programData": "6YnjNLg1SE9K4ggWsyT6ejPU1s8XFmozCyrw8232btbm",
+  "deployedAt": "2026-12-02",
+  "gitCommit": "54266bc",
+  "programId": "3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP",
+  "programData": "CsYDWbbKZRSE7qWZk3kaqxXEn42GNjUxh9uFrzfgEAbQ",
+  "programDeploySlot": 528722958,
+  "programBinaryLengthBytes": 712648,
+  "programDeploySignature": "39s5EuSf9cxgU1XfXa9KNmnd1WxMDtTgrwAFiy9Bp8PDuyHnSxqJ7FD3Q346V9NdW2MB8svDKn2YC4MeTCdZAbRd",
+  "userAccountProgramId": "7FHwv2r8R8avPiqq7ZaAUx3XYozt36F1zFfoNMHZeJ57",
+  "userAccountProgramData": "CUMZ49PWraqawPjxdhDAQN372gYWFzEraMWCUrTE6xXo",
+  "userAccountDeploySlot": 528723086,
+  "userAccountBinaryLengthBytes": 269952,
+  "userAccountFeatures": ["testing"],
+  "userAccountDeploySignature": "3c8cTmhqt6SLmpQHinh9RjWxSxuzq8bbvaVCf6d7FABd7ZXJcFYBvHchimr7G7S3BmB582jJHKtJSiGNvTGvVNv6",
   "upgradeAuthority": "Cu5th5dsqqZ3hQ1MAfNPjwktgb4ktQ4z7yuD5Yvwu14f",
-  "globalConfig": "BVVfYV2AD4KsGWTF3zge1wfH9sb54he1M83UBWazwrNX",
-  "testMint": "HGwKgUvAsm1tdoujxCF7AViityt7gjPnTcqi4B5d5qtM",
+  "globalConfig": "HD17phvDTYUg1a9WvX7qvbm8RLEKGfrhUP3Y6a3GMjtQ",
+  "testMint": "97dPCCAS4ED9tYn4atM2b2tFsRZDqfu19gaMoPXjvqTN",
   "treasuryAuthority": "Cu5th5dsqqZ3hQ1MAfNPjwktgb4ktQ4z7yuD5Yvwu14f",
-  "treasuryTokenAccount": "5LywXjKyDpBeYwAXz5A9GcPTAjy9GS6wVp7KUb8Q6xAf",
+  "treasuryTokenAccount": "DhRtajueoWx5Uff8EPJFPadZmD4a7kLp9JpkY4dkA72x",
   "quoteAuthority": "ARUqRS7phiw35GvB3qmFyRhDVv3XSXurFBEbSZkBoZfA",
   "members": [],
   "pools": [
     {
-      "id": 0,
-      "address": "H3hTVqczBEqDXw4CPNVXnEdeFSNz1jgY7W2oqMVspm9M",
-      "vault": "5yvucmBWxbbDcEXFgkruWSkHdwL89cpuX9T5ErVYerKf",
+      "id": 3,
+      "address": "6V52NWaTntr8Dwmf4dopZTDhE6E4ty2MFgfWim3XWwcp",
+      "vault": "46fc6m96Vxvz6Cwky1BhVQbzKyJcu5wyzyjKNXoxYTv5",
       "creator": "FoAfHiY4yxfneJ6ogXNf1PzxyC8ykGGVJjyGZAPuFC3k",
       "initialDepositAtomic": "10000000",
       "enrollmentFeeAtomic": "1000000",
       "testingEnabled": false,
-      "transaction": "31CBte7mz6csjMEt7QsJ6qgLa4oojnGMnyNtaACnnzehTfLPwtcCYwQBk8ipp8p9n5BTmpzDcedj2WMmnttV7mvC",
+      "transaction": "3yrbhGw6ZukJTSUkHs8VntumMDUtx97rdmZzUH1fKmvuWo2p7ortUTTkGvqcS2PE8YYPwZ89kZXjuypwRaY7r35s",
       "memberPauseExercise": {
-        "member": "3Rtv7fgs1aU5bKGmFy7bZF34mXu3BVj4Sx9jbVSPccSe",
-        "pauseTransaction": "4tAfMWaqH2FJqAJ19pPNfsaTmhnKy7dYhH8f1bfbYHnn4WdTzsfh56McFWBHyRG5WYs5pwGHLU1RHvS3GC6DBvua",
-        "unpauseTransaction": "FR3DsTNCfsXvHtgtqJhYbP3sS1nh58p3B3BRobLSc62FoVNXtccNsKGvZ7UerYe8jTa88eZZRnWaxpUM4kch5VD",
+        "member": "4U8GYJUkR5ZcHzBHGJgNq5sGKYk8ukHvtYRHesSLn5oC",
+        "pauseTransaction": "4jGgbGvhvL2qXKmo4jYvG7xc9MxDsiTUcTCDRBaN1e4bRENVBxUd8MuhBo957EbNKJRAAXTgvH38ji2BaUxp8sQU",
+        "unpauseTransaction": "42eRocojF25NgeKskkAc476Tqb22qzb76zQY8WXjHtzYsJv25jAazc4hKv24HJhbQmTTK9RF6AxBjvxFET3o743R",
         "finalPaused": false
-      },
-      "solanaCosts": {
-        "poolCreation": {
-          "transactionFeeLamports": 10000,
-          "accountRentLamports": 6334920,
-          "totalCreatorDebitLamports": 6344920
-        },
-        "memberPauseExercise": {
-          "pauseFeeLamports": 5000,
-          "unpauseFeeLamports": 5000,
-          "totalCreatorDebitLamports": 10000
-        }
       }
     }
   ],
+  "verification": {
+    "userAccountBootstrap": {
+      "user": "A7XqRpHyDr11xz9CVjdkTaiPDMFUruyxWnTuQbz6wtxu",
+      "wallet": "5rfXoZugfSmHJ8HMvVeZvH1kNEgDj7dWgkrU16QYMatZ",
+      "walletLink": "6C5Z6JpXHqLmnyN3qH7Bhaick62rYPSRikGFzCePfDvf",
+      "passkey": "CoCG2yjUrRT3yvEfXmNNfXzSHCRsqJupyFzyj8NuHVnL",
+      "signature": "VwVo5bzxmZPDWY5CynieAZGssthwpjs83FnguLnuutNU8B32VZBKkftPJtDG7VuzwbxZ7tYxXBAydoeLbNkXGnw",
+      "transactionBytes": 1114,
+      "computeUnitsConsumed": 44849,
+      "negativeChecksPassed": 17
+    },
+    "userAccountProfile": {
+      "user": "6ov4ay1CXCfbnRM6uRnaSL5zi4VTu46YsBiQYwZ2K1Lx",
+      "createSignature": "2QPQRmXVA6oD9xZ2JPUSs72xjawragvbW8FMcXSpZGqVQrmbcqkbnXW5VeyGpSjymdmzMK8zkB3to6EQgu1PuFPE",
+      "updateSignature": "434s7J2vKm7tr4zdks1G7DBtyn4mLqU5W9vBKy9kpkh221YoVCiWe7Ccwo7wHRqEVkR5LNuURpzVMSsnKqxnqwD9",
+      "nextSequence": "2",
+      "negativeChecksPassed": 9
+    },
+    "poolContractSuite": {
+      "passed": true,
+      "flows": [
+        "create_pool",
+        "create_proposal (SetSpenderLimit)",
+        "roll_cycle",
+        "vote + finalize_proposal",
+        "execute_spender_limit",
+        "request_withdrawal + spend",
+        "run_sponsored_set_alias + leave_pool atomic rejection",
+        "partial_deposit + overfunding_cap_rejection + close_pool + claim_closure_refund"
+      ]
+    }
+  },
   "transactions": {
-    "createMint": "5Q5rjTwqMViuhM78rv5qNyKNENZ941mr91GRRSrMhmVGkQ57yYuqntb56bY8AJiy19YAYgTgPxEuxdSEpRRJTs2d",
-    "createTreasuryTokenAccount": "3dTSNU3UQMHmhXfXpAP1D3RxmRAtc25hXNcbKFWBAuNjLnUPLnL1rBgxFuSWaZLK3AXZdfsakNT3omnKF1wGMoSU",
-    "initializeGlobalConfig": "wBqDDA8zCVuafaPe1ZhdtFMq2Toxgb5tGgLWasq8KZQZXhPXEUjCyr2rM5LkLKAJ5L34Ufib5teFiMjNpUAVgx5"
-  }
+    "createMint": "2mWcrpF2jWRXjxK8CCmiqYXbTA4YmiJwq5METs3GcFmdYBGsm9rGwwK4EuWmaaYoM4MMmAA6yh31CNbav2JeMPPb",
+    "createTreasuryTokenAccount": "5E487n14toe78C4cpyu6yz97soDrV6fBXHww1fvqvbwPRE1n9tYuPwttFpUXdG2JLCwNoCRp1PtRxJ2NNgNPWEbt",
+    "initializeGlobalConfig": "3A8oHMY5YK1gc5CXHU4WGxwdKrokJmnjfc3p6WhqSdvUxAtFRrjXVD7Kysskf9cK9VHWUZAnycjDaNU8XJvxZByf"
+  },
+  "previousDeployments": [
+    {
+      "programId": "bBVF974y98aLPaj17NcAFzYSoCENZwaN1rAvt3HfXTY",
+      "programData": "6YnjNLg1SE9K4ggWsyT6ejPU1s8XFmozCyrw8232btbm",
+      "globalConfig": "BVVfYV2AD4KsGWTF3zge1wfH9sb54he1M83UBWazwrNX",
+      "testMint": "HGwKgUvAsm1tdoujxCF7AViityt7gjPnTcqi4B5d5qtM",
+      "treasuryTokenAccount": "5LywXjKyDpBeYwAXz5A9GcPTAjy9GS6wVp7KUb8Q6xAf"
+    }
+  ]
 }

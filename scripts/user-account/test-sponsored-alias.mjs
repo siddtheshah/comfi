@@ -66,9 +66,21 @@ export async function testSponsoredAlias(program, {
   tx.recentBlockhash = blockhash.blockhash;
   const signed = await wallet.signTransaction(tx);
   const signature = await connection.sendRawTransaction(signed.serialize(), { skipPreflight: true });
-  const confirmation = await connection.confirmTransaction({ signature, ...blockhash }, 'confirmed');
-  assert(confirmation.value.err, 'Expected the validator to reject the sponsored alias update');
-  const failed = await connection.getTransaction(signature, { commitment: 'confirmed' });
+  let status = null;
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    const current = (await connection.getSignatureStatuses([signature])).value[0];
+    if (current && ['confirmed', 'finalized'].includes(current.confirmationStatus)) {
+      status = current;
+      break;
+    }
+    if (await connection.getBlockHeight('confirmed') > blockhash.lastValidBlockHeight) {
+      throw new Error(`Rejected transaction confirmation expired: ${signature}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  assert(status?.err, 'Expected the validator to reject the sponsored alias update');
+  const failed = await connection.getTransaction(signature, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
   assert(failed?.meta?.logMessages, 'Expected program logs for the rejected transaction');
   assert.match(failed.meta.logMessages.join('\n'), /Error Code: MemberNotActive\./);
   assert.deepEqual(await connection.getMultipleAccountsInfo(accounts, 'confirmed'), before);

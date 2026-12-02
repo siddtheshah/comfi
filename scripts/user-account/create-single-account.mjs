@@ -5,16 +5,17 @@ import { fileURLToPath } from 'node:url';
 import * as anchor from '@coral-xyz/anchor';
 import { Connection, Keypair, PublicKey, Transaction, ComputeBudgetProgram } from '@solana/web3.js';
 import { createPasskeyMock, sha256 } from './passkey-mock.mjs';
-import { PROGRAM_ID, prepareCreation, passkeyInstruction, createInstruction, requireLocalnet } from './client.mjs';
+import { PROGRAM_ID, prepareCreation, passkeyInstruction, createInstruction, requireTestRpc } from './client.mjs';
 
 const options = new Map();
 for (const arg of process.argv.slice(2)) {
-  if (['--negative-tests', '--expect-disabled'].includes(arg)) { options.set(arg.slice(2), true); continue; }
+  if (['--negative-tests', '--expect-disabled', '--allow-devnet'].includes(arg)) { options.set(arg.slice(2), true); continue; }
   const match = /^--(rpc-url|payer)=(.+)$/.exec(arg);
   if (!match || options.has(match[1])) throw new Error(`Unsupported or duplicate argument: ${arg}`);
   options.set(match[1], match[2]);
 }
-const rpcUrl = requireLocalnet(options.get('rpc-url') ?? 'http://127.0.0.1:18899');
+const allowDevnet = Boolean(options.get('allow-devnet'));
+const rpcUrl = requireTestRpc(options.get('rpc-url') ?? 'http://127.0.0.1:18899', { allowDevnet });
 if (!options.get('payer')) throw new Error('Missing --payer=<localnet payer keypair path>');
 const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(await readFile(options.get('payer'), 'utf8'))));
 const connection = new Connection(rpcUrl, 'confirmed');
@@ -84,6 +85,7 @@ async function unchanged() {
   assert.deepEqual(state, [null, null, null], 'Rejected creation must not initialize any account');
 }
 async function rejectCreation(name, candidate, pattern, ...rest) {
+  if (allowDevnet) await new Promise((resolve) => setTimeout(resolve, 750));
   await assert.rejects(() => send(candidate, ...rest), pattern);
   await unchanged();
   checks.push(name);

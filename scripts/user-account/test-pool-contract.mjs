@@ -5,22 +5,58 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import * as anchor from '@coral-xyz/anchor';
 import BN from 'bn.js';
-import { Connection, Keypair, PublicKey } from '@solana/web3.js';
+import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js';
 import { getOrCreateAssociatedTokenAccount, mintTo } from '@solana/spl-token';
-import { requireLocalnet } from './client.mjs';
+import { requireTestRpc } from './client.mjs';
 import { testSponsoredAlias } from './test-sponsored-alias.mjs';
 import { confirmWalletTransaction } from '../../apps/web/src/transaction-confirmation.ts';
 
-const connection = new Connection(requireLocalnet(process.argv[2]), 'confirmed');
-assert(process.env.COMFI_LOCALNET_STATE_DIR, 'An isolated fixture directory is required');
-const keypair = async name => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(await readFile(resolve(process.env.COMFI_LOCALNET_STATE_DIR, `${name}.json`), 'utf8'))));
+let rawRpcUrl;
+let allowDevnet = false;
+let administratorPath;
+let creatorPath;
+let quoteAuthorityPath;
+for (const arg of process.argv.slice(2)) {
+  if (arg === '--allow-devnet') { allowDevnet = true; continue; }
+  if (arg.startsWith('--rpc-url=')) { rawRpcUrl = arg.slice('--rpc-url='.length); continue; }
+  if (arg.startsWith('--administrator=')) { administratorPath = arg.slice('--administrator='.length); continue; }
+  if (arg.startsWith('--creator=')) { creatorPath = arg.slice('--creator='.length); continue; }
+  if (arg.startsWith('--quote-authority=')) { quoteAuthorityPath = arg.slice('--quote-authority='.length); continue; }
+  if (!arg.startsWith('--') && !rawRpcUrl) { rawRpcUrl = arg; continue; }
+  throw new Error(`Unsupported argument: ${arg}`);
+}
+const rpcUrl = requireTestRpc(rawRpcUrl, { allowDevnet });
+const connection = new Connection(rpcUrl, 'confirmed');
+const loadKeypair = async path => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(await readFile(path, 'utf8'))));
+const keypair = async name => {
+  if (name === 'administrator' && administratorPath) return loadKeypair(administratorPath);
+  if (name === 'creator' && creatorPath) return loadKeypair(creatorPath);
+  if (name === 'quote-authority' && quoteAuthorityPath) return loadKeypair(quoteAuthorityPath);
+  assert(process.env.COMFI_LOCALNET_STATE_DIR, 'An isolated fixture directory or explicit keypair paths are required');
+  return loadKeypair(resolve(process.env.COMFI_LOCALNET_STATE_DIR, `${name}.json`));
+};
 const administrator = await keypair('administrator'), creator = await keypair('creator');
 const program = new anchor.Program(JSON.parse(await readFile('target/idl/comfi.json', 'utf8')), new anchor.AnchorProvider(connection, new anchor.Wallet(creator), { commitment: 'confirmed' }));
 const pda = (...seeds) => PublicKey.findProgramAddressSync(seeds, program.programId)[0];
 const text = value => Buffer.from(value), number = value => new BN(value).toArrayLike(Buffer, 'le', 8);
 const global = pda(text('global')), config = await program.account.globalConfig.fetch(global);
-const latest = await connection.getLatestBlockhash('confirmed');
-await confirmWalletTransaction(connection, await connection.requestAirdrop(creator.publicKey, 2_000_000_000), latest);
+if (allowDevnet) {
+  if (await connection.getBalance(creator.publicKey, 'confirmed') < 100_000_000) {
+    const latest = await connection.getLatestBlockhash('confirmed');
+    const fundTx = new Transaction().add(SystemProgram.transfer({
+      fromPubkey: administrator.publicKey,
+      toPubkey: creator.publicKey,
+      lamports: 150_000_000,
+    }));
+    fundTx.recentBlockhash = latest.blockhash;
+    fundTx.feePayer = administrator.publicKey;
+    fundTx.sign(administrator);
+    await confirmWalletTransaction(connection, await connection.sendRawTransaction(fundTx.serialize(), { preflightCommitment: 'confirmed' }), latest);
+  }
+} else {
+  const latest = await connection.getLatestBlockhash('confirmed');
+  await confirmWalletTransaction(connection, await connection.requestAirdrop(creator.publicKey, 2_000_000_000), latest);
+}
 const source = await getOrCreateAssociatedTokenAccount(connection, administrator, config.usdcMint, creator.publicKey);
 await mintTo(connection, administrator, config.usdcMint, source.address, administrator, 100_000_000n);
 const tokenProgram = new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
@@ -52,7 +88,7 @@ assert.equal(await connection.getAccountInfo(cycleAddress(0)), null, 'Rejected e
 async function roll({ pool, member }, proposals = []) {
   const state = await program.account.pool.fetch(pool);
   const boundary = Number(state.cycleStartedAt) + Number(state.cycleDurationSeconds);
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + (allowDevnet ? 90_000 : 30_000);
   while (Date.now() < deadline) {
     const time = await connection.getBlockTime(await connection.getSlot('confirmed'));
     if (time !== null && time >= boundary) {
@@ -60,7 +96,7 @@ async function roll({ pool, member }, proposals = []) {
         .remainingAccounts([member, ...proposals].map(pubkey => ({ pubkey, isSigner: false, isWritable: true }))).rpc();
       return;
     }
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await new Promise(resolve => setTimeout(resolve, allowDevnet ? 1500 : 500));
   }
   throw new Error('Cycle boundary did not arrive');
 }

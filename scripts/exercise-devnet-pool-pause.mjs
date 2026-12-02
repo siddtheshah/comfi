@@ -6,8 +6,8 @@ import { Connection, Keypair, PublicKey } from '@solana/web3.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const fixture = JSON.parse(await readFile(resolve(root, 'fixtures/devnet/public.json'), 'utf8'));
-const poolFixture = fixture.pools?.find((pool) => pool.id === 0);
-if (!poolFixture) throw new Error('Pool #0 is not recorded in fixtures/devnet/public.json.');
+const poolFixture = fixture.pools?.[0];
+if (!poolFixture) throw new Error('No test pool is recorded in fixtures/devnet/public.json.');
 const creator = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(await readFile(resolve(root, 'fixtures/devnet/runtime/pool-creator.keypair.json'), 'utf8'))));
 const connection = new Connection(fixture.rpcUrl, 'confirmed');
 const idl = JSON.parse(await readFile(resolve(root, 'target/idl/comfi.json'), 'utf8'));
