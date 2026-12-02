@@ -115,3 +115,4 @@
 - [x] [Completed: Subagent-principal] COMFI-AUD-09: Include partial creator deposits in consumable surplus.
 - [x] [Completed: Subagent-aud11] COMFI-AUD-11: Require eligible active membership for sponsored alias changes.
 - [x] [Completed: Subagent-aud12] COMFI-AUD-12: Preserve invalid stored wallet keys and surface recovery.
+- [ ] [Claimed: Subagent-Sponsor | Deadline: 2026-12-02T04:00:00Z] COMFI-AUD-10: Implement the versioned, action-bound on-chain sponsor quote signing and client flow.
