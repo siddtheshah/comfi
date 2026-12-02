@@ -45,7 +45,7 @@
   - [x] Show votes and submitted proposals in member audit history.
   - [ ] Add deposit events to member audit history.
   - [ ] Add member deposits and a direct-join action for open-admission pools.
-- [ ] Implement Spends & Treasury View:
+- [ ] [Claimed: Subagent-Treasury | Deadline: 2026-12-02T17:24:40Z] Implement Spends & Treasury View:
   - [ ] Active cycle limits and spender authorizations.
   - [ ] Pending withdrawal requests with justification and recipient details.
   - [ ] Historical spend distributions and direct member benefit attribution.
