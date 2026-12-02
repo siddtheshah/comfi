@@ -100,7 +100,7 @@
 - [x] [Completed: Subagent-AUD-04] COMFI-AUD-04: Enforce refund idempotency and reject post-closure eviction
 - [x] [Completed: Subagent-AUD-03] COMFI-AUD-03: Attribute authorized withdrawals to group benefit and reserve senior liabilities in closure
 - [x] [Completed: Subagent-aud03] COMFI-AUD-03: Share spend benefits across funded members, exempt capped spenders, and reserve escrow once.
-- [ ] [COMFI-AUD-03](ISSUES.md#comfi-aud-03--junior-closure-refunds-can-still-depend-on-claim-order): Reconcile the closure denominator with outstanding junior claims.
+- [ ] [Claimed: Subagent-Junior | Deadline: 2026-12-02T04:00:00Z] [COMFI-AUD-03](ISSUES.md#comfi-aud-03--junior-closure-refunds-can-still-depend-on-claim-order): Reconcile the closure denominator with outstanding junior claims.
 - [x] [Completed: Subagent-AUD-02] COMFI-AUD-02: Settle benefit index during rollover and baseline funded status transitions
 - [x] [Completed: Subagent-AUD-01] COMFI-AUD-01: Scale decision denominators and votes by voter funded cycles over proposal lifetime
 - [ ] [Claimed: Subagent-Electorate | Deadline: 2026-12-02T04:00:00Z] [COMFI-AUD-01](ISSUES.md#comfi-aud-01--ending-cycle-approvals-still-use-the-next-cycles-voting-denominator): Use the intended voting electorate when resolving proposals across a cycle boundary.
