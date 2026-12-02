@@ -19,7 +19,7 @@
 - [x] Update testing UI (`apps/testing/src/App.tsx`) with controls for creating, voting on, and executing eviction, admission, and closure proposals.
 
 ## 2. Multi-Network Browser Wallet Integration (`apps/web`)
-- [ ] Research and integrate browser wallet support for localnet (`http://127.0.0.1:8899`), devnet, and testnet:
+- [x] Research and integrate browser wallet support for localnet (`http://127.0.0.1:8899`), devnet, and testnet:
   - [x] [Completed: Codex-Phantom] Support Phantom wallet (`window.solana`) with network switching guidance (Settings -> Developer Settings -> Change Network).
   - [x] [Completed: Subagent-Backpack-Wallet] Support Backpack wallet (`window.backpack`) with native custom RPC configuration.
   - [x] [Completed: Subagent-Web-Wallet] Implement built-in ComFi In-Browser Web Wallet (persistent browser keypair with 1-click generation, import/export, address copy, SOL/USDC balance display, and localnet/devnet airdrop faucet).
@@ -78,7 +78,7 @@
 - [x] Run full workspace unit tests (`npm test`). Verified on November 30, 2026 at `ab31db3` with 141 Node tests and the localnet tool checks passing.
 - [x] Run typechecks (`npm run typecheck`) across `@comfi/web`, `@comfi/testing`, and `@comfi/sponsor-api`. Verified on November 30, 2026 at `ab31db3`.
 - [x] [Completed: Codex-Localnet] Verify localnet compatibility and document instructions for running localnet tests and browser wallet setup.
-- [ ] Bring the ComFi SBF stack offsets for `CreateProposal` and `Vote` within the 4,096-byte limit.
+- [x] Bring the ComFi SBF stack offsets for `CreateProposal` and `Vote` within the 4,096-byte limit. (Fixed in `9cb336a`.)
 
 ## 7. Standalone User Accounts
 - [x] [Completed: Codex-UserAccount] Begin standalone UserAccount implementation according to ADRs 0005/0006; add account-creator deployment and single-account workflow scripts with a passkey mock, without pool integration.
@@ -88,7 +88,6 @@
 ### Account integration follow-ups from the initial UI audit
 - [x] [Completed: Codex-Pool-Account-Rescue] Integrate the selected wallet/UserAccount with pool deployment and derive membership from on-chain wallet links and Member accounts; account bootstrap alone does not establish pool authorization.
 - [x] Correct the browser USDC faucet recipient and error reporting.
-- [ ] Preserve stored wallet identity on corruption.
 - [x] Add a live account-to-pool deployment test with real RPC and wallet signing (`npm run test:e2e:pool-setup`).
 - [x] Align the upgrade authority used by localnet deployment scripts with the administrator used to initialize GlobalConfig, then rerun the live account-to-pool test.
 
@@ -99,10 +98,10 @@
 - [x] [Completed: Subagent-AUD-04] COMFI-AUD-04: Enforce refund idempotency and reject post-closure eviction
 - [x] [Completed: Subagent-AUD-03] COMFI-AUD-03: Attribute authorized withdrawals to group benefit and reserve senior liabilities in closure
 - [x] [Completed: Subagent-aud03] COMFI-AUD-03: Share spend benefits across funded members, exempt capped spenders, and reserve escrow once.
-- [ ] [Claimed: Subagent-Junior | Deadline: 2026-12-02T04:00:00Z] [COMFI-AUD-03](ISSUES.md#comfi-aud-03--junior-closure-refunds-can-still-depend-on-claim-order): Reconcile the closure denominator with outstanding junior claims.
+- [ ] [COMFI-AUD-03](ISSUES.md#comfi-aud-03--junior-closure-refunds-can-still-depend-on-claim-order): Reconcile the closure denominator with outstanding junior claims.
 - [x] [Completed: Subagent-AUD-02] COMFI-AUD-02: Settle benefit index during rollover and baseline funded status transitions
 - [x] [Completed: Subagent-AUD-01] COMFI-AUD-01: Scale decision denominators and votes by voter funded cycles over proposal lifetime
-- [ ] [Claimed: Subagent-Electorate | Deadline: 2026-12-02T04:00:00Z] [COMFI-AUD-01](ISSUES.md#comfi-aud-01--ending-cycle-approvals-still-use-the-next-cycles-voting-denominator): Use the intended voting electorate when resolving proposals across a cycle boundary.
+- [ ] [COMFI-AUD-01](ISSUES.md#comfi-aud-01--ending-cycle-approvals-still-use-the-next-cycles-voting-denominator): Use the intended voting electorate when resolving proposals across a cycle boundary.
 - [x] [Completed: Subagent-SEC-10] COMFI-SEC-10: Member departures corrupt or block linked-list rollover
 - [x] [Completed: Subagent-AUD-06] COMFI-AUD-06: Evicting a nonvoter incorrectly reduces the eligible electorate
 - [x] [Completed: Subagent-AUD-07] COMFI-AUD-07: Singleton global initialization trusts the first arbitrary signer
@@ -114,7 +113,7 @@
 - [x] [Completed: Subagent-principal] COMFI-AUD-09: Include partial creator deposits in consumable surplus.
 - [x] [Completed: Subagent-aud11] COMFI-AUD-11: Require eligible active membership for sponsored alias changes.
 - [x] [Completed: Subagent-aud12] COMFI-AUD-12: Preserve invalid stored wallet keys and surface recovery.
-- [ ] [Claimed: Subagent-Sponsor | Deadline: 2026-12-02T04:00:00Z] COMFI-AUD-10: Implement the versioned, action-bound on-chain sponsor quote signing and client flow.
+- [ ] [COMFI-AUD-10](ISSUES.md#comfi-aud-10--sponsor-quotes-cannot-currently-be-consumed-by-the-program): Implement the versioned, action-bound on-chain sponsor quote signing and client flow.
 - [x] [Completed: Subagent-Balance] COMFI-AUD-13: Filter displayed balances by the deployment USDC mint.
-- [ ] [Claimed: Subagent-Authority | Deadline: 2026-12-02T04:00:00Z] UA-AUD-01: Bind UserAccount bootstrap identity to an immutable creation authority.
-- [ ] [Claimed: Subagent-Receipt | Deadline: 2026-12-02T04:00:00Z] UA-AUD-02: Verify the confirmed creation transaction during pool setup recovery.
+- [ ] [UA-AUD-01](ISSUES.md#ua-aud-01--bootstrap-identifiers-are-not-bound-to-their-intended-initial-authority): Bind UserAccount bootstrap identity to an immutable creation authority.
+- [ ] [UA-AUD-02](ISSUES.md#ua-aud-02--recovery-verifies-mutable-live-state-as-though-it-were-the-original-creation-receipt): Verify the confirmed creation transaction during pool setup recovery.
