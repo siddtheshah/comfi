@@ -1,0 +1,13 @@
+{
+  "name": "ComFi Local MCP",
+  "transport": "streamable-http",
+  "url": "http://127.0.0.1:3847/mcp",
+  "startCommand": "npm run start:http --workspace=@comfi/mcp-server",
+  "env": {
+    "COMFI_RPC_URL": "{{COMFI_RPC_URL}}",
+    "COMFI_PROGRAM_ID": "{{COMFI_PROGRAM_ID}}",
+    "COMFI_APP_URL": "{{COMFI_APP_URL}}",
+    "COMFI_MCP_PORT": "3847"
+  },
+  "notes": "Start the local HTTP bridge, then connect http://127.0.0.1:3847/mcp in ChatGPT Developer Mode (or expose over an HTTPS tunnel such as cloudflared/ngrok if required by ChatGPT web)."
+}

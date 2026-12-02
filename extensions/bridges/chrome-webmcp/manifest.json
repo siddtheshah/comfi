@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "ComFi Local MCP WebMCP Bridge",
+  "version": "0.1.0",
+  "description": "Bridges browser-native AI agents (WebMCP / document.modelContext) to your locally running ComFi MCP HTTP server.",
+  "host_permissions": [
+    "http://127.0.0.1:3847/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "http://127.0.0.1/*",
+        "http://localhost/*",
+        "https://*.comfi.xyz/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

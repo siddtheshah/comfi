@@ -1,0 +1,101 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ComFi Local MCP Bridge",
+    "version": "0.1.0",
+    "description": "Local HTTP bridge to ComFi Solana pool governance tools. All write actions return browser signing links; private keys never leave the user's wallet."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:3847",
+      "description": "Local ComFi MCP HTTP bridge"
+    }
+  ],
+  "paths": {
+    "/tools/comfi_get_network_status": {
+      "post": {
+        "operationId": "getNetworkStatus",
+        "summary": "Check Solana RPC health and ComFi program deployment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": { "type": "object", "properties": {} }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Network status response" } }
+      }
+    },
+    "/tools/comfi_list_pools": {
+      "post": {
+        "operationId": "listPools",
+        "summary": "List on-chain ComFi pools",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": { "type": "object", "properties": {} }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Decoded on-chain pools" } }
+      }
+    },
+    "/tools/comfi_get_pool_governance": {
+      "post": {
+        "operationId": "getPoolGovernance",
+        "summary": "Inspect pool proposals, quorum health, and members",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["poolAddress"],
+                "properties": {
+                  "poolAddress": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Pool governance snapshot" } }
+      }
+    },
+    "/tools/comfi_prepare_action_link": {
+      "post": {
+        "operationId": "prepareActionLink",
+        "summary": "Build a ComFi browser signing link for an action",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["action", "poolAddress"],
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "vote",
+                      "finalize_proposal",
+                      "execute_proposal",
+                      "roll_cycle",
+                      "claim_closure_refund",
+                      "claim_eviction_refund",
+                      "leave_pool"
+                    ]
+                  },
+                  "poolAddress": { "type": "string" },
+                  "proposalId": { "type": "integer", "minimum": 0 },
+                  "voteChoice": { "type": "string", "enum": ["yes", "no"] },
+                  "walletAddress": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Browser signing link payload" } }
+      }
+    }
+  }
+}

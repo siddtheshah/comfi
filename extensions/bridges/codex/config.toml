@@ -1,0 +1,8 @@
+[mcp_servers.comfi]
+command = "node"
+args = ["{{COMFI_REPO_PATH}}/extensions/comfi-mcp/dist/src/cli.js"]
+
+[mcp_servers.comfi.env]
+COMFI_RPC_URL = "{{COMFI_RPC_URL}}"
+COMFI_PROGRAM_ID = "{{COMFI_PROGRAM_ID}}"
+COMFI_APP_URL = "{{COMFI_APP_URL}}"
