@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
-import { defineConfig, loadEnv, type Plugin } from 'vite'
+import { defineConfig, loadEnv, type HtmlTagDescriptor, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { Connection, PublicKey } from '@solana/web3.js'
 
@@ -108,6 +109,114 @@ function mockWalletPoolApi(rpcUrl: string, programIdStr: string): Plugin {
   }
 }
 
+interface ViteExtensionFile {
+  path: string
+  sha256: string
+  githubUrl: string
+}
+
+interface ViteExtensionsManifest {
+  repositoryUrl: string
+  branch: string
+  gitCommit: string
+  manifestGithubUrl: string
+  manifestSha256: string
+  mcpServer: {
+    name: string
+    version: string
+    githubUrl: string
+    sha256: string
+    files: ViteExtensionFile[]
+  }
+  bridges: Array<{
+    id: string
+    name: string
+    githubUrl: string
+    sha256: string
+    files: ViteExtensionFile[]
+  }>
+}
+
+function comfiVerificationMetadataPlugin(): Plugin {
+  const manifestPath = resolve(workspaceRoot, 'extensions/manifest.json')
+  return {
+    name: 'comfi-verification-metadata',
+    transformIndexHtml() {
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as ViteExtensionsManifest
+      const tags: HtmlTagDescriptor[] = [
+        { tag: 'meta', attrs: { name: 'comfi:git-branch', content: manifest.branch }, injectTo: 'head' },
+        { tag: 'meta', attrs: { name: 'comfi:git-commit', content: manifest.gitCommit }, injectTo: 'head' },
+        { tag: 'meta', attrs: { name: 'comfi:extensions-manifest-sha256', content: manifest.manifestSha256 }, injectTo: 'head' },
+        { tag: 'meta', attrs: { name: 'comfi:mcp-server-sha256', content: manifest.mcpServer.sha256 }, injectTo: 'head' },
+        { tag: 'meta', attrs: { name: 'comfi:mcp-server-github', content: manifest.mcpServer.githubUrl }, injectTo: 'head' },
+      ]
+
+      for (const bridge of manifest.bridges) {
+        tags.push(
+          { tag: 'meta', attrs: { name: `comfi:bridge:${bridge.id}:sha256`, content: bridge.sha256 }, injectTo: 'head' },
+          { tag: 'meta', attrs: { name: `comfi:bridge:${bridge.id}:github`, content: bridge.githubUrl }, injectTo: 'head' }
+        )
+      }
+
+      const jsonLd = {
+        '@context': 'https://schema.org',
+        '@type': 'SoftwareApplication',
+        name: 'ComFi',
+        codeRepository: manifest.repositoryUrl,
+        softwareVersion: manifest.mcpServer.version,
+        identifier: {
+          '@type': 'PropertyValue',
+          name: 'extensions-manifest-sha256',
+          value: manifest.manifestSha256,
+        },
+        additionalProperty: [
+          { '@type': 'PropertyValue', name: 'gitCommit', value: manifest.gitCommit },
+          { '@type': 'PropertyValue', name: 'gitBranch', value: manifest.branch },
+          { '@type': 'PropertyValue', name: 'manifestGithubUrl', value: manifest.manifestGithubUrl },
+        ],
+        hasPart: [
+          {
+            '@type': 'SoftwareSourceCode',
+            name: manifest.mcpServer.name,
+            codeRepository: manifest.mcpServer.githubUrl,
+            identifier: `sha256:${manifest.mcpServer.sha256}`,
+            hasPart: manifest.mcpServer.files.map(f => ({
+              '@type': 'CreativeWork',
+              name: f.path,
+              url: f.githubUrl,
+              identifier: `sha256:${f.sha256}`,
+            })),
+          },
+          ...manifest.bridges.map(bridge => ({
+            '@type': 'SoftwareSourceCode',
+            name: bridge.name,
+            codeRepository: bridge.githubUrl,
+            identifier: `sha256:${bridge.sha256}`,
+            hasPart: bridge.files.map(f => ({
+              '@type': 'CreativeWork',
+              name: f.path,
+              url: f.githubUrl,
+              identifier: `sha256:${f.sha256}`,
+            })),
+          })),
+        ],
+      }
+
+      tags.push({
+        tag: 'script',
+        attrs: {
+          type: 'application/ld+json',
+          id: 'comfi-verification-metadata',
+        },
+        children: JSON.stringify(jsonLd),
+        injectTo: 'head',
+      })
+
+      return tags
+    },
+  }
+}
+
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, workspaceRoot, '')
   const rpcUrl = env.VITE_SOLANA_RPC || env.COMFI_LOCALNET_RPC
@@ -128,6 +237,6 @@ export default defineConfig(({ mode }) => {
     define: {
       global: 'globalThis',
     },
-    plugins: [react(), mockWalletPoolApi(rpcUrl, programId)],
+    plugins: [react(), comfiVerificationMetadataPlugin(), mockWalletPoolApi(rpcUrl, programId)],
   }
 })
