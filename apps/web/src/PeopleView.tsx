@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Connection } from '@solana/web3.js'
 import { useWallet } from './wallet'
 import { formatUsdc } from './solana'
+import { DepositHistory } from './DepositHistory'
+import { buildMembershipFundingTransaction, formatFundingAmount, fundingPoolBlocker } from './membership'
 import type { PoolItem } from './data'
 import {
   buildGovernanceTransaction,
@@ -11,6 +13,34 @@ import {
 } from './governance'
 
 const short = (val: string) => (val && val.length > 10 ? `${val.slice(0, 4)}…${val.slice(-4)}` : val)
+
+function FundingForm({ joining, minimum, obligation, disabled, onSubmit }: {
+  joining?: boolean
+  minimum: bigint
+  obligation: bigint
+  disabled: boolean
+  onSubmit: (amount: string) => void
+}) {
+  const [amount, setAmount] = useState('')
+
+  return (
+    <form className="lifecycle-card highlight-card" onSubmit={event => {
+      event.preventDefault()
+      if (!disabled) onSubmit(amount)
+    }}>
+      <h4>{joining ? 'Join with an initial deposit' : 'Deposit USDC'}</h4>
+      <p>{joining
+        ? `The pool requires at least ${formatFundingAmount(minimum)}. Your deposit can fund membership from the next cycle.`
+        : `Deposits add to your surplus for rollover. The pool allows up to ${formatFundingAmount(obligation)} in surplus after a deposit.`}</p>
+      <label className="field-label">
+        {joining ? 'Initial deposit (USDC)' : 'Amount (USDC)'}
+        <input required className="text-input" inputMode="decimal" value={amount} disabled={disabled}
+          onChange={event => setAmount(event.target.value)} />
+      </label>
+      <button type="submit" className="primary" disabled={disabled}>{joining ? 'Join Pool' : 'Deposit USDC'}</button>
+    </form>
+  )
+}
 
 export function PeopleView({
   poolAddress,
@@ -26,17 +56,22 @@ export function PeopleView({
   onRefreshPools?: () => void
 }) {
   const wallet = useWallet()
-  const source = `${wallet.endpoint}:${wallet.programId}:${poolAddress}:${wallet.publicKey ?? ''}`
-  const sourceRef = useRef(source)
-  sourceRef.current = source
+  const source = `${wallet.endpoint}:${wallet.programId}:${poolAddress}:${wallet.walletMode}:${wallet.publicKey ?? ''}`
+  const sourceRef = useRef({ key: source })
+  if (sourceRef.current.key !== source) sourceRef.current = { key: source }
+  const activeSource = sourceRef.current
+  const mounted = useRef(false)
   const revision = useRef(0)
 
   const [loaded, setLoaded] = useState<{ source: string; snapshot: GovernanceSnapshot } | null>(null)
   const snapshot = loaded?.source === source ? loaded.snapshot : null
   const [error, setError] = useState('')
+  const [actionError, setActionError] = useState('')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
+  const inFlight = useRef(new Set<string>())
   const [refresh, setRefresh] = useState(0)
+  const [completedFunding, setCompletedFunding] = useState(0)
 
   // Internal tab within People view
   const [subTab, setSubTab] = useState<'directory' | 'lineage' | 'actions' | 'audit'>('directory')
@@ -46,11 +81,15 @@ export function PeopleView({
   const [confirmLeave, setConfirmLeave] = useState(false)
 
   useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  useEffect(() => {
     let disposed = false
     let pending = false
     setLoaded(null)
     setError('')
-    setBusy(false)
 
     const load = async () => {
       if (pending) return
@@ -62,12 +101,12 @@ export function PeopleView({
           wallet.programId,
           poolAddress
         )
-        if (!disposed && sourceRef.current === source && request === revision.current) {
+        if (!disposed && sourceRef.current === activeSource && request === revision.current) {
           setLoaded({ source, snapshot: result })
           setError('')
         }
       } catch (failure) {
-        if (!disposed && sourceRef.current === source) {
+        if (!disposed && sourceRef.current === activeSource) {
           setLoaded(null)
           setError(failure instanceof Error ? failure.message : String(failure))
         }
@@ -82,19 +121,25 @@ export function PeopleView({
       disposed = true
       clearInterval(timer)
     }
-  }, [source, refresh, wallet.endpoint, wallet.programId, poolAddress])
+  }, [source, activeSource, refresh, wallet.endpoint, wallet.programId, poolAddress])
 
   useEffect(() => {
     setMessage('')
+    setActionError('')
+    setBusy(inFlight.current.has(source))
+    setConfirmLeave(false)
   }, [source])
 
   const members: VotingMember[] = snapshot?.members ?? []
   const own = snapshot?.members.find((m) => m.wallet === wallet.publicKey)
   const canSign = wallet.connected && wallet.walletMode !== 'mock'
+  const admissionOpen = snapshot?.pool.metrics?.admissionMode === 'Open'
+  const metrics = snapshot?.pool.metrics
+  const fundingUnavailable = snapshot && fundingPoolBlocker(snapshot, own ? 'deposit' : 'join')
 
   const copyToClipboard = async (text: string) => {
     if (typeof navigator === 'undefined' || !navigator.clipboard) {
-      setError('Clipboard is not supported in this environment.')
+      setActionError('Clipboard is not supported in this environment.')
       return
     }
     try {
@@ -103,7 +148,7 @@ export function PeopleView({
       setTimeout(() => setCopiedAddress(null), 2000)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      setError(`Failed to copy address to clipboard: ${msg}`)
+      setActionError(`Failed to copy address to clipboard: ${msg}`)
     }
   }
 
@@ -113,33 +158,39 @@ export function PeopleView({
       | { kind: 'leave_pool' }
       | { kind: 'claim_closure_refund' }
       | { kind: 'claim_eviction_refund' }
+      | { kind: 'deposit' | 'join'; amount: string }
   ) => {
-    if (!snapshot || !wallet.publicKey || busy) return
+    if (!snapshot || !wallet.publicKey || !canSign || inFlight.current.has(source)) return
+    inFlight.current.add(source)
     setBusy(true)
-    setError('')
+    setActionError('')
     setMessage('')
     try {
-      const fresh = await fetchGovernance(
-        new Connection(wallet.endpoint, 'confirmed'),
-        wallet.programId,
-        poolAddress
-      )
-      if (sourceRef.current !== source) throw new Error('Wallet or network changed; retry.')
+      const connection = new Connection(wallet.endpoint, 'confirmed')
+      const fresh = await fetchGovernance(connection, wallet.programId, poolAddress)
+      const isFunding = 'amount' in operation
+      const tx = isFunding
+        ? await buildMembershipFundingTransaction(connection, wallet.programId, wallet.publicKey, fresh, operation.kind, operation.amount)
+        : buildGovernanceTransaction(wallet.programId, wallet.publicKey, fresh, operation)
+      if (!mounted.current || sourceRef.current !== activeSource) {
+        throw new Error('The membership view or signing wallet changed. Retry from the selected pool.')
+      }
 
-      const tx = buildGovernanceTransaction(wallet.programId, wallet.publicKey, fresh, operation)
       const signature = await wallet.sendTransaction(tx)
-      if (sourceRef.current === source) {
+      if (mounted.current && sourceRef.current === activeSource) {
         setMessage(`Confirmed transaction: ${signature}`)
+        if (isFunding) setCompletedFunding(count => count + 1)
         setConfirmLeave(false)
         setRefresh((n) => n + 1)
         onRefreshPools?.()
       }
     } catch (failure) {
-      if (sourceRef.current === source) {
-        setError(failure instanceof Error ? failure.message : String(failure))
+      if (mounted.current && sourceRef.current === activeSource) {
+        setActionError(failure instanceof Error ? failure.message : String(failure))
       }
     } finally {
-      if (sourceRef.current === source) setBusy(false)
+      inFlight.current.delete(source)
+      if (mounted.current && sourceRef.current.key === source) setBusy(false)
     }
   }
 
@@ -172,6 +223,9 @@ export function PeopleView({
           </p>
         </div>
         <div style={{ display: 'flex', gap: '8px' }}>
+          {admissionOpen && !fundingUnavailable && canSign && !own && subTab !== 'actions' && (
+            <button className="primary" onClick={() => setSubTab('actions')}>Join Pool</button>
+          )}
           {onInvite && (
             <button className="primary" data-testid="people-invite-btn" onClick={onInvite}>
               ＋ Invite Member
@@ -196,6 +250,7 @@ export function PeopleView({
           </button>
         </p>
       )}
+      {actionError && subTab !== 'actions' && <p className="pool-error" role="alert">{actionError}</p>}
       {message && <p role="status" className="transaction-result toast-inline">{message}</p>}
 
       {/* Metric highlights */}
@@ -379,7 +434,7 @@ export function PeopleView({
                           Vouched by <code title={m.vouchedBy}>{short(m.vouchedBy)}</code> (Depth {m.lineageDepth})
                         </span>
                       ) : (
-                        <span>Founding Member (Depth {m.lineageDepth})</span>
+                        <span>{m.wallet === pool.chain.creator ? 'Founding Member' : 'No voucher'} (Depth {m.lineageDepth})</span>
                       )}
                       <span>Joined cycle {m.joinedCycle.toString()}</span>
                     </div>
@@ -458,22 +513,29 @@ export function PeopleView({
       {/* Subtab 3: My Membership & Actions */}
       {subTab === 'actions' && (
         <div className="my-membership-section" data-testid="my-membership-section">
+          {actionError && <p className="pool-error" role="alert">{actionError}</p>}
           {!wallet.connected ? (
             <div className="empty-notice-card">
               <h3>Connect Your Wallet</h3>
               <p>Connect your wallet to inspect your pool membership and perform lifecycle actions.</p>
             </div>
+          ) : !snapshot ? (
+            null
           ) : !own ? (
             <div className="empty-notice-card">
               <h3>Not an Enrolled Member</h3>
               <p>
                 Wallet <code>{wallet.publicKey}</code> does not currently hold a member account in this pool.
               </p>
-              {onInvite && (
-                <button className="primary" onClick={onInvite}>
-                  Accept an Invite or Join Pool
-                </button>
+              {admissionOpen && fundingUnavailable && <p>{fundingUnavailable}</p>}
+              {admissionOpen && !fundingUnavailable && (
+                canSign
+                  ? <FundingForm key={`${source}:${completedFunding}`} joining minimum={snapshot.pool.minimumDepositAtomic}
+                      obligation={snapshot.pool.memberObligationAmountAtomic} disabled={busy}
+                      onSubmit={amount => void transact({ kind: 'join', amount })} />
+                  : <p>Connect a signing wallet to join this pool.</p>
               )}
+              {metrics?.admissionMode === 'InviteVouched' && <p>An existing member must vouch for your admission.</p>}
             </div>
           ) : (
             <div className="membership-control-panel">
@@ -525,6 +587,16 @@ export function PeopleView({
 
               {/* Action Cards */}
               <div className="lifecycle-actions-grid">
+                {own.status === 'Active' && !fundingUnavailable && (
+                  canSign
+                    ? <FundingForm key={`${source}:${completedFunding}`} minimum={snapshot.pool.minimumDepositAtomic}
+                        obligation={snapshot.pool.memberObligationAmountAtomic} disabled={busy}
+                        onSubmit={amount => void transact({ kind: 'deposit', amount })} />
+                    : <div className="lifecycle-card"><h4>Deposit USDC</h4><p>Connect a signing wallet to deposit.</p></div>
+                )}
+                {own.status === 'Active' && fundingUnavailable && !metrics?.isClosing && (
+                  <div className="lifecycle-card"><h4>Deposit USDC</h4><p>{fundingUnavailable}</p></div>
+                )}
                 {/* 1. Pause / Resume */}
                 <div className="lifecycle-card">
                   <h4>Rollover Pause Status</h4>
@@ -628,7 +700,10 @@ export function PeopleView({
       {subTab === 'audit' && (
         <div className="people-audit-section" data-testid="people-audit-section">
           <h3>Member Audit & Voting Records</h3>
-          <p>Verified historical actions and governance engagement from on-chain accounts.</p>
+          <p>Confirmed deposits and governance participation on the selected network.</p>
+
+          <DepositHistory key={`${source}:${refresh}`} endpoint={wallet.endpoint} programId={wallet.programId}
+            pool={poolAddress} vault={pool.chain.vault} />
 
           <div className="audit-timeline">
             {snapshot?.proposals.map((p) => {

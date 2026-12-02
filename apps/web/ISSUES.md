@@ -2,7 +2,7 @@
 
 This document details critical, high, medium, and architectural misalignments, bugs, and design discrepancies identified in [`apps/web`](../../apps/web) relative to the Solana smart contract, [`TASKLIST.md`](../../TASKLIST.md), and workspace verification rules.
 
-Audited on `next-release` at `d7968cc` (2026-10-29). Removed historical COMFI-WEB-02 and COMFI-WEB-03: browser-wallet localnet pool creation and signing now use `PoolAccountSetup`/`pool-setup.ts`. Public-cluster UserAccount setup remains explicitly deferred. The November 30, 2026 review removed COMFI-WEB-07 after the People tab added the member directory, vouch lineage, and lifecycle controls in `ab31db3`. Deposit and direct-join controls and deposit history remain in [TASKLIST.md](../../TASKLIST.md#3-comprehensive-pool-understanding-web-app-appsweb). Backend and UserAccount findings are tracked in the [root audit](../../ISSUES.md).
+Audited on `next-release` at `d7968cc` (2026-10-29). Removed historical COMFI-WEB-02 and COMFI-WEB-03: browser-wallet localnet pool creation and signing now use `PoolAccountSetup`/`pool-setup.ts`. Public-cluster UserAccount setup remains explicitly deferred. The November 30, 2026 review removed COMFI-WEB-07 after the People tab added the member directory, vouch lineage, and lifecycle controls in `ab31db3`. The People tab now supports signed deposits and direct joins for open-admission pools, and shows confirmed deposits from available network transaction history. Backend and UserAccount findings are tracked in the [root audit](../../ISSUES.md).
 
 ---
 
