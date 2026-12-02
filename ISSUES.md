@@ -1,22 +1,58 @@
-# ComFi and UserAccount backend audit — open issues
+# ComFi security audit
 
-Audited 2026-10-29 on **`next-release`**, code baseline **`d7968cc9fc12107e91a5d33c314e83ac69d7dd44`**. The audit claim commit changes only `TASKLIST.md`. This report supersedes the discarded audit of `work`; all retained findings were rechecked against this branch.
+**December 1, 2026** · `next-release` (audited at `763b5e9`, reconciled with `origin/next-release` at `e667f3a`)
 
-Scope: both Anchor programs (`programs/comfi` and `programs/user-account`), their account constraints and authorization, ComFi accounting/governance/member lifecycle, sponsor quotes, account/profile clients, encrypted authenticator storage, wallet signing/confirmation, account-to-pool creation and recovery, and rollover clients.
+This review covers implemented authorization, fund custody, settlement, and availability in the ComFi and UserAccount programs and their supporting clients. Five new findings from the December 1 review are listed below, followed by the remaining open findings from the prior audit (available in Git at `517da54:ISSUES.md` and updated through `e667f3a`). Findings resolved on `origin/next-release` (`COMFI-AUD-05`, `COMFI-AUD-08`, `COMFI-AUD-09`, `COMFI-AUD-11`, `COMFI-AUD-12`, `COMFI-AUD-13`, `COMFI-SEC-03`) are omitted.
 
-**Current authority boundary:** UserAccount creation/profile updates are an explicitly localnet-only software-authenticator slice. Ordinary builds reject both operations. The browser checks active UserAccount wallet links before pool setup, but ComFi still authorizes pool operations through wallet-bound Member PDAs. Real WebAuthn, wallet/passkey lifecycle, withdrawal tickets, production cluster/origin policy, and UserAccount-based pool authority are documented follow-up work, not implemented security guarantees. Those deliberate scope limits are not counted as vulnerabilities here.
+| ID | Severity | Impact |
+| --- | --- | --- |
+| [COMFI-AUD-15](#comfi-aud-15--an-existing-vault-can-block-all-new-pools) | High | Pool creation can stall at the shared next pool ID. |
+| [COMFI-AUD-16](#comfi-aud-16--closure-can-replace-an-in-use-refund-snapshot) | High | A second approved closure can overwrite closure basis state after settlement begins. |
+| [COMFI-AUD-17](#comfi-aud-17--closure-reserves-eviction-escrow-twice) | Medium | Valid junior refunds can be permanently underpaid while escrow is outstanding *(re-verify after `ae37b39`)*. |
+| [COMFI-AUD-18](#comfi-aud-18--an-accepted-duration-can-freeze-pool-operations) | High | A stored cycle duration can block rollover, voluntary exit, and governance recovery. |
+| [COMFI-AUD-19](#comfi-aud-19--the-testing-api-delegates-local-signers-to-http-callers) | Medium | An exposed testing server lets untrusted HTTP callers use its fixture signers. |
 
-This tracker contains **open findings only**. The November 30, 2026 review used `next-release` at `ab31db3` and reconciled the remediation commits in [TASKLIST.md](TASKLIST.md#9-backend-audit-remediation) with the current code. COMFI-AUD-01 and COMFI-AUD-03 have partial fixes and remain open with updated scope.
+## New findings
 
-## Findings
+### COMFI-AUD-15 — An existing vault can block all new pools
 
-| ID | Severity | Finding | Evidence |
-|---|---|---|---|
-| COMFI-AUD-01 | High | Ending-cycle votes still use the next cycle’s electorate | Current rollover and threshold code trace |
-| COMFI-AUD-03 | High | Junior closure refunds can still depend on claim order | Current spend and settlement code trace |
-| COMFI-AUD-10 | Medium | Sponsor service has no working on-chain quote format/signing adapter | Wire-format comparison |
-| UA-AUD-01 | Medium | A disclosed creation ID can be reserved by another authenticator/wallet | Actual UserAccount local-validator reproduction |
-| UA-AUD-02 | Medium | Successful pool recovery is blocked by subsequent legitimate Member/Pool changes | Executed recovery-helper reproduction |
+`CreatePool` derives the new pool from the shared `GlobalConfig.next_pool_id` and requires unconditional initialization of the pool's associated token account (ATA). The ATA program allows account creation without the vault authority's signature. It rejects the ordinary create operation if the correct ATA already exists. The failed ComFi transaction leaves the counter unchanged, so unrelated creators still target the same blocked pool ID. Existing pools can continue operating. [Pool and vault constraints](programs/comfi/src/deployer.rs#L187), [counter advance](programs/comfi/src/deployer.rs#L364), [SPL ATA processor](https://github.com/solana-program/associated-token-account/blob/main/program/src/processor.rs#L43-L97).
+
+**Fix and regression** — Create or validate the canonical ATA idempotently, checking its token program, mint, address, and pool authority. Keep initialization of Pool and Member accounts one-time. Verify that an existing valid ATA allows pool creation and that a mismatched token account is rejected.
+
+### COMFI-AUD-16 — Closure can replace an in-use refund snapshot
+
+`execute_close_pool` checks the individual proposal's execution state and timing. A pool that is already closing passes the cycle check, and the handler has no separate open-pool check. While `ae37b39` guarded `snapshot_closure_vault` with `has_snapshotted_closure`, `enter_closure` still unconditionally overwrites `closing_non_conferred_basis` and `closing_conferred_pool_capital` on a second approved closure execution after settlement has begun. Each member can claim only once. [Cycle guard](programs/comfi/src/pool.rs#L923), [closure basis](programs/comfi/src/pool.rs#L931), [closure execution](programs/comfi/src/pool.rs#L2486), [claim accounting](programs/comfi/src/pool.rs#L2792).
+
+**Fix and regression** — Make closing a one-way transition and preserve the first settlement basis after manual or automatic closure. Verify that a second approved closure leaves the basis and every unpaid member's entitlement intact after a partial settlement.
+
+### COMFI-AUD-17 — Closure reserves eviction escrow twice
+
+An escrowed eviction refund stays inside `total_non_conferred_capital` and is also tracked in `total_escrowed_surplus`. Both counters decrease on escrow payout. At baseline `763b5e9`, the junior closure clamp added the escrow counter to the non-conferred balance, reserving the same liability twice. *(Note: `ae37b39` subsequently updated `closure_conferred_refund` to reserve unpaid eviction escrow once as part of `total_non_conferred_capital` and added `test_audit_03_eviction_escrow_and_junior_refund_pay_in_either_order`; re-verify against an actual escrowed eviction flow before closing.)* [ADR invariant](programs/comfi/adrs/0003-member-voluntary-exit-and-governance-eviction.md#L219).
+
+**Fix and regression** — Reserve each liability once and document whether the escrow counter is a subset of non-conferred capital. Use state produced by an actual escrowed eviction in the regression. Check junior and escrow payouts in either order.
+
+### COMFI-AUD-18 — An accepted duration can freeze pool operations
+
+Pool creation and governance configuration updates accept any positive `i64` cycle duration. Both rollover and the cycle freshness guard later add that duration to the cycle start using checked arithmetic. If the sum overflows after initialization or after an approved update takes effect, rollover and the operations that depend on a current cycle fail. Those operations include voluntary exit, executing closure, and proposing or executing a corrective configuration change. A faulty update can therefore strand an existing pool's funds. Staging an update requires governance approval. [Creation validation](programs/comfi/src/deployer.rs#L48), [cycle guard](programs/comfi/src/pool.rs#L897), [rollover](programs/comfi/src/pool.rs#L1952), [configuration execution](programs/comfi/src/pool.rs#L2498), [voluntary exit](programs/comfi/src/pool.rs#L2820).
+
+**Fix and regression** — Define a practical upper bound and use shared validation on creation and configuration updates. Cover overflow at the rollover boundary and a migration or recovery path for pools that already store invalid durations.
+
+### COMFI-AUD-19 — The testing API delegates local signers to HTTP callers
+
+The Vite development middleware accepts unauthenticated JSON requests to its action endpoint. It accepts requests independently of content type and origin, then uses server-held keys to sign actions such as changing the global pause flag. The scope is the testing development server and the signers and cluster configured for it. A network-exposed or forwarded instance can give untrusted callers those capabilities for the configured environment. The backend accepts a configurable RPC URL. [HTTP handler](apps/testing/vite.config.ts#L42), [RPC and signers](apps/testing/src/backend/localnet.ts#L356), [administrator action](apps/testing/src/backend/localnet.ts#L755).
+
+**Fix and regression** — Restrict the signing API to authenticated fixture use on the intended local validator. Enforce a request-origin policy and a body-size limit at the route. Verify that unauthenticated and cross-origin requests are rejected before loading keys or reaching the RPC.
+
+## Continuing security findings
+
+| ID | Severity | Impact |
+| --- | --- | --- |
+| [COMFI-AUD-01](#comfi-aud-01--ending-cycle-approvals-still-use-the-next-cycles-voting-denominator) | High | Changes in the funded electorate can lower the approval threshold for votes cast in the ending cycle. |
+| [COMFI-AUD-03](#comfi-aud-03--junior-closure-refunds-can-still-depend-on-claim-order) | High | Closure uses remaining conferred capital as its denominator, which can be smaller than the sum of outstanding junior claims. |
+| [COMFI-AUD-10](#comfi-aud-10--sponsor-quotes-cannot-currently-be-consumed-by-the-program) | Medium | Sponsor service has no working on-chain quote format/signing adapter. |
+| [UA-AUD-01](#ua-aud-01--bootstrap-identifiers-are-not-bound-to-their-intended-initial-authority) | Medium, localnet | A disclosed creation ID can be reserved by another authenticator/wallet. |
+| [UA-AUD-02](#ua-aud-02--recovery-verifies-mutable-live-state-as-though-it-were-the-original-creation-receipt) | Medium | Successful pool recovery is blocked by subsequent legitimate Member/Pool changes. |
 
 ### COMFI-AUD-01 — Ending-cycle approvals still use the next cycle's voting denominator
 
@@ -52,8 +88,6 @@ Separately, the advertised `actionDigest` and program binding are absent from th
 
 The UserAccount PDA is derived only from a caller-selected `user_id`. The wallet and authenticator must authorize the contents of their own request, but there is no ownership proof for the identifier itself. A different wallet/authenticator can submit an independently valid bootstrap using the same disclosed ID before the intended creation is included.
 
-**Actual local-validator reproduction:** Prepare a victim credential and bootstrap transaction, then generate another credential with the same `userId` and a different P-256 key/wallet. Both requests derive the same UserAccount but different links. Submit the second request first: it succeeds, sets sequence 1, and links the second wallet/key. The original creation then fails because the UserAccount is already initialized; the victim client's readback fails because its wallet/passkey links are missing. No victim wallet or authenticator signature was used by the second request. The UI persists the original encrypted credential before submission and offers retries using that same ID, so ordinary retry/load cannot recover from the collision.
-
 **Impact/conditions:** This is a targeted denial of signup/recovery once a pending creation ID becomes observable (for example to the submitting RPC or transaction processor). It is **not** a takeover of an already-created identity or a claim of a production passkey exploit; current account operations are test-build-only. Random 256-bit IDs prevent blind guessing, but do not prevent this disclosed-ID race.
 
 **Required fix/check:** Bind initial identifier allocation to an authenticated immutable creation authority/commitment while keeping later wallet rotations independent of that immutable seed. Provide an explicit, safe conflict recovery path that preserves existing encrypted material. Test two independently signed requests for the same disclosed ID and verify the intended authority cannot be displaced by transaction ordering.
@@ -64,33 +98,10 @@ The UserAccount PDA is derived only from a caller-selected `user_id`. The wallet
 
 A saved deployment with a confirmed successful signature is reconciled by comparing the current Member deposit total/status and current Pool configuration with the original form. These fields can legitimately change after creation. There is no historical transaction verification or reconciliation path distinguishing a valid subsequent change from a failed/mismatched deployment.
 
-**Executed reproduction against the actual helper:** A matching confirmed setup first returns `verified`. Increase the Member's `deposited_total` by one legitimate deposit, leaving creator, pool, wallet link, ownership, and signature unchanged. Checking the same successful receipt now throws `Pool or Member state does not match the approved setup`. The same happens after valid governance configuration changes or a later departure. This matters after an uncertain confirmation/reload while the pool is used through another client.
-
 **Impact:** `PoolAccountSetup` retains the pending record on this error and disables new form input. Every retry re-enters the same failing verification; neither successful recovery nor a deliberate new deployment is available through the form.
 
 **Required fix/check:** Reconcile the recorded successful transaction and its immutable creation identity/arguments separately from current mutable state. Continue to reject substituted accounts and preserve genuinely pending receipts. Test successful creation followed by deposit, governance modification, pause/exit, reload, and recovery, plus a conflicting creator taking the same pool ID.
 
-## November 30 review verification
+## Verification
 
-- `npm test` passed all 141 Node tests and the localnet tool checks.
-- `npm run typecheck` passed across all workspaces.
-- `cargo test --locked` passed all 150 Rust tests, including the regressions for the six cleared backend findings.
-- Playwright passed 14 targeted checks covering the People tab, wallet switching, network settings, and faucet errors.
-- `npm run test:e2e:pool-setup` built and deployed both programs to an isolated validator, then stopped before browser execution. `initialize_global_config` rejected the fixture administrator with `Unauthorized` (6009) because the deployment used a different signer as upgrade authority. The SBF build also reported stack offsets above 4,096 bytes in `CreateProposal` and `Vote`.
-
-## Original audit verification and limits
-
-- Baseline: `next-release` at `d7968cc9fc12107e91a5d33c314e83ac69d7dd44`; native probes compile against this checkout's programs and locked dependency versions. The discarded `work` audit commit was removed from local and remote `work` before this review.
-- `npm test`: **129 passed** (5 standalone UserAccount client + 9 console + 111 web + 4 sponsor), with no failed/skipped tests. The console now validates arguments without loading an IDL first; the missing-IDL test failure from the discarded branch audit does not apply here.
-- `npm run typecheck`: **passed** across all workspaces.
-- `cargo test --locked`: **108 passed** (102 ComFi, 6 UserAccount), no failures/ignored tests. Existing Anchor macro-configuration and unused-variable warnings remain.
-- Eight additional native probes against the actual ComFi helpers confirmed the two registry failures, both benefit-transition errors, changed-electorate approval with a healthy funded quorum, wrong eviction threshold, cycle-zero reclassification, and partial-creator funding gap. The probes assert observed defects, not successful fixes. They do not execute token-transfer handlers or replace validator integration tests.
-- JavaScript probes executed current keeper, maturity eligibility, wallet storage/balance, and pending-deployment recovery code. A separate settlement-formula model demonstrated claim-order dependence; that formula model is not itself a token-transfer test.
-- `npm run user-account:test-workflow`: **passed** on an isolated Solana 3.1.10 validator after Anchor 1.1.2 build/deploy. It verified sponsored bootstrap and browser-client profile updates, **17 rejected bootstrap cases** and **9 rejected profile cases**, including invalid signatures, substituted wallet/payer/arguments, missing proofs/signatures, expiry, sequence, and replay. No signature or sequence bypass was found in this supported mock policy.
-- Additional local-validator probes executed the creation-ID race in UA-AUD-01 and the System Program pre-funding rejection used in COMFI-AUD-14. The latter validates the System Program precondition, not the full ComFi admission CPI.
-- `npm run test:e2e:pool-setup`: **passed**. Both programs built/deployed; the real browser flow created an account, funded its selected wallet, deployed a pool, verified payments, recovered membership after reload, and checked wallet switching. The runner also passed its account/profile negative cases and ordinary ComFi proposal/voting, two real cycle rolls, spender-limit execution, and three rejection/rollback checks.
-- Web production build: **passed**, with existing bundle-size/dynamic-import warnings.
-- `npm run user-account:test-production`: **passed**. The ordinary UserAccount binary built/deployed and rejected bootstrap with `LocalnetOnly`; all three prospective accounts remained absent. Both handlers also contain the explicit compile-feature gate.
-- Independent read-only report review: **APPROVED**. The reviewer independently passed all 129 Node tests and type checks, reran all eight native probes and the JavaScript probes, and checked source/evidence consistency. The approval covered the original audit report.
-- Maximum serialized account sizes at the original audit baseline: Pool **542**, Member **333**, UserAccount **102**, WalletLink **74**, PasskeyLink **107** bytes. No allocation-size defect is claimed.
-- No Devnet/Mainnet transaction/deployment or external notification was performed. Production deployments, live authorities, migrations, real WebAuthn ceremonies, and future authority lifecycle/withdrawal-ticket code are outside this verification. All validator tests use temporary local test funds/signers.
+The new findings are based on source tracing against the checked-out code, the locked Anchor implementation, and the upstream SPL ATA processor. Existing suites passed with `npm test`, `npm run typecheck`, and `cargo test --locked` (150 Rust tests) at `763b5e9`. The new scenarios have no transaction-level verification in this review. No deployment or live-cluster state was checked.
