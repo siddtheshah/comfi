@@ -88,7 +88,6 @@
 ### Account integration follow-ups from the initial UI audit
 - [x] [Completed: Codex-Pool-Account-Rescue] Integrate the selected wallet/UserAccount with pool deployment and derive membership from on-chain wallet links and Member accounts; account bootstrap alone does not establish pool authorization.
 - [x] Correct the browser USDC faucet recipient and error reporting.
-- [ ] Filter displayed balances by the deployment USDC mint.
 - [ ] Preserve stored wallet identity on corruption.
 - [x] Add a live account-to-pool deployment test with real RPC and wallet signing (`npm run test:e2e:pool-setup`).
 - [x] Align the upgrade authority used by localnet deployment scripts with the administrator used to initialize GlobalConfig, then rerun the live account-to-pool test.
@@ -116,3 +115,4 @@
 - [x] [Completed: Subagent-aud11] COMFI-AUD-11: Require eligible active membership for sponsored alias changes.
 - [x] [Completed: Subagent-aud12] COMFI-AUD-12: Preserve invalid stored wallet keys and surface recovery.
 - [ ] [Claimed: Subagent-Sponsor | Deadline: 2026-12-02T04:00:00Z] COMFI-AUD-10: Implement the versioned, action-bound on-chain sponsor quote signing and client flow.
+- [ ] [Claimed: Subagent-Balance | Deadline: 2026-12-02T04:00:00Z] COMFI-AUD-13: Filter displayed balances by the deployment USDC mint.
