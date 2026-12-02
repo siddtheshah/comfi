@@ -38,7 +38,7 @@
   - [x] Interactive Voting modal with voting power breakdown (funded status, streak, voter maturation).
   - [x] 1-Click Proposal Execution for eligible proposals meeting threshold or deadline requirements.
   - [x] "Create Proposal" dialog supporting all proposal types.
-- [ ] Implement Membership & History View:
+- [ ] [Claimed: Subagent-Membership | Deadline: 2026-12-02T17:24:21Z] Implement Membership & History View:
   - [x] Member directory showing roles, status (`Active`, `Leaving`, `Exited`, `Evicted`), streak, funded status, and pause status.
   - [x] Vouch lineage visualizer showing invitation depth and vouched-by chain.
   - [x] Member actions: Leave Pool, Claim Closure Refund, Claim Eviction Refund, Pause/Unpause Rollover.
