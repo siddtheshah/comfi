@@ -1,0 +1,211 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import type { AddressInfo } from 'node:net'
+import { PublicKey } from '@solana/web3.js'
+import {
+  formatUsdc,
+  prepareActionLink,
+  validateClientConfig,
+  type ComfiRpcClient,
+} from '../src/comfi-client.js'
+import {
+  COMFI_MCP_TOOLS,
+  ComfiMcpServer,
+  MCP_PROTOCOL_VERSION,
+  MCP_SERVER_NAME,
+  createLocalHttpServer,
+} from '../src/mcp-server.js'
+
+const SAMPLE_PROGRAM_ID = '3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP'
+const SAMPLE_POOL_ADDRESS = 'GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB'
+const SAMPLE_WALLET = new PublicKey(Uint8Array.from({ length: 32 }, (_, i) => i + 1)).toBase58()
+
+function createMockClient(): ComfiRpcClient {
+  const config = validateClientConfig({
+    rpcUrl: 'http://127.0.0.1:8899',
+    programId: SAMPLE_PROGRAM_ID,
+    appUrl: 'http://127.0.0.1:5173',
+  })
+
+  return {
+    getConfig: () => ({ ...config }),
+    async getNetworkStatus() {
+      return {
+        rpcUrl: config.rpcUrl,
+        programId: config.programId,
+        slot: 12345,
+        blockTime: 1764640000,
+        programDeployed: true,
+      }
+    },
+    async listPools() {
+      return [
+        {
+          address: SAMPLE_POOL_ADDRESS,
+          id: 1,
+          creator: SAMPLE_WALLET,
+          vault: SAMPLE_WALLET,
+          vaultBalanceUsdc: '$250.00 USDC',
+          vaultBalanceAtomic: '250000000',
+          memberCap: 10,
+          memberCount: 4,
+          minimumDepositUsdc: '$25.00 USDC',
+          memberObligationUsdc: '$50.00 USDC',
+          voteThresholdBps: 6000,
+          currentCycle: '3',
+          cycleDurationSeconds: '604800',
+          cycleStartedAt: '1764600000',
+          isCycleOverdue: false,
+          quorumHealth: { participationBps: 7500, satisfied: true },
+          metrics: null,
+        },
+      ]
+    },
+    async getPoolGovernance(poolAddress: string) {
+      const pools = await this.listPools()
+      return {
+        pool: { ...pools[0], address: poolAddress },
+        proposals: [],
+        members: [],
+      }
+    },
+    async getMemberStatus(poolAddress: string, walletAddress: string) {
+      return {
+        poolAddress,
+        walletAddress,
+        member: null,
+      }
+    },
+  }
+}
+
+test('formatUsdc formats atomic USDC amounts cleanly', () => {
+  assert.equal(formatUsdc(0n), '$0.00 USDC')
+  assert.equal(formatUsdc(1_500_000n), '$1.5 USDC')
+  assert.equal(formatUsdc(250_000_000n), '$250.00 USDC')
+})
+
+test('prepareActionLink builds valid browser signing deep-links and rejects invalid args', () => {
+  const link = prepareActionLink('http://127.0.0.1:5173/', {
+    action: 'vote',
+    poolAddress: SAMPLE_POOL_ADDRESS,
+    proposalId: 4,
+    voteChoice: 'yes',
+    walletAddress: SAMPLE_WALLET,
+  })
+  assert.equal(link.requiresWalletSignature, true)
+  assert.ok(link.url.startsWith('http://127.0.0.1:5173/?'))
+  const parsed = new URL(link.url)
+  assert.equal(parsed.searchParams.get('comfiAction'), 'vote')
+  assert.equal(parsed.searchParams.get('pool'), SAMPLE_POOL_ADDRESS)
+  assert.equal(parsed.searchParams.get('proposalId'), '4')
+  assert.equal(parsed.searchParams.get('choice'), 'yes')
+  assert.equal(parsed.searchParams.get('wallet'), SAMPLE_WALLET)
+
+  assert.throws(
+    () =>
+      prepareActionLink('http://127.0.0.1:5173', {
+        action: 'vote',
+        poolAddress: SAMPLE_POOL_ADDRESS,
+        proposalId: 4,
+      }),
+    /voteChoice/
+  )
+
+  assert.throws(
+    () =>
+      prepareActionLink('http://127.0.0.1:5173', {
+        action: 'execute_proposal',
+        poolAddress: 'not-a-pubkey',
+        proposalId: 1,
+      }),
+    /Non-base58|Invalid public key/i
+  )
+})
+
+test('ComfiMcpServer handles initialize, tools/list, tools/call, resources, and prompts', async () => {
+  const server = new ComfiMcpServer(createMockClient())
+
+  const init = await server.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'initialize' })
+  assert.equal((init?.result as { protocolVersion: string }).protocolVersion, MCP_PROTOCOL_VERSION)
+  assert.equal((init?.result as { serverInfo: { name: string } }).serverInfo.name, MCP_SERVER_NAME)
+
+  const toolsResp = await server.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
+  const listed = (toolsResp?.result as { tools: typeof COMFI_MCP_TOOLS }).tools
+  assert.equal(listed.length, COMFI_MCP_TOOLS.length)
+
+  const listPools = await server.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'comfi_list_pools', arguments: {} },
+  })
+  const pools = (listPools?.result as { structuredContent: Array<{ id: number }> }).structuredContent
+  assert.equal(pools.length, 1)
+  assert.equal(pools[0].id, 1)
+
+  const prep = await server.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: {
+      name: 'comfi_prepare_action_link',
+      arguments: {
+        action: 'roll_cycle',
+        poolAddress: SAMPLE_POOL_ADDRESS,
+      },
+    },
+  })
+  const prepared = (prep?.result as { structuredContent: { url: string } }).structuredContent
+  assert.ok(prepared.url.includes('comfiAction=roll_cycle'))
+
+  const configRes = await server.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'resources/read',
+    params: { uri: 'comfi://config' },
+  })
+  assert.ok(JSON.stringify(configRes?.result).includes(SAMPLE_PROGRAM_ID))
+
+  const promptRes = await server.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'prompts/get',
+    params: { name: 'audit-pool-governance', arguments: { poolAddress: SAMPLE_POOL_ADDRESS } },
+  })
+  assert.ok(JSON.stringify(promptRes?.result).includes(SAMPLE_POOL_ADDRESS))
+})
+
+test('Local HTTP bridge serves /health, /tools, /mcp, and /tools/:name', async () => {
+  const server = new ComfiMcpServer(createMockClient())
+  const httpServer = createLocalHttpServer(server)
+
+  await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', resolve))
+  const { port } = httpServer.address() as AddressInfo
+  const base = `http://127.0.0.1:${port}`
+
+  try {
+    const health = await fetch(`${base}/health`).then(r => r.json() as Promise<{ status: string }>)
+    assert.equal(health.status, 'ok')
+
+    const tools = await fetch(`${base}/tools`).then(r => r.json() as Promise<{ tools: unknown[] }>)
+    assert.equal(tools.tools.length, COMFI_MCP_TOOLS.length)
+
+    const rpc = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'ping' }),
+    }).then(r => r.json() as Promise<{ id: number; result: Record<string, unknown> }>)
+    assert.equal(rpc.id, 10)
+    assert.deepEqual(rpc.result, {})
+
+    const restTool = await fetch(`${base}/tools/comfi_get_network_status`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    }).then(r => r.json() as Promise<{ structuredContent: { programDeployed: boolean } }>)
+    assert.equal(restTool.structuredContent.programDeployed, true)
+  } finally {
+    await new Promise<void>(resolve => httpServer.close(() => resolve()))
+  }
+})

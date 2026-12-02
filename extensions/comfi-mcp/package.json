@@ -1,0 +1,28 @@
+{
+  "name": "@comfi/mcp-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Model Context Protocol (MCP) server for interfacing AI assistants with ComFi Solana pools.",
+  "type": "module",
+  "main": "./dist/src/mcp-server.js",
+  "bin": {
+    "comfi-mcp": "./dist/src/cli.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/src/cli.js",
+    "start:http": "node dist/src/cli.js --http",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "check": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@solana/web3.js": "^1.98.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
