@@ -52,7 +52,7 @@
 
 ## 4. Member Invitation & Webhook-Like Onboarding Pipeline (`apps/web`)
 - [x] [Completed: Subagent-Member-Invitation] Implement "Create Pool" modal with admission mode selection (`InviteVouched` or `Open`), member obligation, cycle duration, and quorum parameters.
-- [ ] Implement "Invite Members" workflow:
+- [ ] [Claimed: Codex-Invitations | Deadline: 2026-12-02T17:42:26Z] Implement "Invite Members" workflow:
   - [x] Generate invitation payload and sharable link/email message containing pool address and inviter identity.
   - [x] Provide recipient acceptance view where the invitee connects their wallet or submits their wallet address.
   - [ ] Implement automated webhook-style listener that detects the recipient's wallet submission and dispatches an `AdmitMember` governance proposal on behalf of the inviter.
