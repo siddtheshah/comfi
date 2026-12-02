@@ -1,0 +1,67 @@
+.treasury-view {
+  min-width: 0;
+}
+
+.treasury-view > section {
+  margin-block: 24px;
+}
+
+.treasury-view > section h3 {
+  margin: 0 0 10px;
+  font: 600 20px 'Playfair Display', serif;
+}
+
+.treasury-view > section > p {
+  color: #53645a;
+  font-size: 13px;
+  line-height: 1.55;
+  margin: 0 0 12px;
+}
+
+.treasury-record {
+  background: #fffefa;
+  border: 1px solid #d9ded8;
+  border-radius: 12px;
+  margin-bottom: 10px;
+  padding: 15px;
+}
+
+.treasury-record-heading {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.treasury-record-details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px 20px;
+  margin: 0;
+}
+
+.treasury-record-details > div {
+  min-width: 0;
+}
+
+.treasury-record-details > .treasury-address {
+  flex: 0 0 100%;
+}
+
+.treasury-record-details dt {
+  color: #53645a;
+  font-size: 12px;
+}
+
+.treasury-record-details dd {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.treasury-record-details .treasury-address dd {
+  font: 12px 'DM Mono', monospace;
+}

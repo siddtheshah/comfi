@@ -26,6 +26,7 @@ export type VotingMember = {
   isFunded: boolean
   depositedTotal: bigint
   totalContributions: bigint
+  surplusCycle: bigint
   fundedCycle: bigint
   isPaused: boolean
   nextMember: string | null
@@ -34,6 +35,8 @@ export type VotingMember = {
   isMaturedVoter: boolean
   surplusAmount: bigint
   totalWithdrawn: bigint
+  lastBenefitIndex: bigint
+  cumulativeBenefitReceived: bigint
   closureClaimed: boolean
   claimableSurplusEscrow: bigint
   vouchedBy: string | null
@@ -41,11 +44,23 @@ export type VotingMember = {
   vouchedCount: number
   joinedCycle: bigint
 }
-export type Withdrawal = { address: string; pool: string; requester: string; recipient: string; amount: bigint; requiresProposal: boolean; status: string }
+export type Withdrawal = {
+  address: string; pool: string; id: bigint; requester: string; recipient: string; amount: bigint
+  justificationHash: string; requiresProposal: boolean; status: 'Pending' | 'Spent' | 'Cancelled'
+}
+export type SpenderCycle = { address: string; pool: string; member: string; cycle: bigint; cap: bigint; spent: bigint }
 export type GovernanceSnapshot = { pool: OnChainPool; proposals: Proposal[]; members: VotingMember[]; withdrawals: Withdrawal[]; receipts: { proposal: string; voter: string }[]; now: bigint; usdcMint?: string }
+export type TreasurySnapshot = {
+  pool: ReturnType<typeof decodePoolAccountData>
+  members: VotingMember[]
+  withdrawals: Withdrawal[]
+  limits: SpenderCycle[]
+  now: bigint | null
+}
 const discriminators = {
   Proposal: [26,94,189,187,116,136,53,33], Member: [54,19,162,21,29,166,17,198],
   WithdrawalRequest: [242,88,147,173,182,62,229,193], VoteReceipt: [104,20,204,252,45,84,37,195],
+  SpenderCycle: [47,1,233,79,52,227,162,63],
 }
 class Reader {
   offset = 8
@@ -61,8 +76,10 @@ class Reader {
   u8() { return this.view.getUint8(this.take(1)) }
   u32() { return this.view.getUint32(this.take(4), true) }
   u64() { return this.view.getBigUint64(this.take(8), true) }
+  u128() { const low = this.u64(); return low + (this.u64() << 64n) }
   i64() { return this.view.getBigInt64(this.take(8), true) }
-  key() { return toBase58(this.bytes.subarray(this.take(32), this.offset)) }
+  bytes32() { return this.bytes.subarray(this.take(32), this.offset) }
+  key() { return toBase58(this.bytes32()) }
   enum<T>(values: readonly T[]): T { const value = values[this.u8()]; if (value === undefined) throw new Error('Invalid governance enum tag'); return value }
   bool() { return this.enum([false, true]) }
   mode(): ExecutionMode { return this.enum(['on_deadline', 'threshold_met'] as const) }
@@ -97,8 +114,9 @@ export function decodeVotingMember(address: string, bytes: Uint8Array): VotingMe
   const surplusAmount = r.u64()
   const totalWithdrawn = r.u64()
   const closureClaimed = r.bool()
-  r.take(16 + 8)
-  const totalContributions = r.u64(); r.u64()
+  const lastBenefitIndex = r.u128()
+  const cumulativeBenefitReceived = r.u64()
+  const totalContributions = r.u64(), surplusCycle = r.u64()
   const fundedCycle = r.u64(), isPaused = r.bool(), nextMember = r.optionKey(), status = r.enum(['Active', 'Leaving', 'Exited', 'Evicted'])
   const claimableSurplusEscrow = r.u64()
   const vouchedBy = r.optionKey()
@@ -107,28 +125,89 @@ export function decodeVotingMember(address: string, bytes: Uint8Array): VotingMe
   const joinedCycle = r.u64()
   const fundedCycleStreak = r.u64(), isMaturedVoter = r.bool()
   return {
-    address, pool, wallet, role, isFunded, depositedTotal, totalContributions, fundedCycle, isPaused, nextMember, status, fundedCycleStreak, isMaturedVoter,
-    surplusAmount, totalWithdrawn, closureClaimed, claimableSurplusEscrow, vouchedBy, lineageDepth, vouchedCount, joinedCycle,
+    address, pool, wallet, role, isFunded, depositedTotal, totalContributions, surplusCycle, fundedCycle, isPaused, nextMember, status, fundedCycleStreak, isMaturedVoter,
+    surplusAmount, totalWithdrawn, lastBenefitIndex, cumulativeBenefitReceived, closureClaimed, claimableSurplusEscrow, vouchedBy, lineageDepth, vouchedCount, joinedCycle,
   }
 }
 export function decodeWithdrawal(address: string, bytes: Uint8Array): Withdrawal {
   new PublicKey(address)
   const r = new Reader(bytes, 'WithdrawalRequest')
-  const pool = r.key(); r.u64()
-  const requester = r.key(), recipient = r.key(), amount = r.u64(); r.take(32)
-  return { address, pool, requester, recipient, amount, requiresProposal: r.bool(), status: r.enum(['Pending', 'Spent', 'Cancelled']) }
+  const pool = r.key(), id = r.u64()
+  const requester = r.key(), recipient = r.key(), amount = r.u64()
+  const justificationHash = Buffer.from(r.bytes32()).toString('hex')
+  const requiresProposal = r.bool()
+  const status = r.enum(['Pending', 'Spent', 'Cancelled'] as const)
+  r.u8() // bump
+  return { address, pool, id, requester, recipient, amount, justificationHash, requiresProposal, status }
 }
+
+export function decodeSpenderCycle(address: string, bytes: Uint8Array): SpenderCycle {
+  new PublicKey(address)
+  const r = new Reader(bytes, 'SpenderCycle')
+  const pool = r.key(), member = r.key(), cycle = r.u64(), cap = r.u64(), spent = r.u64()
+  r.u8() // bump
+  return { address, pool, member, cycle, cap, spent }
+}
+
+const accountFilter = (name: keyof typeof discriminators) => ({ memcmp: { offset: 0, bytes: toBase58(Uint8Array.from(discriminators[name])) } })
+const poolFilter = (address: string) => ({ memcmp: { offset: 8, bytes: address } })
+
+export async function fetchTreasury(connection: Connection, programId: string, address: string): Promise<TreasurySnapshot> {
+  const program = new PublicKey(programId), key = new PublicKey(address)
+  async function readPool() {
+    const { context, value } = await connection.getAccountInfoAndContext(key, 'confirmed')
+    if (!value || !value.owner.equals(program)) throw new Error('Pool account missing or owned by another program')
+    return { slot: context.slot, pool: decodePoolAccountData(address, value.data) }
+  }
+
+  let observed = await readPool()
+  const config = { commitment: 'confirmed', withContext: true } as const
+  const filters = (name: keyof typeof discriminators) => [accountFilter(name), poolFilter(address)]
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const cycle = observed.pool.currentCycle
+    const [current, memberAccounts, requestAccounts, cycleAccounts] = await Promise.all([
+      readPool(),
+      connection.getProgramAccounts(program, { ...config, filters: filters('Member') }),
+      connection.getProgramAccounts(program, { ...config, filters: filters('WithdrawalRequest') }),
+      connection.getProgramAccounts(program, { ...config, filters: [
+        ...filters('SpenderCycle'), { memcmp: { offset: 72, bytes: toBase58(u64(cycle)) } },
+      ] }),
+    ])
+    // A shared slot keeps the pool benefit index and member balances consistent
+    // across spends and rollovers. The limit filter must target that slot's cycle.
+    if (current.slot < observed.slot || current.pool.currentCycle !== cycle
+      || [memberAccounts, requestAccounts, cycleAccounts].some(result => result.context.slot !== current.slot)) {
+      if (current.slot >= observed.slot) observed = current
+      continue
+    }
+
+    const { pool, slot } = current
+    const members = memberAccounts.value.map(a => decodeVotingMember(a.pubkey.toBase58(), a.account.data))
+    const withdrawals = requestAccounts.value.map(a => decodeWithdrawal(a.pubkey.toBase58(), a.account.data))
+      .sort((left, right) => left.id > right.id ? -1 : left.id < right.id ? 1 : 0)
+    const limits = cycleAccounts.value.map(a => decodeSpenderCycle(a.pubkey.toBase58(), a.account.data))
+    if ([...members, ...withdrawals, ...limits].some(account => account.pool !== address)) throw new Error('Treasury account belongs to another pool')
+    if (limits.some(limit => limit.cycle !== pool.currentCycle)) throw new Error('Spender authorization belongs to another cycle')
+
+    const time = await connection.getBlockTime(slot)
+    return { pool, members, withdrawals, limits, now: time === null ? null : BigInt(time) }
+  }
+
+  throw new Error('RPC did not provide treasury accounts from the same confirmed slot')
+}
+
 export async function fetchGovernance(connection: Connection, programId: string, address: string): Promise<GovernanceSnapshot> {
   const program = new PublicKey(programId), key = new PublicKey(address)
   const info = await connection.getAccountInfo(key, 'confirmed')
   if (!info || !info.owner.equals(program)) throw new Error('Pool account missing or owned by another program')
   const decoded = decodePoolAccountData(address, info.data)
   const balance = await fetchVaultBalanceAtomic(connection.rpcEndpoint, decoded.vault)
-  const lists = await Promise.all((['Proposal', 'Member', 'WithdrawalRequest'] as const).map(name => connection.getProgramAccounts(program, { commitment: 'confirmed', filters: [{ memcmp: { offset: 0, bytes: toBase58(Uint8Array.from(discriminators[name])) } }, { memcmp: { offset: 8, bytes: address } }] })))
+  const lists = await Promise.all((['Proposal', 'Member', 'WithdrawalRequest'] as const).map(name => connection.getProgramAccounts(program, { commitment: 'confirmed', filters: [accountFilter(name), poolFilter(address)] })))
   const proposals = lists[0].map(a => decodeProposal(a.pubkey.toBase58(), a.account.data)).sort((a,b) => a.id > b.id ? -1 : a.id < b.id ? 1 : 0)
   const members = lists[1].map(a => decodeVotingMember(a.pubkey.toBase58(), a.account.data))
   const withdrawals = lists[2].map(a => decodeWithdrawal(a.pubkey.toBase58(), a.account.data))
-  const receiptLists = await Promise.all(proposals.map(p => connection.getProgramAccounts(program, { commitment: 'confirmed', filters: [{ memcmp: { offset: 0, bytes: toBase58(Uint8Array.from(discriminators.VoteReceipt)) } }, { memcmp: { offset: 8, bytes: p.address } }] })))
+  const receiptLists = await Promise.all(proposals.map(p => connection.getProgramAccounts(program, { commitment: 'confirmed', filters: [accountFilter('VoteReceipt'), { memcmp: { offset: 8, bytes: p.address } }] })))
   const receipts = receiptLists.flat().map(a => { const r = new Reader(a.account.data, 'VoteReceipt'); const proposal = r.key(), voter = r.key(); r.bool(); r.u8(); return { proposal, voter } })
   const [globalPda] = PublicKey.findProgramAddressSync([Buffer.from('global')], program)
   const [slot, globalInfo] = await Promise.all([

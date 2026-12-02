@@ -61,7 +61,7 @@ test('governance displays chain lifecycle, voting breakdown and rejected signatu
  await expect(page.locator('.governance-proposal .tag')).toHaveText('Open')
  await page.getByRole('button',{name:'Vote',exact:true}).click()
  const dialog=page.getByRole('dialog')
- await expect(dialog).toContainText('3 cycles');await expect(dialog).toContainText('1 member = 1 vote')
+ await expect(dialog).toContainText('3 cycles');await expect(dialog).toContainText('Funded members can vote for closure.')
  await page.screenshot({path:'/tmp/comfi-governance-verification/vote.png',fullPage:true})
  await dialog.getByRole('button',{name:'Vote YES',exact:true}).click()
  await expect(dialog.getByRole('alert')).toHaveText('User rejected governance transaction.')

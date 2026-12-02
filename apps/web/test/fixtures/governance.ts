@@ -23,12 +23,24 @@ export function proposalBytes(kind = 3, state = 0, mode = 0, targetIsVoter?: boo
   if (targetIsVoter !== undefined) w.byte(targetIsVoter ? 1 : 0)
   return w.result()
 }
-export function memberBytes({ next = false, vouch = false } = {}) {
+export function memberBytes({ next = false, vouch = false, lastBenefitIndex = 0n, cumulativeBenefitReceived = 0n } = {}) {
   const w=writer('Member');w.key(poolAddress);w.key(creator);w.byte(2);w.byte(1);w.u64(25_000_000n)
   w.zeros(32+32);w.u32(1);w.u64(9n);w.u64(0n);w.byte(255)
-  w.u64(2_000_000n);w.u64(0n);w.byte(0);w.zeros(16);w.u64(0n);w.u64(27_000_000n);w.u64(9n);w.u64(9n);w.byte(0)
+  w.u64(2_000_000n);w.u64(0n);w.byte(0);w.u64(BigInt.asUintN(64, lastBenefitIndex));w.u64(lastBenefitIndex >> 64n);w.u64(cumulativeBenefitReceived);w.u64(27_000_000n);w.u64(9n);w.u64(9n);w.byte(0)
   w.byte(+next);if(next)w.key(proposalAddress);w.byte(0);w.u64(0n);w.byte(+vouch);if(vouch)w.key(memberAddress)
   w.u32(1);w.u32(0);w.u64(2n);w.u64(3n);w.byte(1)
   return w.result()
 }
-export function withdrawalBytes() {const w=writer('WithdrawalRequest');w.key(poolAddress);w.u64(0n);w.key(memberAddress);w.key(creator);w.u64(5_000_000n);w.zeros(32);w.byte(1);w.byte(0);w.byte(255);return w.result()}
+export function withdrawalBytes({ id = 0n, amount = 5_000_000n, recipient = creator, justification = 0, requiresProposal = true, status = 0 } = {}) {
+  const w = writer('WithdrawalRequest')
+  w.key(poolAddress); w.u64(id); w.key(memberAddress); w.key(recipient); w.u64(amount)
+  for (let i = 0; i < 32; i++) w.byte(justification)
+  w.byte(+requiresProposal); w.byte(status); w.byte(255)
+  return w.result()
+}
+
+export function spenderCycleBytes({ cycle = 9n, cap = 4_250_000n, spent = 2_000_001n } = {}) {
+  const w = writer('SpenderCycle')
+  w.key(poolAddress); w.key(memberAddress); w.u64(cycle); w.u64(cap); w.u64(spent); w.byte(255)
+  return w.result()
+}

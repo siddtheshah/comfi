@@ -12,6 +12,7 @@ import { NETWORK_LABELS } from './network'
 import { CopilotPanel } from './CopilotPanel'
 import { GovernanceView } from './GovernanceView'
 import { PeopleView } from './PeopleView'
+import { TreasuryView } from './TreasuryView'
 import { CreatePoolModal } from './CreatePoolModal'
 import { InviteMembersModal } from './InviteMembersModal'
 import { InviteAcceptanceView } from './InviteAcceptanceView'
@@ -537,7 +538,7 @@ function Pool({
   onOpenAccept?: (token: string) => void
   onRefreshPools?: () => void
 }) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'proposals' | 'people' | 'invites' | 'activity' | 'rules'>('overview')
+  const [activeTab, setActiveTab] = useState<'overview' | 'proposals' | 'people' | 'treasury' | 'invites' | 'activity' | 'rules'>('overview')
 
   return <section className="page pool-page">
     <div className="pool-title">
@@ -568,6 +569,7 @@ function Pool({
       <button className={activeTab === 'overview' ? 'tab-active' : ''} data-testid="tab-overview" onClick={() => setActiveTab('overview')}>Overview</button>
       <button className={activeTab === 'proposals' ? 'tab-active' : ''} data-testid="tab-proposals" onClick={() => setActiveTab('proposals')}>Proposals <i>{pool.proposals}</i></button>
       <button className={activeTab === 'people' ? 'tab-active' : ''} data-testid="tab-people" onClick={() => setActiveTab('people')}>People <i>{pool.funds.split(' ')[0]}</i></button>
+      <button className={activeTab === 'treasury' ? 'tab-active' : ''} data-testid="tab-treasury" onClick={() => setActiveTab('treasury')}>Treasury</button>
       <button className={activeTab === 'invites' ? 'tab-active' : ''} data-testid="tab-invites" onClick={() => setActiveTab('invites')}>Invitations & Onboarding</button>
       <button className={activeTab === 'activity' ? 'tab-active' : ''} data-testid="tab-activity" onClick={() => setActiveTab('activity')}>Activity</button>
       <button className={activeTab === 'rules' ? 'tab-active' : ''} data-testid="tab-rules" onClick={() => setActiveTab('rules')}>Rules</button>
@@ -648,6 +650,8 @@ function Pool({
             onRefreshPools={onRefreshPools}
           />
         )}
+
+        {activeTab === 'treasury' && <TreasuryView address={pool.chain.address} />}
 
         {activeTab === 'invites' && (
           <InviteTrackingCard

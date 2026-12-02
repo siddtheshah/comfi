@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { Keypair, PublicKey } from '@solana/web3.js'
 import { poolBytes, poolAddress, creator } from '../test/fixtures/pool'
-import { memberAddress, proposalAddress, proposalBytes, memberBytes, programId, withdrawalBytes } from '../test/fixtures/governance'
+import { memberAddress, proposalAddress, proposalBytes, memberBytes, programId, spenderCycleBytes, withdrawalBytes } from '../test/fixtures/governance'
 import { createHash } from 'node:crypto'
 
 const account = (bytes: Buffer) => ({
@@ -21,7 +21,7 @@ async function setupPool(page: Page) {
     new PublicKey(programId)
   )[0].toBase58()
 
-  const member = memberBytes({ next: true, vouch: true })
+  const member = memberBytes({ next: true, vouch: true, lastBenefitIndex: 1_000_000_000_000_000_000n, cumulativeBenefitReceived: 1_500_000n })
   new PublicKey(walletAddress).toBuffer().copy(member, 40)
 
   // A second member (invitee)
@@ -37,6 +37,8 @@ async function setupPool(page: Page) {
 
   const pool = poolBytes({ locked: false })
   pool.writeUInt32LE(5001, 136)
+  pool.writeBigUInt64LE(3_000_000_000_000_000_000n, 319)
+  pool.writeBigUInt64LE(0n, 327)
 
   const proposals = [proposalBytes(3, 0), proposalBytes(0, 1)]
 
@@ -124,10 +126,32 @@ async function setupPool(page: Page) {
             { pubkey: secondMemberPda, account: account(secondMember) },
           ]
         } else if (discriminator === disc('WithdrawalRequest')) {
-          result = [{ pubkey: proposalAddress, account: account(withdrawalBytes()) }]
+          const requests = [
+            withdrawalBytes({ id: 2n, recipient: secondMemberPda, justification: 0xab }),
+            withdrawalBytes({ id: 3n, status: 1, amount: 2_000_001n, requiresProposal: false }),
+            withdrawalBytes({ id: 1n, status: 1, amount: 1_000_000n, recipient: secondMemberPda }),
+            withdrawalBytes({ id: 0n, status: 2 }),
+          ]
+          result = requests.map((data, index) => ({
+            pubkey: PublicKey.findProgramAddressSync([Buffer.from('request'), new PublicKey(poolAddress).toBuffer(), Buffer.from([index, 0, 0, 0, 0, 0, 0, 0])], new PublicKey(programId))[0].toBase58(),
+            account: account(data),
+          }))
+        } else if (discriminator === disc('SpenderCycle')) {
+          const cycles = [8n, 9n].map(cycle => {
+            const cycleBytes = Buffer.alloc(8)
+            cycleBytes.writeBigUInt64LE(cycle)
+            return {
+              encodedCycle: encode(cycleBytes),
+              pubkey: PublicKey.findProgramAddressSync([Buffer.from('cycle'), new PublicKey(poolAddress).toBuffer(), new PublicKey(memberAddress).toBuffer(), cycleBytes], new PublicKey(programId))[0].toBase58(),
+              account: account(spenderCycleBytes({ cycle })),
+            }
+          })
+          result = cycles.filter(cycle => params[1].filters.some((filter: { memcmp: { offset: number; bytes: string } }) => filter.memcmp.offset === 72 && filter.memcmp.bytes === cycle.encodedCycle))
+            .map(({ pubkey, account }) => ({ pubkey, account }))
         } else {
           result = []
         }
+        if (params[1].withContext) result = { context: { slot: 1 }, value: result }
         break
       }
       default:
@@ -234,4 +258,39 @@ test('pool page has all tabs for proposals and people accessible, navigable and 
   await page.waitForTimeout(300)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
   await page.screenshot({ path: '/tmp/comfi-pool-tabs-mobile.png', fullPage: true })
+})
+
+test('treasury shows current authorizations, pending requests and paid member benefits', async ({ page }) => {
+  await setupPool(page)
+  await page.getByTestId('tab-treasury').click()
+  const treasury = page.getByRole('region', { name: 'Spends & treasury' })
+  const limits = treasury.getByRole('region', { name: 'Cycle 9 spending limits' })
+  await expect(limits.getByRole('article')).toHaveCount(1)
+  await expect(limits.getByText('$4.25', { exact: true })).toBeVisible()
+  await expect(limits.getByText('$2.249999', { exact: true })).toBeVisible()
+  await expect(limits.getByText(creator)).toBeVisible()
+
+  const pending = treasury.getByRole('region', { name: 'Pending withdrawal requests' })
+  await expect(pending.getByRole('article')).toHaveCount(1)
+  await expect(pending.getByText('Request #2 · $5.00')).toBeVisible()
+  await expect(pending.getByText('ab'.repeat(32))).toBeVisible()
+  await expect(pending.getByText('Recipient USDC account')).toBeVisible()
+
+  const history = treasury.getByRole('region', { name: 'Spend history' })
+  await expect(history.getByRole('article')).toHaveCount(2)
+  await expect(history.getByRole('article').first()).toContainText('Request #3')
+  await expect(history.getByText('$2.000001 paid to requester')).toBeVisible()
+  await expect(history.getByText('Governance proposal')).toBeVisible()
+
+  const benefits = treasury.getByRole('region', { name: 'Member benefit attribution' })
+  const creatorBenefits = benefits.getByRole('article').filter({ hasText: creator })
+  await expect(creatorBenefits.getByText('$2.000001', { exact: true })).toBeVisible()
+  await expect(creatorBenefits.getByText('$1.50', { exact: true })).toBeVisible()
+  await expect(creatorBenefits.getByText('$2.00', { exact: true })).toBeVisible()
+
+  await page.screenshot({ path: '/tmp/comfi-treasury-desktop.png', fullPage: true })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect.poll(() => page.locator('.sidebar').evaluate(sidebar => sidebar.getBoundingClientRect().right)).toBeLessThanOrEqual(0)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  await page.screenshot({ path: '/tmp/comfi-treasury-mobile.png', fullPage: true })
 })

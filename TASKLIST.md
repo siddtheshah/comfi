@@ -45,10 +45,10 @@
   - [x] Show votes and submitted proposals in member audit history.
   - [ ] Add deposit events to member audit history.
   - [ ] Add member deposits and a direct-join action for open-admission pools.
-- [ ] [Claimed: Subagent-Treasury | Deadline: 2026-12-02T17:24:40Z] Implement Spends & Treasury View:
-  - [ ] Active cycle limits and spender authorizations.
-  - [ ] Pending withdrawal requests with justification and recipient details.
-  - [ ] Historical spend distributions and direct member benefit attribution.
+- [x] [Completed: Subagent-Treasury] Implement Spends & Treasury View:
+  - [x] Active cycle limits and spender authorizations.
+  - [x] Pending withdrawal requests with justification and recipient details.
+  - [x] Historical spend distributions and direct member benefit attribution.
 
 ## 4. Member Invitation & Webhook-Like Onboarding Pipeline (`apps/web`)
 - [x] [Completed: Subagent-Member-Invitation] Implement "Create Pool" modal with admission mode selection (`InviteVouched` or `Open`), member obligation, cycle duration, and quorum parameters.

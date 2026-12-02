@@ -2,10 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PublicKey } from '@solana/web3.js'
 import { createHash } from 'node:crypto'
-import { buildGovernanceTransaction, decodeProposal, decodeVotingMember, decodeWithdrawal, encodeAction, fetchGovernance, parseUsdc, proposalEligibility, proposalKinds, requiredVotes, votingPower, type GovernanceSnapshot, type ProposalAction } from '../src/governance.ts'
-import { poolFromAccount } from '../src/solana.ts'
+import { buildGovernanceTransaction, decodeProposal, decodeSpenderCycle, decodeVotingMember, decodeWithdrawal, encodeAction, fetchGovernance, fetchTreasury, parseUsdc, proposalEligibility, proposalKinds, requiredVotes, votingPower, type GovernanceSnapshot, type ProposalAction } from '../src/governance.ts'
+import { poolFromAccount, toBase58 } from '../src/solana.ts'
 import { creator, poolAddress, poolBytes } from './fixtures/pool.ts'
-import { memberAddress, programId, proposalAddress, proposalBytes, memberBytes, withdrawalBytes } from './fixtures/governance.ts'
+import { memberAddress, programId, proposalAddress, proposalBytes, memberBytes, spenderCycleBytes, withdrawalBytes } from './fixtures/governance.ts'
 
 function snapshot(): GovernanceSnapshot {
   const pool = poolFromAccount(poolAddress,poolBytes({ locked:false }).toString('base64'),'100000000')
@@ -27,8 +27,13 @@ for(const next of [false,true])for(const vouch of [false,true])test(`member opti
   assert.throws(()=>decodeVotingMember(memberAddress,memberBytes({next,vouch}).subarray(0,20)),/Truncated/)
 })
 test('withdrawal and discriminators reject malformed data',()=>{
- assert.equal(decodeWithdrawal(proposalAddress,withdrawalBytes()).amount,5_000_000n)
+ const withdrawal = decodeWithdrawal(proposalAddress, withdrawalBytes({ id: 42n, justification: 0xab }))
+ assert.equal(withdrawal.amount, 5_000_000n)
+ assert.equal(withdrawal.id, 42n)
+ assert.equal(withdrawal.justificationHash, 'ab'.repeat(32))
+ assert.equal(withdrawal.recipient, creator)
  assert.throws(()=>decodeWithdrawal(proposalAddress,withdrawalBytes().subarray(0,50)),/Truncated/)
+ assert.throws(() => decodeWithdrawal(proposalAddress, withdrawalBytes({ status: 3 })), /Invalid governance enum/)
  assert.throws(()=>decodeProposal(proposalAddress,memberBytes()),/Invalid Proposal discriminator/)
  assert.throws(()=>decodeVotingMember('invalid',memberBytes()),/Non-base58 character/)
  const b=memberBytes();b[72]=9;assert.throws(()=>decodeVotingMember(memberAddress,b),/Invalid governance enum/)
@@ -149,6 +154,107 @@ test('governance fetch escalates RPC/missing account and owner failures',async()
  await assert.rejects(()=>fetchGovernance(missing as never,'invalid',poolAddress),/Non-base58 character/)
 })
 
+test('spender cycles preserve exact cap and spend and reject malformed accounts', () => {
+  const bytes = spenderCycleBytes({ cap: 9_007_199_254_740_993n, spent: 9_007_199_254_740_994n })
+  assert.deepEqual(decodeSpenderCycle(proposalAddress, bytes), {
+    address: proposalAddress, pool: poolAddress, member: memberAddress, cycle: 9n,
+    cap: 9_007_199_254_740_993n, spent: 9_007_199_254_740_994n,
+  })
+  assert.throws(() => decodeSpenderCycle(proposalAddress, bytes.subarray(0, -1)), /Truncated governance account/)
+  assert.throws(() => decodeSpenderCycle(proposalAddress, withdrawalBytes()), /Invalid SpenderCycle discriminator/)
+  assert.throws(() => decodeSpenderCycle('invalid', bytes), /Non-base58 character/)
+})
+
+test('treasury reads confirmed scoped accounts and rejects mismatched RPC responses', async () => {
+  const disc = (name: string) => toBase58(createHash('sha256').update(`account:${name}`).digest().subarray(0, 8))
+  const owner = new PublicKey(programId)
+  const accounts = (data?: Buffer, address = proposalAddress) => ({
+    context: { slot: 12 }, value: data ? [{ pubkey: new PublicKey(address), account: { data } }] : [],
+  })
+  const connection = {
+    getAccountInfoAndContext: async () => ({ context: { slot: 12 }, value: { owner, data: poolBytes() } }),
+    getBlockTime: async (slot: number) => {
+      assert.equal(slot, 12)
+      return 1_790_000_000
+    },
+    getProgramAccounts: async (program: PublicKey, config: { withContext: boolean; commitment: string; filters: { memcmp: { bytes: string; offset: number } }[] }) => {
+      assert.ok(program.equals(owner))
+      assert.equal(config.commitment, 'confirmed')
+      assert.equal(config.withContext, true)
+      assert.deepEqual(config.filters[1].memcmp, { offset: 8, bytes: poolAddress })
+      if (config.filters[0].memcmp.bytes === disc('SpenderCycle')) {
+        assert.deepEqual(config.filters[2].memcmp, { offset: 72, bytes: toBase58(Buffer.from([9, 0, 0, 0, 0, 0, 0, 0])) })
+        return accounts(spenderCycleBytes())
+      }
+      return accounts()
+    },
+  }
+  const treasury = await fetchTreasury(connection as never, programId, poolAddress)
+  assert.equal(treasury.limits[0].cycle, 9n)
+  assert.equal(treasury.now, 1_790_000_000n)
+  await assert.rejects(() => fetchTreasury(connection as never, programId, 'invalid'), /Non-base58 character/)
+  const foreign = {
+    ...connection,
+    async getAccountInfoAndContext() {
+      return { context: { slot: 12 }, value: { owner: new PublicKey(creator), data: poolBytes() } }
+    },
+  }
+  await assert.rejects(() => fetchTreasury(foreign as never, programId, poolAddress), /owned by another program/)
+  const wrongCycle = {
+    ...connection,
+    async getProgramAccounts(_program: PublicKey, config: { filters: { memcmp: { bytes: string } }[] }) {
+      if (config.filters[0].memcmp.bytes !== disc('SpenderCycle')) return accounts()
+      return accounts(spenderCycleBytes({ cycle: 8n }))
+    },
+  }
+  await assert.rejects(() => fetchTreasury(wrongCycle as never, programId, poolAddress), /belongs to another cycle/)
+  const otherPoolMember = memberBytes()
+  new PublicKey(creator).toBuffer().copy(otherPoolMember, 8)
+  const unrelated = {
+    ...connection,
+    async getProgramAccounts(_program: PublicKey, config: { filters: { memcmp: { bytes: string } }[] }) {
+      if (config.filters[0].memcmp.bytes !== disc('Member')) return accounts()
+      return accounts(otherPoolMember, memberAddress)
+    },
+  }
+  await assert.rejects(() => fetchTreasury(unrelated as never, programId, poolAddress), /belongs to another pool/)
+})
+
+test('treasury retries across a cycle change and waits for matching confirmed slots', async () => {
+  const owner = new PublicKey(programId)
+  let poolReads = 0
+  const cycleFilters: string[] = []
+  const connection = {
+    async getAccountInfoAndContext() {
+      poolReads++
+      const pool = poolBytes()
+      if (poolReads > 1) pool.writeBigUInt64LE(10n, 156)
+      return { context: { slot: 20 + poolReads }, value: { owner, data: pool } }
+    },
+    async getProgramAccounts(_program: PublicKey, config: { filters: { memcmp: { bytes: string; offset: number } }[] }) {
+      const cycleFilter = config.filters.find(filter => filter.memcmp.offset === 72)
+      if (cycleFilter) cycleFilters.push(cycleFilter.memcmp.bytes)
+      // The member list is stale on the second attempt, even after the filter has the new cycle.
+      const slot = 20 + poolReads - (poolReads === 3 && !cycleFilter ? 1 : 0)
+      return { context: { slot }, value: [] }
+    },
+    async getBlockTime(slot: number) {
+      assert.equal(slot, 24)
+      return null
+    },
+  }
+
+  const treasury = await fetchTreasury(connection as never, programId, poolAddress)
+  assert.equal(treasury.pool.currentCycle, 10n)
+  assert.equal(treasury.now, null)
+  assert.deepEqual(cycleFilters, [9, 10, 10].map(cycle => toBase58(Buffer.from([cycle, 0, 0, 0, 0, 0, 0, 0]))))
+
+  await assert.rejects(() => fetchTreasury({
+    ...connection,
+    async getProgramAccounts() { return { context: { slot: 20 }, value: [] } },
+  } as never, programId, poolAddress), /RPC did not provide treasury accounts from the same confirmed slot/)
+})
+
 test('admission uses proposer wallet for vouch and resolves inviter member at execution',()=>{
  const s=snapshot(), action:ProposalAction={kind:'AdmitMember',candidateWallet:poolAddress,vouchedBy:creator}
  const tx=buildGovernanceTransaction(programId,creator,s,{kind:'create',action})
@@ -165,8 +271,11 @@ test('self eviction proposals reject before signing',()=>{
 })
 
 test('decodeVotingMember decodes extended fields and enforces invariant validation',()=>{
- const m=decodeVotingMember(memberAddress,memberBytes({next:true,vouch:true}))
+ const m=decodeVotingMember(memberAddress,memberBytes({next:true,vouch:true,lastBenefitIndex:(1n << 64n) + 23n,cumulativeBenefitReceived:5_000_000n}))
+ assert.equal(m.lastBenefitIndex,(1n << 64n) + 23n)
+ assert.equal(m.cumulativeBenefitReceived,5_000_000n)
  assert.equal(m.surplusAmount,2_000_000n)
+ assert.equal(m.surplusCycle,9n)
  assert.equal(m.closureClaimed,false)
  assert.equal(m.claimableSurplusEscrow,0n)
  assert.equal(m.vouchedBy,memberAddress)
