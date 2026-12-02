@@ -17,8 +17,8 @@ import { CreatePoolModal } from './CreatePoolModal'
 import { InviteMembersModal } from './InviteMembersModal'
 import { InviteAcceptanceView } from './InviteAcceptanceView'
 import { InviteTrackingCard } from './InviteTrackingCard'
-import { onInvitationWebhook } from './invitation-engine'
-import type { CreatePoolModalParams } from './invitation-types'
+import { useInvitations } from './useInvitations'
+import type { CreatePoolModalParams, InvitationPayload } from './invitation-types'
 
 type View = 'overview' | 'pool' | 'account'
 const Icon = ({ children }: { children: string }) => <span className="icon" aria-hidden="true">{children}</span>
@@ -37,6 +37,8 @@ export function App() {
   const [selected, setSelected] = useState<PoolItem | null>(null)
   const [menu, setMenu] = useState(false)
   const [notice, setNotice] = useState('')
+  const onboarding = useInvitations(setNotice)
+  const [openInvitePool, setOpenInvitePool] = useState<InvitationPayload>()
   const [creatingPool, setCreatingPool] = useState(false)
   const [initializing, setInitializing] = useState(false)
   const [walletModalOpen, setWalletModalOpen] = useState(false)
@@ -137,21 +139,33 @@ export function App() {
       } else if (window.location.hash.includes('invite=')) {
         const match = window.location.hash.match(/invite=([^&]+)/)
         if (match && match[1]) {
-          setInviteAcceptToken(decodeURIComponent(match[1]))
+          setInviteAcceptToken(new URLSearchParams(`invite=${match[1]}`).get('invite') ?? '')
           setInviteAcceptOpen(true)
         }
       }
     }
 
-    const unsubWebhook = onInvitationWebhook((event) => {
-      setNotice(`⚡ Automated Webhook: Recipient ${event.candidateWallet.slice(0, 4)}…${event.candidateWallet.slice(-4)} submitted wallet. AdmitMember proposal dispatched on behalf of inviter!`)
-      void loadOnChainPools()
-    })
+  }, [])
 
-    return () => {
-      unsubWebhook()
+  useEffect(() => {
+    if (!openInvitePool || wallet.network !== openInvitePool.network || loadingPools || poolSnapshot.source !== poolSource) return
+    let disposed = false
+    const open = async () => {
+      const match = onChainPools.find(pool => pool.address === openInvitePool.poolAddress)
+      if (!match || wallet.programId !== openInvitePool.programId) throw new Error('The invited pool was not found on this Solana network.')
+      if (openInvitePool.genesisHash !== await new Connection(wallet.endpoint, 'confirmed').getGenesisHash()) {
+        throw new Error('Connect to the invitation’s original Solana cluster to open the pool.')
+      }
+      if (!disposed) { setSelected(match); setView('pool') }
     }
-  }, [loadOnChainPools])
+    void open().catch(error => {
+      if (!disposed) setNotice(error instanceof Error ? error.message : String(error))
+    }).finally(() => {
+      if (!disposed) setOpenInvitePool(undefined)
+    })
+    return () => { disposed = true }
+  }, [openInvitePool, wallet.network, wallet.programId, wallet.endpoint, loadingPools, poolSnapshot.source, poolSource, onChainPools])
+
 
   const goPool = (pool: PoolItem) => { setSelected(pool); setView('pool'); setMenu(false) }
 
@@ -360,13 +374,16 @@ export function App() {
         }}
       />
       <InviteAcceptanceView
-        isOpen={inviteAcceptOpen}
+        key={inviteAcceptOpen ? inviteAcceptToken : 'closed'}
+        isOpen={inviteAcceptOpen && !walletModalOpen}
         onClose={() => setInviteAcceptOpen(false)}
         token={inviteAcceptToken}
         connectedWalletAddress={wallet.publicKey}
-        onAccepted={(rec, res) => {
-          setNotice(`⚡ Automated Webhook: AdmitMember proposal #${res.proposalId} dispatched for ${rec.candidateWallet?.slice(0, 4)}…${rec.candidateWallet?.slice(-4)}!`)
-          void loadOnChainPools()
+        onConnectWallet={() => setWalletModalOpen(true)}
+        onOpenPool={async payload => {
+          if (!payload.network) throw new Error('The invitation does not specify a Solana network.')
+          wallet.setNetwork(payload.network)
+          setOpenInvitePool(payload)
         }}
       />
       {poolError && <div className="pool-error" role="alert">Could not load pools on {NETWORK_LABELS[wallet.network]}: {poolError}</div>}
@@ -392,11 +409,10 @@ export function App() {
           networkName={NETWORK_LABELS[wallet.network]}
           pool={selected}
           walletAddress={wallet.publicKey}
-          onInvite={() => setInviteModalOpen(true)}
-          onOpenAccept={(tok) => {
-            setInviteAcceptToken(tok)
-            setInviteAcceptOpen(true)
-          }}
+          onboarding={onboarding}
+          onInvite={wallet.connected && (wallet.walletMode !== 'mock' || selected.admissionMode === 'Open') &&
+            selected.role?.endsWith(' · Active') && selected.chain.metrics && !selected.chain.metrics.isClosing
+            ? () => setInviteModalOpen(true) : undefined}
           onRefreshPools={loadOnChainPools}
         />
       )}
@@ -528,14 +544,14 @@ function Pool({
   pool,
   walletAddress,
   onInvite,
-  onOpenAccept,
+  onboarding,
   onRefreshPools,
 }: {
   networkName: string
   pool: PoolItem
   walletAddress?: string
   onInvite?: () => void
-  onOpenAccept?: (token: string) => void
+  onboarding: ReturnType<typeof useInvitations>
   onRefreshPools?: () => void
 }) {
   const [activeTab, setActiveTab] = useState<'overview' | 'proposals' | 'people' | 'treasury' | 'invites' | 'activity' | 'rules'>('overview')
@@ -621,11 +637,8 @@ function Pool({
 
             <InviteTrackingCard
               poolAddress={pool.address ?? ''}
-              poolName={pool.name}
-              inviterAddress={walletAddress}
-              onOpenInviteModal={onInvite ?? (() => {})}
-              onOpenAcceptModal={onOpenAccept}
-              onAdmissionExecuted={onRefreshPools}
+              onboarding={onboarding}
+              onOpenInviteModal={onInvite}
             />
 
             <div className="section-head compact"><h2>Activity</h2></div>
@@ -656,11 +669,8 @@ function Pool({
         {activeTab === 'invites' && (
           <InviteTrackingCard
             poolAddress={pool.address ?? ''}
-            poolName={pool.name}
-            inviterAddress={walletAddress}
-            onOpenInviteModal={onInvite ?? (() => {})}
-            onOpenAcceptModal={onOpenAccept}
-            onAdmissionExecuted={onRefreshPools}
+            onboarding={onboarding}
+            onOpenInviteModal={onInvite}
           />
         )}
 

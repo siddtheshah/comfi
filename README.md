@@ -136,3 +136,24 @@ USDC in the wallet manager, and select **Start a pool**. The selected wallet
 signs and pays the deposit, enrollment fee, SOL fees, and rent. Membership is
 read from its confirmed Member account. Run `npm run test:e2e:pool-setup` for
 an isolated build, deployment of both programs, and the live browser workflow.
+
+### Member invitations
+
+Share an invitation URL with the recipient. They can connect a wallet or enter
+a Solana address from another browser. The invitation accepts one address.
+For invite-vouched pools, ComFi checks for submissions every 10 seconds while
+the inviter's wallet is connected on the original cluster. ComFi Wallet signs
+the proposal under the authorization given when creating the link. Phantom and
+Backpack may prompt the inviter to approve. If the inviter is offline, the
+submission waits until they reconnect. Members vote and finalize in Governance.
+The Invitations tab shows the proposal's on-chain status and offers execution
+after it passes and the delay elapses. Recipients for open pools join directly.
+
+Vite serves the invitation relay in development and preview. For a deployed
+frontend, run the relay and forward same-origin `POST /api/invitations` to it.
+Use a persistent volume for its SQLite file and configure `COMFI_INVITATION_DB`
+with that file path. The relay listens on `127.0.0.1:8787` by default.
+`COMFI_INVITATION_PORT` overrides its port. Start it with
+`npm run serve:invitations --workspace=@comfi/web`. The inviter's tracking
+credentials are stored in the browser that created the invitation. Links
+created before the relay was available need to be recreated.

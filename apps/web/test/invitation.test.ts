@@ -4,17 +4,27 @@ import {
   clearInvitations,
   createInvitation,
   decodeInvitationPayload,
-  dispatchAdmitMemberProposal,
   encodeInvitationPayload,
-  executeAdmission,
   generateInvitationEmailMessage,
   generateShareUrl,
   getInvitationsForPool,
-  onInvitationWebhook,
-  revokeInvitation,
   submitRecipientWallet,
+  saveInvitation,
+  registerInvitation,
+  readInvitation,
+  revokeInvitation,
   validateSolanaAddress,
 } from '../src/invitation-engine.ts'
+import { createServer } from 'node:http'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInvitationRelay } from '../server/invitation-relay.mjs'
+import { invitationGovernance } from '../src/invitation-governance.ts'
+import { decodePoolAccountData } from '../src/solana.ts'
+import { decodeProposal, decodeVotingMember } from '../src/governance.ts'
+import { memberAddress, memberBytes, programId, proposalAddress, proposalBytes } from './fixtures/governance.ts'
+import { poolBytes } from './fixtures/pool.ts'
 import type { InvitationPayload } from '../src/invitation-types.ts'
 
 const VALID_POOL_ADDR = 'H3hTVqczBEqDXw4CPNVXnEdeFSNz1jgY7W2oqMVspm9M'
@@ -209,6 +219,7 @@ test('createInvitation generates complete record and persists in storage', () =>
   assert.ok(record.shareUrl.includes('?invite='))
   assert.ok(record.emailMessage.includes('Tech Co-op Fund'))
 
+  saveInvitation(record)
   const poolInvites = getInvitationsForPool(VALID_POOL_ADDR)
   assert.equal(poolInvites.length, 1)
   assert.equal(poolInvites[0].inviteId, record.inviteId)
@@ -244,171 +255,96 @@ test('createInvitation escalates on invalid arguments', () => {
   )
 })
 
-test('submitRecipientWallet triggers automated webhook pipeline and dispatches AdmitMember proposal', async () => {
-  clearInvitations()
-
-  const invite = createInvitation({
-    poolAddress: VALID_POOL_ADDR,
-    poolName: 'Neighborhood Savings',
-    inviterAddress: VALID_INVITER_ADDR,
-    inviterName: 'Bob',
-    admissionMode: 'InviteVouched',
-  })
-
-  // Register webhook listener to assert automated event emission
-  let receivedEvent: any = null
-  const unsub = onInvitationWebhook((event) => {
-    receivedEvent = event
-  })
-
-  const { record, webhookResult } = await submitRecipientWallet(
-    invite.inviteId,
-    VALID_CANDIDATE_ADDR,
-    'Candidate Maya'
-  )
-
-  unsub()
-
-  // Verify webhook listener triggered
-  assert.ok(receivedEvent)
-  assert.equal(receivedEvent.type, 'INVITE_WALLET_SUBMITTED')
-  assert.equal(receivedEvent.candidateWallet, VALID_CANDIDATE_ADDR)
-  assert.equal(receivedEvent.candidateName, 'Candidate Maya')
-  assert.equal(receivedEvent.inviterAddress, VALID_INVITER_ADDR)
-
-  // Verify proposal dispatch result
-  assert.equal(webhookResult.success, true)
-  assert.equal(webhookResult.actionType, 'AdmitMember')
-  assert.equal(webhookResult.candidateWallet, VALID_CANDIDATE_ADDR)
-  assert.equal(webhookResult.vouchedBy, VALID_INVITER_ADDR)
-  assert.ok(webhookResult.proposalId >= 100)
-
-  // Verify updated invitation record state
-  assert.equal(record.status, 'proposal_queued')
-  assert.equal(record.candidateWallet, VALID_CANDIDATE_ADDR)
-  assert.equal(record.candidateName, 'Candidate Maya')
-  assert.equal(record.proposalId, webhookResult.proposalId)
-  assert.ok(record.webhookDispatchedAt)
+test('recipient validation rejects malformed and legacy links and an identical wallet', async () => {
+  const input = { poolAddress: VALID_POOL_ADDR, poolName: 'Pool', inviterAddress: VALID_INVITER_ADDR }
+  const invite = createInvitation({ ...input, network: 'localnet', programId })
+  const token = new URL(invite.shareUrl).searchParams.get('invite')!
+  await assert.rejects(submitRecipientWallet('', VALID_CANDIDATE_ADDR), /Invitation token must be a non-empty string/)
+  await assert.rejects(submitRecipientWallet(token, 'z'.repeat(44)), /Invalid candidateWallet/)
+  await assert.rejects(submitRecipientWallet(token, VALID_INVITER_ADDR), /Candidate wallet cannot be identical/)
+  const oldToken = new URL(createInvitation(input).shareUrl).searchParams.get('invite')!
+  await assert.rejects(submitRecipientWallet(oldToken, VALID_CANDIDATE_ADDR), /Ask the inviter for a new link/)
 })
 
-test('submitRecipientWallet escalates on non-existent inviteId or invalid candidate wallet', async () => {
-  await assert.rejects(
-    async () => {
-      await submitRecipientWallet('inv_non_existent', VALID_CANDIDATE_ADDR)
-    },
-    { message: /Invitation not found for ID/ }
-  )
-
-  clearInvitations()
-  const invite = createInvitation({
-    poolAddress: VALID_POOL_ADDR,
-    poolName: 'Pool',
-    inviterAddress: VALID_INVITER_ADDR,
-  })
-
-  await assert.rejects(
-    async () => {
-      await submitRecipientWallet(invite.inviteId, 'InvalidAddress000')
-    },
-    { message: /Invalid candidateWallet/ }
-  )
+test('relay clients reject untracked invitations and missing cluster information', async () => {
+  const record = createInvitation({ poolAddress: VALID_POOL_ADDR, poolName: 'Pool', inviterAddress: VALID_INVITER_ADDR })
+  await assert.rejects(registerInvitation(record), /A pool network is required/)
+  assert.throws(() => readInvitation(record), /Regenerate this invitation/)
+  await assert.rejects(revokeInvitation(record), /This invitation is already inactive/)
 })
 
-test('submitRecipientWallet escalates when candidate wallet is identical to inviter', async () => {
-  clearInvitations()
-  const invite = createInvitation({
-    poolAddress: VALID_POOL_ADDR,
-    poolName: 'Pool',
-    inviterAddress: VALID_INVITER_ADDR,
+test('relay carries a one-time recipient submission across sessions and restarts', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'comfi-invites-'))
+  const filename = join(directory, 'relay.sqlite')
+  let relay = createInvitationRelay(filename)
+  const server = createServer((request, response) => void relay.handle(request, response))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  const send = (data: object) => fetch(`http://127.0.0.1:${address.port}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
   })
+  const newToken = () => {
+    const invite = createInvitation({
+      poolAddress: VALID_POOL_ADDR, poolName: 'Pool', inviterAddress: VALID_INVITER_ADDR, network: 'localnet', programId,
+    })
+    return new URL(invite.shareUrl).searchParams.get('invite')
+  }
 
-  await assert.rejects(
-    async () => {
-      await submitRecipientWallet(invite.inviteId, VALID_INVITER_ADDR)
-    },
-    { message: /Candidate wallet cannot be identical to the inviter address/ }
-  )
+  try {
+    const token = newToken()
+    const ownerKey = 'a'.repeat(64)
+    assert.equal((await send({ action: 'status', token, ownerKey })).status, 404)
+    assert.match((await (await send({ action: 'register', token })).json()).error, /Invalid invitation owner key/)
+    assert.equal((await send({ action: 'register', token, ownerKey })).status, 201)
+    assert.equal((await send({ action: 'register', token, ownerKey: 'b'.repeat(64) })).status, 409)
+    assert.equal((await send({ action: 'submit', token, candidateWallet: VALID_INVITER_ADDR })).status, 400)
+    assert.equal((await send({ action: 'submit', token, candidateWallet: 'z'.repeat(44) })).status, 400)
+    assert.equal((await send({ action: 'submit', token, candidateWallet: VALID_CANDIDATE_ADDR, candidateName: 'Maya' })).status, 200)
+    assert.equal((await send({ action: 'submit', token, candidateWallet: VALID_CANDIDATE_ADDR })).status, 200)
+    assert.equal((await send({ action: 'submit', token, candidateWallet: VALID_POOL_ADDR })).status, 409)
+    assert.equal((await send({ action: 'status', token })).status, 404)
+    assert.equal((await send({ action: 'revoke', token, ownerKey })).status, 409)
+
+    relay.close()
+    relay = createInvitationRelay(filename)
+    const result = await (await send({ action: 'status', token, ownerKey })).json()
+    assert.equal(result.candidateWallet, VALID_CANDIDATE_ADDR)
+    assert.equal(result.candidateName, 'Maya')
+    assert.ok(result.submittedAt)
+
+    const revoked = newToken()
+    assert.equal((await send({ action: 'register', token: revoked, ownerKey })).status, 201)
+    assert.equal((await send({ action: 'revoke', token: revoked, ownerKey })).status, 200)
+    assert.equal((await send({ action: 'submit', token: revoked, candidateWallet: VALID_CANDIDATE_ADDR })).status, 410)
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    relay.close()
+    await rm(directory, { recursive: true, force: true })
+  }
 })
 
-test('executeAdmission transitions status to admitted and escalates on invalid operations', async () => {
-  clearInvitations()
-  const invite = createInvitation({
-    poolAddress: VALID_POOL_ADDR,
-    poolName: 'Pool',
-    inviterAddress: VALID_INVITER_ADDR,
-  })
-
-  // Cannot admit before wallet is submitted
-  await assert.rejects(
-    async () => {
-      await executeAdmission(invite.inviteId)
-    },
-    { message: /candidate wallet has not been submitted/ }
-  )
-
-  await submitRecipientWallet(invite.inviteId, VALID_CANDIDATE_ADDR)
-
-  // Execute admission
-  const admitted = await executeAdmission(invite.inviteId)
-  assert.equal(admitted.status, 'admitted')
-  assert.ok(admitted.executedAt)
-
-  // Calling again returns already admitted record idempotently
-  const idempotent = await executeAdmission(invite.inviteId)
-  assert.equal(idempotent.status, 'admitted')
-
-  // Cannot revoke an admitted invitation
-  assert.throws(
-    () => revokeInvitation(invite.inviteId),
-    { message: /Cannot revoke an invitation that has already been admitted/ }
-  )
-})
-
-test('revokeInvitation marks record as revoked and prevents further submissions', async () => {
-  clearInvitations()
-  const invite = createInvitation({
-    poolAddress: VALID_POOL_ADDR,
-    poolName: 'Pool',
-    inviterAddress: VALID_INVITER_ADDR,
-  })
-
-  const revoked = revokeInvitation(invite.inviteId)
-  assert.equal(revoked.status, 'revoked')
-
-  await assert.rejects(
-    async () => {
-      await submitRecipientWallet(invite.inviteId, VALID_CANDIDATE_ADDR)
-    },
-    { message: /This invitation has been revoked by the inviter/ }
-  )
-
-  await assert.rejects(
-    async () => {
-      await executeAdmission(invite.inviteId)
-    },
-    { message: /Cannot execute admission for a revoked invitation/ }
-  )
-})
-
-test('dispatchAdmitMemberProposal escalates on malformed event kind or missing fields', async () => {
-  await assert.rejects(
-    async () => {
-      await dispatchAdmitMemberProposal({} as any)
-    },
-    { message: /Invalid webhook event: expected INVITE_WALLET_SUBMITTED/ }
-  )
-
-  await assert.rejects(
-    async () => {
-      await dispatchAdmitMemberProposal({
-        type: 'INVITE_WALLET_SUBMITTED',
-        inviteId: '',
-        poolAddress: VALID_POOL_ADDR,
-        candidateWallet: VALID_CANDIDATE_ADDR,
-        inviterAddress: VALID_INVITER_ADDR,
-        submittedAt: new Date().toISOString(),
-      })
-    },
-    { message: /Missing inviteId in webhook event/ }
-  )
+test('tracking matches only the inviter’s Member PDA and the exact on-chain AdmitMember action', () => {
+  const record = {
+    ...createInvitation({ poolAddress: VALID_POOL_ADDR, poolName: 'Pool', inviterAddress: VALID_INVITER_ADDR }),
+    candidateWallet: VALID_CANDIDATE_ADDR,
+  }
+  const pool = { ...decodePoolAccountData(VALID_POOL_ADDR, poolBytes({ locked: false })), currentCycle: 11n, vaultBalanceAtomic: '0', balanceUsdc: '$0.00' }
+  const proposal = decodeProposal(proposalAddress, proposalBytes(5, 2))
+  const admittedAction = { kind: 'AdmitMember' as const, candidateWallet: VALID_CANDIDATE_ADDR, vouchedBy: VALID_INVITER_ADDR }
+  const inviter = decodeVotingMember(memberAddress, memberBytes())
+  const snapshot = { pool, now: 1_790_000_000n, proposals: [proposal], members: [inviter], withdrawals: [], receipts: [] }
+  assert.throws(() => invitationGovernance({ ...record, poolAddress: VALID_CANDIDATE_ADDR }, snapshot), /Invitation belongs to another pool/)
+  assert.equal(invitationGovernance(record, snapshot).status, 'wallet_submitted')
+  assert.equal(invitationGovernance(record, { ...snapshot, proposals: [{ ...proposal, proposer: VALID_INVITER_ADDR, action: admittedAction }] }).status, 'wallet_submitted')
+  const matching = { ...proposal, action: admittedAction }
+  const waiting = invitationGovernance(record, { ...snapshot, proposals: [matching], now: matching.executableAfter - 1n })
+  assert.equal(waiting.status, 'proposal_waiting')
+  assert.match(waiting.executionBlocker!, /execution delay/)
+  const full = invitationGovernance(record, { ...snapshot, pool: { ...pool, memberCount: pool.memberCap }, proposals: [matching] })
+  assert.match(full.executionBlocker!, /member capacity/)
+  assert.equal(invitationGovernance(record, { ...snapshot, proposals: [matching] }).status, 'proposal_executable')
+  assert.equal(invitationGovernance(record, { ...snapshot, proposals: [{ ...matching, state: 'Executed' }] }).status, 'admitted')
+  assert.equal(invitationGovernance({ ...record, proposalAddress }, { ...snapshot, proposals: [{ ...matching, state: 'Rejected' }] }).status, 'proposal_rejected')
+  assert.equal(invitationGovernance({ ...record, admissionMode: 'Open' }, { ...snapshot, members: [...snapshot.members, { ...inviter, wallet: VALID_CANDIDATE_ADDR }] }).status, 'admitted')
 })

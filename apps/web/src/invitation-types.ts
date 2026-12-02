@@ -1,3 +1,5 @@
+import type { SolanaNetwork } from './network.ts'
+
 export type AdmissionMode = 'InviteVouched' | 'Open'
 
 export interface CreatePoolModalParams {
@@ -14,17 +16,23 @@ export interface CreatePoolModalParams {
 }
 
 export type InvitationStatus =
-  | 'pending_submission'     // Link created, waiting for invitee wallet
-  | 'wallet_submitted'        // Invitee submitted wallet, webhook detected
-  | 'proposal_queued'         // AdmitMember proposal dispatched on behalf of inviter
-  | 'proposal_voting'         // Proposal actively being voted on
-  | 'proposal_executable'     // Proposal reached threshold/passed, ready for execution
-  | 'admitted'                // Member admission executed on-chain
-  | 'revoked'                 // Inviter canceled invite
-  | 'expired'                 // Expired after deadline
+  | 'pending_submission'
+  | 'wallet_submitted'
+  | 'proposal_queued'
+  | 'proposal_voting'
+  | 'proposal_executable'
+  | 'proposal_waiting'
+  | 'proposal_rejected'
+  | 'admitted'
+  | 'revoked'
+  | 'expired'
+  | 'legacy'
 
 export interface InvitationPayload {
   inviteId: string
+  network?: SolanaNetwork
+  programId?: string
+  genesisHash?: string
   poolAddress: string
   poolName: string
   inviterAddress: string
@@ -42,32 +50,10 @@ export interface InvitationRecord extends InvitationPayload {
   candidateName?: string
   status: InvitationStatus
   submittedAt?: string
-  proposalId?: number
+  proposalId?: string
   proposalAddress?: string
-  executedAt?: string
   shareUrl: string
   emailMessage: string
-  webhookDispatchedAt?: string
-  webhookAuditId?: string
-}
-
-export interface InvitationWebhookEvent {
-  type: 'INVITE_WALLET_SUBMITTED'
-  inviteId: string
-  poolAddress: string
-  candidateWallet: string
-  candidateName?: string
-  inviterAddress: string
-  submittedAt: string
-}
-
-export interface AdmitMemberProposalDispatchResult {
-  success: boolean
-  proposalId: number
-  proposalAddress: string
-  poolAddress: string
-  candidateWallet: string
-  vouchedBy: string
-  actionType: 'AdmitMember'
-  dispatchedAt: string
+  ownerKey?: string
+  pendingProposal?: { address: string; signature: string; expiry: number }
 }

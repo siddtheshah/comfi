@@ -546,6 +546,10 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   margin: 2px 0 0;
 }
 
+.invite-accept-modal-card .result-header p {
+  overflow-wrap: anywhere;
+}
+
 .result-section {
   display: flex;
   flex-direction: column;

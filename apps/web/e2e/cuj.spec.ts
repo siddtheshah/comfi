@@ -1,6 +1,10 @@
 import { expect, test, type Page } from '@playwright/test'
 
-import { poolAddress, poolBytes } from '../test/fixtures/pool'
+import { createHash } from 'node:crypto'
+import { Keypair, PublicKey, Transaction } from '@solana/web3.js'
+import { memberBytes, programId, writer } from '../test/fixtures/governance'
+import { toBase58 } from '../src/solana'
+import { creator, poolAddress, poolBytes } from '../test/fixtures/pool'
 
 async function showTestPool(page: Page, options: Parameters<typeof poolBytes>[0] = {}) {
   await page.route('**/__comfi/mock-wallet/pools', route => route.fulfill({ json: { pools: [{
@@ -218,77 +222,149 @@ test('user can open Create Pool modal and configure admission mode, obligation, 
   await expect(page.getByRole('heading', { name: 'Create a Community Pool' })).not.toBeVisible()
 })
 
-test('member can invite candidates, generate sharable payload, and track invitations', async ({ page, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
-  await showTestPool(page)
+test('an invitation crosses browsers and tracks the signed on-chain admission lifecycle', async ({ page, browser }) => {
+  test.setTimeout(70_000)
+  const inviter = Keypair.fromSeed(new Uint8Array(32).fill(7))
+  const inviterAddress = inviter.publicKey.toBase58()
+  const candidateAddress = 'BVVfYV2AD4KsGWTF3zge1wfH9sb54he1M83UBWazwrNX'
+  const program = new PublicKey(programId)
+  const poolKey = new PublicKey(poolAddress)
+  const memberPda = PublicKey.findProgramAddressSync([Buffer.from('member'), poolKey.toBuffer(), inviter.publicKey.toBuffer()], program)[0].toBase58()
+  const pool = poolBytes({ locked: false })
+  pool.writeUInt32LE(5001, 136)
+  const member = memberBytes()
+  inviter.publicKey.toBuffer().copy(member, 40)
+  const account = (data: Buffer) => ({
+    data: [data.toString('base64'), 'base64'], executable: false, lamports: 10_000_000, owner: programId, rentEpoch: 0,
+  })
+  const tag = (name: string) => createHash('sha256').update(name).digest().subarray(0, 8)
+  let proposalState: number | undefined
+  let proposalKey = ''
+  let admitted = false
+  const broadcasts: string[] = []
+  const proposal = () => {
+    const data = writer('Proposal')
+    data.key(poolAddress); data.u64(5n); data.key(memberPda); data.byte(5)
+    data.key(candidateAddress); data.key(inviterAddress)
+    data.u32(1); data.u32(0)
+    data.u64(10n); data.u64(10n); data.u64(9n); data.u64(1_800_000_000n); data.u64(1_789_999_999n)
+    data.byte(proposalState!); data.byte(255); data.byte(1); data.u32(5001)
+    return { pubkey: proposalKey, account: account(data.result()) }
+  }
+
+  await page.addInitScript(({ address, secret }) => {
+    Object.assign(window, {
+      solana: {
+        isPhantom: true,
+        connect: async () => ({ publicKey: { toBase58: () => address } }),
+        disconnect: async () => {},
+        on: () => {},
+        removeListener: () => {},
+        signTransaction: async (tx: Transaction) => {
+          tx.partialSign({ publicKey: tx.feePayer!, secretKey: Uint8Array.from(secret) })
+          return tx
+        },
+      },
+    })
+  }, { address: inviterAddress, secret: [...inviter.secretKey] })
+  await page.route('**/__comfi/mock-wallet/pools', route => route.fulfill({ json: {
+    pools: [{ address: poolAddress, data: pool.toString('base64'), vaultBalanceAtomic: '100000000' }],
+  } }))
+  await page.route('http://127.0.0.1:8899/', route => {
+    const { method, params, id } = route.request().postDataJSON()
+    let result: unknown
+    switch (method) {
+      case 'getHealth': result = 'ok'; break
+      case 'getGenesisHash': result = creator; break
+      case 'getAccountInfo': result = { context: { slot: 1 }, value: account(pool) }; break
+      case 'getMultipleAccounts': result = { context: { slot: 1 }, value: params[0].map((address: string) => address === memberPda ? account(member) : null) }; break
+      case 'getTokenAccountBalance': result = { context: { slot: 1 }, value: { amount: '100000000', decimals: 6, uiAmount: 100 } }; break
+      case 'getSlot': result = 1; break
+      case 'getBlockTime': result = 1_790_000_000; break
+      case 'getLatestBlockhash': result = { context: { slot: 1 }, value: { blockhash: creator, lastValidBlockHeight: 1000 } }; break
+      case 'getBlockHeight': result = 1; break
+      case 'getSignatureStatuses': result = { context: { slot: 1 }, value: [{ slot: 1, confirmations: 1, err: null, confirmationStatus: 'confirmed' }] }; break
+      case 'getProgramAccounts': {
+        const filter = params[1].filters[0].memcmp.bytes
+        if (filter === toBase58(tag('account:Member'))) result = [{ pubkey: memberPda, account: account(member) }]
+        else if (filter === toBase58(tag('account:Proposal'))) result = proposalState === undefined ? [] : [proposal()]
+        else result = []
+        break
+      }
+      case 'sendTransaction': {
+        const tx = Transaction.from(Buffer.from(params[0], 'base64'))
+        const [instruction] = tx.instructions
+        expect(tx.verifySignatures()).toBe(true)
+        expect(tx.feePayer?.toBase58()).toBe(inviterAddress)
+        expect(instruction.programId.toBase58()).toBe(programId)
+        if (instruction.data.subarray(0, 8).equals(tag('global:create_proposal'))) {
+          expect(instruction.keys[2].pubkey.toBase58()).toBe(memberPda)
+          expect(instruction.data[8]).toBe(5)
+          expect(new PublicKey(instruction.data.subarray(9, 41)).toBase58()).toBe(candidateAddress)
+          expect(new PublicKey(instruction.data.subarray(41, 73)).toBase58()).toBe(inviterAddress)
+          proposalKey = instruction.keys[3].pubkey.toBase58()
+          proposalState = 0
+          broadcasts.push('create')
+        } else {
+          expect(instruction.data.subarray(0, 8)).toEqual(tag('global:execute_admit_member'))
+          expect(instruction.keys[3].pubkey.toBase58()).toBe(proposalKey)
+          proposalState = 3
+          admitted = true
+          broadcasts.push('execute')
+        }
+        result = toBase58(tx.signature!)
+        break
+      }
+      default: return route.fulfill({ json: { jsonrpc: '2.0', id, error: { code: -32601, message: `Unhandled test RPC: ${method}` } } })
+    }
+    return route.fulfill({ json: { jsonrpc: '2.0', id, result } })
+  })
+
   await page.goto('/')
-
-  // Enter test pool
+  await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
+  await page.getByRole('button', { name: 'Phantom', exact: true }).click()
+  await page.getByRole('button', { name: 'Connect Phantom', exact: true }).click()
+  await page.getByRole('button', { name: 'Done', exact: true }).click()
   await page.getByTestId('pool-pool-0').click()
-  await expect(page.getByRole('heading', { name: 'Community Pool #0' })).toBeVisible()
-
-  // Open invite modal via hero button
   await page.getByTestId('invite-members-hero-btn').click()
-  await expect(page.getByRole('heading', { name: 'Invite New Member' })).toBeVisible()
-
-  // Fill in candidate information
   await page.getByTestId('invitee-name-field').fill('Maya S.')
-  await page.getByTestId('invitee-note-field').fill('Welcome to our mutual aid pool!')
-
-  // Generate invitation
   await page.getByTestId('generate-invite-submit').click()
-  await expect(page.getByRole('heading', { name: 'Invitation Ready to Share' })).toBeVisible()
-
-  // Verify sharable URL and email message generated
-  const shareInput = page.getByTestId('share-url-input')
-  await expect(shareInput).toBeVisible()
-  const shareUrl = await shareInput.inputValue()
-  expect(shareUrl).toContain('?invite=')
-
-  await expect(page.getByTestId('email-message-textarea')).toContainText('Maya S.')
+  const share = page.getByTestId('share-url-input')
+  await expect(share).toBeVisible()
+  const shareUrl = await share.inputValue()
   await expect(page.getByTestId('email-message-textarea')).toContainText('AdmitMember governance proposal')
-
-  // Copy link and message
-  await page.getByTestId('copy-invite-link').click()
-  await expect(page.getByText('Copied link to clipboard!')).toBeVisible()
-
-  await page.getByTestId('copy-invite-email').click()
-  await expect(page.getByText('Copied message to clipboard!')).toBeVisible()
-
-  // Close invite modal
   await page.getByTestId('invite-done-btn').click()
+  await page.getByTestId('tab-invites').click()
+  const tracking = page.getByTestId('invite-tracking-card')
+  await expect(tracking.getByText('Pending recipient')).toBeVisible()
+  expect(broadcasts).toEqual([])
 
-  // Verify invitation appears in the tracking card
-  const trackingCard = page.getByTestId('invite-tracking-card')
-  await expect(trackingCard).toBeVisible()
-  await expect(trackingCard.getByText('Maya S.')).toBeVisible()
-  await expect(trackingCard.getByText('Pending Recipient')).toBeVisible()
+  const recipient = await browser.newContext({ viewport: { width: 390, height: 844 } })
+  try {
+    const acceptance = await recipient.newPage()
+    await acceptance.route('**/__comfi/mock-wallet/pools', route => route.fulfill({ json: { pools: [] } }))
+    await acceptance.goto(shareUrl)
+    await acceptance.getByTestId('recipient-wallet-input').fill(candidateAddress)
+    await acceptance.getByTestId('accept-invite-submit').click()
+    await expect(acceptance.getByRole('heading', { name: 'Wallet submitted' })).toBeVisible()
+    const card = acceptance.getByTestId('submission-success-card')
+    await expect(card.getByRole('button', { name: 'Open pool' })).toBeVisible()
+    expect(await card.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+    await acceptance.screenshot({ path: '/tmp/comfi-invite-acceptance.png' })
+  } finally {
+    await recipient.close()
+  }
 
-  // Test recipient acceptance simulation via tracking card
-  await page.getByTestId('simulate-accept-btn').click()
-  await expect(page.getByRole('heading', { name: 'Join Community Pool', exact: true })).toBeVisible()
-
-  // Use connected wallet
-  await page.getByTestId('recipient-wallet-input').fill('BVVfYV2AD4KsGWTF3zge1wfH9sb54he1M83UBWazwrNX')
-  await page.getByTestId('accept-invite-submit').click()
-
-  // Verify automated webhook execution step
-  await expect(page.getByRole('heading', { name: 'Wallet Submitted & Proposal Dispatched!' })).toBeVisible()
-  await expect(page.getByText('Automated Webhook Triggered')).toBeVisible()
-  await expect(page.getByText(/AdmitMember Governance Proposal Dispatched/)).toBeVisible()
-
-  // Close success modal
-  await page.getByTestId('close-success-btn').click()
-
-  // Verify tracking card shows proposal queued and allows admission execution
-  await expect(trackingCard.getByText(/Proposal #\d+ Queued/)).toBeVisible()
-  await expect(page.getByTestId('execute-admit-btn')).toBeVisible()
-
-  // Execute admission
-  await page.getByTestId('execute-admit-btn').click()
-  await expect(page.getByText(/admitted successfully!/i)).toBeVisible()
-  await expect(trackingCard.locator('.admitted-check-tag')).toBeVisible()
+  await expect(tracking.getByText('Proposal queued')).toBeVisible({ timeout: 25_000 })
+  await expect(tracking.getByTestId('execute-admit-btn')).toHaveCount(0)
+  expect(broadcasts).toEqual(['create'])
+  proposalState = 2
+  await expect(tracking.getByTestId('execute-admit-btn')).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByText('An admission proposal was approved.')).toBeVisible()
+  await page.screenshot({ path: '/tmp/comfi-invite-tracking.png' })
+  await tracking.getByTestId('execute-admit-btn').click()
+  await expect(tracking.getByText('Admitted', { exact: true })).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByText('An invitee’s admission was confirmed on Solana.')).toBeVisible()
+  expect(admitted).toBe(true)
+  expect(broadcasts).toEqual(['create', 'execute'])
 })
-
-
-

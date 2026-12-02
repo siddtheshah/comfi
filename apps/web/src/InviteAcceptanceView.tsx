@@ -1,13 +1,14 @@
 import { FC, FormEvent, useEffect, useState } from 'react'
-import type { AdmitMemberProposalDispatchResult, InvitationPayload, InvitationRecord } from './invitation-types'
-import { decodeInvitationPayload, submitRecipientWallet, validateSolanaAddress } from './invitation-engine'
+import type { InvitationPayload } from './invitation-types'
+import { decodeInvitationPayload, submitRecipientWallet } from './invitation-engine'
 
 interface InviteAcceptanceViewProps {
   isOpen: boolean
   onClose: () => void
   token?: string
   connectedWalletAddress?: string
-  onAccepted?: (record: InvitationRecord, result: AdmitMemberProposalDispatchResult) => void
+  onConnectWallet: () => void
+  onOpenPool: (payload: InvitationPayload) => Promise<void>
 }
 
 export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
@@ -15,19 +16,18 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
   onClose,
   token,
   connectedWalletAddress,
-  onAccepted,
+  onConnectWallet,
+  onOpenPool,
 }) => {
   const [tokenInput, setTokenInput] = useState(token ?? '')
+  const [acceptToken, setAcceptToken] = useState('')
   const [decodedPayload, setDecodedPayload] = useState<InvitationPayload | null>(null)
   const [decodeError, setDecodeError] = useState<string | null>(null)
 
   const [walletAddress, setWalletAddress] = useState('')
   const [candidateName, setCandidateName] = useState('')
   const [submitting, setSubmitting] = useState(false)
-  const [submissionResult, setSubmissionResult] = useState<{
-    record: InvitationRecord
-    result: AdmitMemberProposalDispatchResult
-  } | null>(null)
+  const [submissionResult, setSubmissionResult] = useState<string | null>(null)
   const [submitError, setSubmitError] = useState<string | null>(null)
 
   // Auto-decode when token changes
@@ -52,9 +52,13 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
     setDecodedPayload(null)
     if (!tokenToDecode.trim()) return
 
-    // Decode without evading errors
-    const payload = decodeInvitationPayload(tokenToDecode.trim())
-    setDecodedPayload(payload)
+    try {
+      const payload = decodeInvitationPayload(tokenToDecode.trim())
+      setAcceptToken(tokenToDecode.trim())
+      setDecodedPayload(payload)
+    } catch (failure) {
+      setDecodeError(failure instanceof Error ? failure.message : String(failure))
+    }
   }
 
   const handleManualDecode = (e: FormEvent) => {
@@ -64,15 +68,9 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
       setDecodeError('Please enter a valid invitation link or token.')
       return
     }
-    // Extract token if user pasted the full URL
-    let cleanToken = tokenInput.trim()
-    if (cleanToken.includes('invite=')) {
-      const match = cleanToken.match(/invite=([^&]+)/)
-      if (match && match[1]) {
-        cleanToken = decodeURIComponent(match[1])
-      }
-    }
-    tryDecode(cleanToken)
+    const input = tokenInput.trim()
+    const match = input.match(/[?#&]invite=([^&]+)/)
+    tryDecode(match ? new URLSearchParams(`invite=${match[1]}`).get('invite') ?? '' : input)
   }
 
   const handleAcceptSubmit = async (e: FormEvent) => {
@@ -89,20 +87,14 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
       return
     }
 
-    // Validate format
-    validateSolanaAddress(walletAddress.trim(), 'candidateWallet')
-
     setSubmitting(true)
-    const { record, webhookResult } = await submitRecipientWallet(
-      decodedPayload.inviteId,
-      walletAddress.trim(),
-      candidateName.trim() || undefined
-    )
-
-    setSubmitting(false)
-    setSubmissionResult({ record, result: webhookResult })
-    if (onAccepted) {
-      onAccepted(record, webhookResult)
+    try {
+      const result = await submitRecipientWallet(acceptToken, walletAddress, candidateName.trim() || undefined)
+      setSubmissionResult(result.candidateWallet)
+    } catch (failure) {
+      setSubmitError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setSubmitting(false)
     }
   }
 
@@ -153,7 +145,7 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
             {!decodedPayload ? (
               <form onSubmit={handleManualDecode} className="decode-form">
                 <p className="field-hint">
-                  Paste the invitation link or encrypted token you received from a pool member:
+                  Paste the invitation link or token you received from a pool member:
                 </p>
                 <label className="field-label">
                   Invitation Link or Token
@@ -183,7 +175,7 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
                   <div>
                     <h3>You are invited to join {decodedPayload.poolName}</h3>
                     <p>
-                      Vouched by <b>{decodedPayload.inviterName ?? `${decodedPayload.inviterAddress.slice(0, 6)}…${decodedPayload.inviterAddress.slice(-6)}`}</b>
+                      Invited by <b>{decodedPayload.inviterName ?? `${decodedPayload.inviterAddress.slice(0, 6)}…${decodedPayload.inviterAddress.slice(-6)}`}</b>
                     </p>
                   </div>
                 </div>
@@ -227,6 +219,7 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
                     Connect or enter your Solana wallet to be admitted to this pool:
                   </p>
 
+                  {!connectedWalletAddress && <button type="button" className="outline-small" onClick={onConnectWallet}>Connect wallet</button>}
                   {connectedWalletAddress && (
                     <div className="connected-wallet-pill">
                       <span>Connected Wallet: <b>{connectedWalletAddress.slice(0, 6)}…{connectedWalletAddress.slice(-6)}</b></span>
@@ -259,7 +252,7 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
                     <input
                       type="text"
                       className="text-input"
-                      data-testid="recipient-name-input"
+                      data-testid="recipient-name-input" maxLength={100}
                       placeholder="e.g. Maya S."
                       value={candidateName}
                       onChange={e => setCandidateName(e.target.value)}
@@ -270,7 +263,9 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
                 <div className="webhook-pipeline-explainer">
                   <span className="webhook-badge">⚡ Automated Webhook Pipeline</span>
                   <p>
-                    Submitting your address triggers our automated onboarding pipeline, immediately dispatching an <code>AdmitMember</code> governance proposal vouched by your inviter.
+                    {decodedPayload.admissionMode === 'Open'
+                      ? 'After submitting your address, open the pool to join with your wallet.'
+                      : 'Your inviter’s connected wallet can submit an AdmitMember proposal after you send your address. Pool governance must approve the proposal before admission.'}
                   </p>
                 </div>
 
@@ -284,7 +279,7 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
                     data-testid="accept-invite-submit"
                     disabled={submitting}
                   >
-                    {submitting ? 'Submitting & Dispatching…' : <>Accept & Submit Wallet <span>→</span></>}
+                    {submitting ? 'Submitting…' : <>Accept & Submit Wallet <span>→</span></>}
                   </button>
                 </div>
               </form>
@@ -295,48 +290,18 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
             <div className="result-header">
               <span className="result-check">✓</span>
               <div>
-                <h3>Wallet Submitted & Proposal Dispatched!</h3>
-                <p>The automated onboarding pipeline has registered your candidate address.</p>
-              </div>
-            </div>
-
-            <div className="proposal-dispatched-card">
-              <div className="pipeline-step completed">
-                <span className="step-num">1</span>
-                <div>
-                  <strong>Recipient Wallet Submitted</strong>
-                  <p className="text-mono">{submissionResult.record.candidateWallet}</p>
-                </div>
-              </div>
-
-              <div className="pipeline-step completed">
-                <span className="step-num">2</span>
-                <div>
-                  <strong>Automated Webhook Triggered</strong>
-                  <p>Webhook listener detected wallet submission from invite #{submissionResult.record.inviteId.slice(-6)}.</p>
-                </div>
-              </div>
-
-              <div className="pipeline-step active">
-                <span className="step-num">3</span>
-                <div>
-                  <strong>AdmitMember Governance Proposal Dispatched</strong>
-                  <p>
-                    Proposal <b>#{submissionResult.result.proposalId}</b> created on pool <code>{submissionResult.record.poolAddress.slice(0, 6)}…{submissionResult.record.poolAddress.slice(-6)}</code> vouched by <code>{submissionResult.record.inviterAddress.slice(0, 6)}…{submissionResult.record.inviterAddress.slice(-6)}</code>.
-                  </p>
-                </div>
-              </div>
-
-              <div className="pipeline-step">
-                <span className="step-num">4</span>
-                <div>
-                  <strong>Governance Approval & Admission</strong>
-                  <p>Once quorum votes or timelock completes, your membership will be executed on-chain.</p>
-                </div>
+                <h3>Wallet submitted</h3>
+                <p className="text-mono">{submissionResult}</p>
+                <p>{decodedPayload?.admissionMode === 'Open'
+                  ? 'Open the pool and join using the address you submitted.'
+                  : 'The inviter will receive your address and can follow the admission proposal in ComFi.'}</p>
               </div>
             </div>
 
             <div className="modal-actions-footer">
+              {decodedPayload && <button type="button" className="outline-small" onClick={() => {
+                void onOpenPool(decodedPayload).then(handleClose, failure => setSubmitError(failure instanceof Error ? failure.message : String(failure)))
+              }}>Open pool</button>}
               <button
                 type="button"
                 className="primary"

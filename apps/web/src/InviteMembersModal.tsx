@@ -1,6 +1,8 @@
 import { FC, FormEvent, useState } from 'react'
 import type { AdmissionMode, InvitationRecord } from './invitation-types'
-import { createInvitation } from './invitation-engine'
+import { Connection } from '@solana/web3.js'
+import { createInvitation, registerInvitation } from './invitation-engine'
+import { useWallet } from './wallet'
 
 interface InviteMembersModalProps {
   isOpen: boolean
@@ -27,6 +29,8 @@ export const InviteMembersModal: FC<InviteMembersModalProps> = ({
   cycleDurationDays,
   onInviteCreated,
 }) => {
+  const wallet = useWallet()
+  const [creating, setCreating] = useState(false)
   const [inviteeName, setInviteeName] = useState('')
   const [note, setNote] = useState('')
   const [expiresInDays, setExpiresInDays] = useState(7)
@@ -36,7 +40,7 @@ export const InviteMembersModal: FC<InviteMembersModalProps> = ({
 
   if (!isOpen) return null
 
-  const handleCreate = (e: FormEvent) => {
+  const handleCreate = async (e: FormEvent) => {
     e.preventDefault()
     setError(null)
     setCopyNotice(null)
@@ -46,22 +50,30 @@ export const InviteMembersModal: FC<InviteMembersModalProps> = ({
       return
     }
 
-    const invite = createInvitation({
-      poolAddress,
-      poolName,
-      inviterAddress,
-      inviterName: inviterName || undefined,
-      candidateName: inviteeName.trim() || undefined,
-      admissionMode,
-      expiresInDays,
-      note: note.trim() || undefined,
-      memberObligationAmount,
-      cycleDurationDays,
-    })
-
-    setCreatedInvite(invite)
-    if (onInviteCreated) {
-      onInviteCreated(invite)
+    setCreating(true)
+    try {
+      const connection = new Connection(wallet.endpoint, 'confirmed')
+      const invite = await registerInvitation(createInvitation({
+        poolAddress,
+        poolName,
+        inviterAddress,
+        network: wallet.network,
+        programId: wallet.programId,
+        genesisHash: await connection.getGenesisHash(),
+        inviterName: inviterName || undefined,
+        candidateName: inviteeName.trim() || undefined,
+        admissionMode,
+        expiresInDays,
+        note: note.trim() || undefined,
+        memberObligationAmount,
+        cycleDurationDays,
+      }))
+      setCreatedInvite(invite)
+      onInviteCreated?.(invite)
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -99,7 +111,7 @@ export const InviteMembersModal: FC<InviteMembersModalProps> = ({
           </div>
           <button
             className="wallet-modal-close"
-            onClick={handleClose}
+            onClick={handleClose} disabled={creating}
             aria-label="Close modal"
             data-testid="invite-modal-close"
           >
@@ -144,7 +156,7 @@ export const InviteMembersModal: FC<InviteMembersModalProps> = ({
               <input
                 type="text"
                 className="text-input"
-                data-testid="invitee-name-field"
+                data-testid="invitee-name-field" maxLength={100}
                 placeholder="e.g. Maya S., Alice"
                 value={inviteeName}
                 onChange={e => setInviteeName(e.target.value)}
@@ -170,7 +182,7 @@ export const InviteMembersModal: FC<InviteMembersModalProps> = ({
               Personal Note / Welcome Message (Optional)
               <textarea
                 className="textarea-input"
-                data-testid="invitee-note-field"
+                data-testid="invitee-note-field" maxLength={1000}
                 rows={3}
                 placeholder="Add a welcoming note or context for the invited candidate."
                 value={note}
@@ -180,18 +192,20 @@ export const InviteMembersModal: FC<InviteMembersModalProps> = ({
 
             <div className="form-info-box">
               <p>
-                ℹ️ When the candidate accepts this invite and connects or submits their Solana wallet address, our automated onboarding pipeline will immediately dispatch an <code>AdmitMember</code> governance proposal on their behalf.
+                 {admissionMode === 'Open'
+                  ? 'The recipient can join the pool directly with their wallet after accepting.'
+                  : 'Creating this invitation authorizes ComFi to request an AdmitMember proposal from your connected wallet after the first recipient submits an address. ComFi Wallet signs automatically while connected. Browser extensions may ask you to approve the transaction.'}
               </p>
             </div>
 
             <div className="modal-actions-footer">
-              <button type="button" className="ghost" onClick={handleClose}>
+              <button type="button" className="ghost" onClick={handleClose} disabled={creating}>
                 Cancel
               </button>
               <button
                 type="submit"
                 className="primary"
-                data-testid="generate-invite-submit"
+                data-testid="generate-invite-submit" disabled={creating}
               >
                 Generate Invitation <span>→</span>
               </button>
@@ -262,7 +276,7 @@ export const InviteMembersModal: FC<InviteMembersModalProps> = ({
               <button
                 type="button"
                 className="primary"
-                onClick={handleClose}
+                onClick={handleClose} disabled={creating}
                 data-testid="invite-done-btn"
               >
                 Done

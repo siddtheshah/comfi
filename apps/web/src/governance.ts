@@ -318,7 +318,7 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
   const own = snapshot.members.find(m => m.address === member)
   const account = (address: string, writable = false, isSigner = false): AccountMeta => ({ pubkey: new PublicKey(address), isWritable: writable, isSigner })
   const optional = (address: string | null) => account(address ?? programId, address !== null)
-  let name: keyof typeof instructions, keys: AccountMeta[], data = Buffer.alloc(0)
+  let name: keyof typeof instructions, keys: AccountMeta[], data: Buffer = Buffer.alloc(0)
   if (operation.kind === 'create') {
     encodeAction(operation.action)
     const action = operation.action

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
 import { defineConfig, loadEnv, type HtmlTagDescriptor, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
+import { createInvitationRelay, invitationPath } from './server/invitation-relay.mjs'
 import { Connection, PublicKey } from '@solana/web3.js'
 
 const workspaceRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
@@ -217,6 +218,23 @@ function comfiVerificationMetadataPlugin(): Plugin {
   }
 }
 
+function invitationRelay(filename: string): Plugin {
+  const setup: NonNullable<Plugin['configureServer']> = server => {
+    const relay = createInvitationRelay(filename)
+    server.middlewares.use(invitationPath, (request, response) => void relay.handle(request, response))
+    server.httpServer?.once('close', relay.close)
+  }
+  return {
+    name: 'comfi-invitation-relay',
+    configureServer: setup,
+    configurePreviewServer: server => {
+      const relay = createInvitationRelay(filename)
+      server.middlewares.use(invitationPath, (request, response) => void relay.handle(request, response))
+      server.httpServer.once('close', relay.close)
+    },
+  }
+}
+
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, workspaceRoot, '')
   const rpcUrl = env.VITE_SOLANA_RPC || env.COMFI_LOCALNET_RPC
@@ -237,6 +255,6 @@ export default defineConfig(({ mode }) => {
     define: {
       global: 'globalThis',
     },
-    plugins: [react(), comfiVerificationMetadataPlugin(), mockWalletPoolApi(rpcUrl, programId)],
+    plugins: [react(), invitationRelay(env.COMFI_INVITATION_DB || resolve(workspaceRoot, '.localnet/comfi-invitations.sqlite')), comfiVerificationMetadataPlugin(), mockWalletPoolApi(rpcUrl, programId)],
   }
 })

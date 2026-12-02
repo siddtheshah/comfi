@@ -1,13 +1,12 @@
+import { PublicKey } from '@solana/web3.js'
 import type {
   AdmissionMode,
-  AdmitMemberProposalDispatchResult,
   InvitationPayload,
   InvitationRecord,
-  InvitationStatus,
-  InvitationWebhookEvent,
-} from './invitation-types'
+} from './invitation-types.ts'
+import { validateNetwork, type SolanaNetwork } from './network.ts'
 
-const INVITATIONS_STORAGE_KEY = 'comfi_member_invitations'
+export const INVITATIONS_STORAGE_KEY = 'comfi_member_invitations'
 const BASE58_REGEX = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/
 
 /**
@@ -22,7 +21,11 @@ export function validateSolanaAddress(address: unknown, fieldName: string): stri
   if (!BASE58_REGEX.test(trimmed)) {
     throw new Error(`Invalid ${fieldName}: '${address}'. Expected a valid 32-44 character Base58 Solana public key.`)
   }
-  return trimmed
+  try {
+    return new PublicKey(trimmed).toBase58()
+  } catch {
+    throw new Error(`Invalid ${fieldName}: expected a 32-byte Solana public key.`)
+  }
 }
 
 /**
@@ -97,6 +100,7 @@ function toBase64Url(str: string): string {
 }
 
 function fromBase64Url(b64url: string): string {
+  if (!/^[A-Za-z0-9_-]{1,10000}$/.test(b64url) || b64url.length % 4 === 1) throw new Error('Invalid invitation token encoding.')
   let b64 = b64url.replace(/-/g, '+').replace(/_/g, '/')
   while (b64.length % 4 !== 0) {
     b64 += '='
@@ -138,7 +142,7 @@ export function decodeInvitationPayload(token: string): InvitationPayload {
     throw new Error('Invitation token must be a non-empty string')
   }
 
-  const jsonString = fromBase64Url(token)
+  const jsonString = fromBase64Url(token.trim())
   const parsed = JSON.parse(jsonString)
   if (!parsed || typeof parsed !== 'object') {
     throw new Error('Invalid invitation payload: not an object')
@@ -168,6 +172,10 @@ export function decodeInvitationPayload(token: string): InvitationPayload {
     throw new Error(`Invitation expired on ${new Date(expiresTime).toISOString()}`)
   }
 
+  if (parsed.network !== undefined) validateNetwork(parsed.network)
+  if (parsed.programId !== undefined) validateSolanaAddress(parsed.programId, 'payload.programId')
+  if (parsed.genesisHash !== undefined && (typeof parsed.genesisHash !== 'string' || !parsed.genesisHash)) throw new Error('Invalid invitation cluster identifier.')
+  if (parsed.admissionMode !== 'Open' && parsed.admissionMode !== 'InviteVouched') throw new Error('Invalid invitation admission mode.')
   return parsed as InvitationPayload
 }
 
@@ -211,7 +219,7 @@ export function generateInvitationEmailMessage(params: {
 
   const inviterDesc = params.inviterName ? `${params.inviterName} (${params.inviterAddress})` : params.inviterAddress
   const admissionDesc = params.admissionMode === 'InviteVouched'
-    ? 'Invite & Vouched by Community (governance proposal will be created automatically)'
+    ? 'Invite & Vouched by Community'
     : 'Open Admission'
 
   const greeting = params.candidateName ? `Hello ${params.candidateName}!` : 'Hello!'
@@ -225,13 +233,13 @@ You have been invited to join the community financial pool "${params.poolName}" 
 Pool Details:
 • Pool Name: ${params.poolName}
 • Pool Address: ${params.poolAddress}
-• Invited & Vouched by: ${inviterDesc}
+• Invited by: ${inviterDesc}
 • Admission Mode: ${admissionDesc}
 ${params.memberObligationAmount ? `• Member Obligation: ${params.memberObligationAmount} per cycle\n` : ''}${params.cycleDurationDays ? `• Cycle Duration: ${params.cycleDurationDays} days\n` : ''}${params.note ? `• Note from inviter: "${params.note}"\n` : ''}
 To accept this invitation and connect your Solana wallet, open the link below:
 ${params.shareUrl}
 
-Once you submit your wallet address, our automated onboarding pipeline will immediately dispatch an AdmitMember governance proposal on your behalf.
+${params.admissionMode === 'Open' ? 'After submitting your wallet, open the pool to join with your wallet.' : 'After you submit your address, the inviter’s connected wallet can sign an AdmitMember governance proposal for community approval.'}
 
 Welcome to ComFi!`
 }
@@ -243,6 +251,9 @@ export function createInvitation(params: {
   poolAddress: string
   poolName: string
   inviterAddress: string
+  network?: SolanaNetwork
+  programId?: string
+  genesisHash?: string
   inviterName?: string
   candidateName?: string
   admissionMode?: AdmissionMode
@@ -259,17 +270,20 @@ export function createInvitation(params: {
   }
 
   const expiresInDays = params.expiresInDays ?? 7
-  if (expiresInDays <= 0) {
-    throw new Error(`expiresInDays must be a positive number, got: ${expiresInDays}`)
+  if (!Number.isFinite(expiresInDays) || expiresInDays <= 0 || expiresInDays > 31) {
+    throw new Error(`expiresInDays must be a positive number up to 31, got: ${expiresInDays}`)
   }
 
   const now = new Date()
   const expiresAt = new Date(now.getTime() + expiresInDays * 24 * 60 * 60 * 1000).toISOString()
-  const inviteId = `inv_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`
+  const inviteId = `inv_${crypto.randomUUID()}`
   const admissionMode = params.admissionMode ?? 'InviteVouched'
 
   const payload: InvitationPayload = {
     inviteId,
+    network: params.network,
+    programId: params.programId,
+    genesisHash: params.genesisHash,
     poolAddress,
     poolName: params.poolName.trim(),
     inviterAddress,
@@ -305,205 +319,63 @@ export function createInvitation(params: {
     emailMessage,
   }
 
-  const all = loadInvitations()
-  all[inviteId] = record
-  saveInvitations(all)
-
   return record
 }
 
-/**
- * In-memory webhook event listener subscribers.
- */
-type WebhookListener = (event: InvitationWebhookEvent) => void
-const webhookListeners = new Set<WebhookListener>()
-
-/**
- * Registers an automated webhook listener for invitation events.
- * Returns an unregister cleanup function.
- */
-export function onInvitationWebhook(listener: WebhookListener): () => void {
-  if (typeof listener !== 'function') {
-    throw new Error('listener must be a function')
-  }
-  webhookListeners.add(listener)
-  return () => {
-    webhookListeners.delete(listener)
-  }
+export function saveInvitation(record: InvitationRecord): void {
+  saveInvitations({ ...loadInvitations(), [record.inviteId]: record })
 }
 
-let nextMockProposalId = 100
-
-/**
- * Automated webhook dispatcher that dispatches an AdmitMember governance proposal
- * upon recipient wallet submission on behalf of the inviter.
- */
-export async function dispatchAdmitMemberProposal(
-  event: InvitationWebhookEvent
-): Promise<AdmitMemberProposalDispatchResult> {
-  if (!event || event.type !== 'INVITE_WALLET_SUBMITTED') {
-    throw new Error('Invalid webhook event: expected INVITE_WALLET_SUBMITTED')
-  }
-  validateSolanaAddress(event.poolAddress, 'event.poolAddress')
-  validateSolanaAddress(event.candidateWallet, 'event.candidateWallet')
-  validateSolanaAddress(event.inviterAddress, 'event.inviterAddress')
-  if (!event.inviteId) {
-    throw new Error('Missing inviteId in webhook event')
-  }
-
-  // Generate unique proposal id and address
-  const proposalId = nextMockProposalId++
-  const proposalAddress = `PropAdmit${proposalId}x${event.candidateWallet.slice(0, 8)}`
-  const dispatchedAt = new Date().toISOString()
-
-  return {
-    success: true,
-    proposalId,
-    proposalAddress,
-    poolAddress: event.poolAddress,
-    candidateWallet: event.candidateWallet,
-    vouchedBy: event.inviterAddress,
-    actionType: 'AdmitMember',
-    dispatchedAt,
-  }
+function tokenFromLink(link: string) {
+  return new URL(link).searchParams.get('invite')
 }
 
-/**
- * Invitee submits their wallet address to accept an invitation.
- * Triggers the automated webhook pipeline and dispatches an AdmitMember proposal.
- */
-export async function submitRecipientWallet(
-  inviteId: string,
-  candidateWallet: string,
-  candidateName?: string
-): Promise<{ record: InvitationRecord; webhookResult: AdmitMemberProposalDispatchResult }> {
-  if (!inviteId || typeof inviteId !== 'string') {
-    throw new Error('inviteId must be a non-empty string')
-  }
-  const validatedCandidate = validateSolanaAddress(candidateWallet, 'candidateWallet')
-
-  const all = loadInvitations()
-  const record = all[inviteId]
-  if (!record) {
-    throw new Error(`Invitation not found for ID: '${inviteId}'`)
-  }
-
-  if (record.status === 'revoked') {
-    throw new Error('This invitation has been revoked by the inviter')
-  }
-  if (record.status === 'admitted') {
-    throw new Error('This candidate has already been admitted to the pool')
-  }
-
-  if (record.inviterAddress.toLowerCase() === validatedCandidate.toLowerCase()) {
-    throw new Error('Candidate wallet cannot be identical to the inviter address')
-  }
-
-  const now = new Date()
-  if (now.getTime() > new Date(record.expiresAt).getTime()) {
-    record.status = 'expired'
-    all[inviteId] = record
-    saveInvitations(all)
-    throw new Error('This invitation has expired')
-  }
-
-  // Update record with candidate wallet
-  record.candidateWallet = validatedCandidate
-  record.candidateName = candidateName?.trim()
-  record.submittedAt = now.toISOString()
-  record.status = 'wallet_submitted'
-
-  // Construct webhook event
-  const webhookEvent: InvitationWebhookEvent = {
-    type: 'INVITE_WALLET_SUBMITTED',
-    inviteId,
-    poolAddress: record.poolAddress,
-    candidateWallet: validatedCandidate,
-    candidateName: record.candidateName,
-    inviterAddress: record.inviterAddress,
-    submittedAt: record.submittedAt,
-  }
-
-  // Notify registered webhook listeners
-  webhookListeners.forEach(listener => {
-    listener(webhookEvent)
+async function relayRequest<T>(action: string, token: string | null, data: Record<string, string | undefined> = {}): Promise<T> {
+  if (!token) throw new Error('Missing invitation token.')
+  const response = await fetch('/api/invitations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, token, ...data }),
+    signal: AbortSignal.timeout(10_000),
   })
-
-  // Dispatch AdmitMember governance proposal on behalf of inviter
-  const webhookResult = await dispatchAdmitMemberProposal(webhookEvent)
-
-  // Update record with proposal dispatch information
-  record.proposalId = webhookResult.proposalId
-  record.proposalAddress = webhookResult.proposalAddress
-  record.status = 'proposal_queued'
-  record.webhookDispatchedAt = webhookResult.dispatchedAt
-  record.webhookAuditId = `wh_audit_${Date.now()}`
-
-  all[inviteId] = record
-  saveInvitations(all)
-
-  return { record, webhookResult }
+  if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Invitation service is unavailable.')
+  const result = await response.json()
+  if (!response.ok) throw new Error(result.error ?? 'Invitation service could not complete the request.')
+  return result as T
 }
 
-/**
- * Executes admission once an AdmitMember proposal is passed/executable.
- */
-export async function executeAdmission(inviteId: string): Promise<InvitationRecord> {
-  if (!inviteId || typeof inviteId !== 'string') {
-    throw new Error('inviteId must be a non-empty string')
-  }
-
-  const all = loadInvitations()
-  const record = all[inviteId]
-  if (!record) {
-    throw new Error(`Invitation not found for ID: '${inviteId}'`)
-  }
-
-  if (record.status === 'admitted') {
-    return record
-  }
-
-  if (record.status === 'revoked') {
-    throw new Error('Cannot execute admission for a revoked invitation')
-  }
-
-  if (record.status === 'expired') {
-    throw new Error('Cannot execute admission for an expired invitation')
-  }
-
-  if (!record.candidateWallet) {
-    throw new Error('Cannot execute admission: candidate wallet has not been submitted')
-  }
-
-  record.status = 'admitted'
-  record.executedAt = new Date().toISOString()
-  all[inviteId] = record
-  saveInvitations(all)
-
-  return record
+export async function registerInvitation(record: InvitationRecord): Promise<InvitationRecord> {
+  if (!record.programId || !record.network || !record.genesisHash) throw new Error('A pool network is required for invitations.')
+  const ownerKey = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('')
+  await relayRequest('register', tokenFromLink(record.shareUrl), { ownerKey })
+  const saved = { ...record, ownerKey }
+  saveInvitation(saved)
+  return saved
 }
 
-/**
- * Revokes an existing invitation.
- */
-export function revokeInvitation(inviteId: string): InvitationRecord {
-  if (!inviteId || typeof inviteId !== 'string') {
-    throw new Error('inviteId must be a non-empty string')
-  }
+type RelayStatus = {
+  candidateWallet: string | null
+  candidateName: string | null
+  submittedAt: string | null
+  revoked: boolean
+  expired: boolean
+}
 
-  const all = loadInvitations()
-  const record = all[inviteId]
-  if (!record) {
-    throw new Error(`Invitation not found for ID: '${inviteId}'`)
-  }
+export function readInvitation(record: InvitationRecord) {
+  if (!record.ownerKey) throw new Error('Regenerate this invitation to enable recipient submissions.')
+  return relayRequest<RelayStatus>('status', tokenFromLink(record.shareUrl), { ownerKey: record.ownerKey })
+}
 
-  if (record.status === 'admitted') {
-    throw new Error('Cannot revoke an invitation that has already been admitted')
-  }
+export async function submitRecipientWallet(token: string, wallet: string, candidateName?: string) {
+  const payload = decodeInvitationPayload(token)
+  const candidateWallet = validateSolanaAddress(wallet, 'candidateWallet')
+  if (payload.inviterAddress === candidateWallet) throw new Error('Candidate wallet cannot be identical to the inviter address.')
+  if (!payload.network || !payload.programId) throw new Error('This invitation predates wallet submissions. Ask the inviter for a new link.')
+  return relayRequest<{ candidateWallet: string }>('submit', token, { candidateWallet, candidateName })
+}
 
-  record.status = 'revoked'
-  all[inviteId] = record
-  saveInvitations(all)
-
-  return record
+export async function revokeInvitation(record: InvitationRecord) {
+  if (!record.ownerKey) throw new Error('This invitation is already inactive.')
+  await relayRequest('revoke', tokenFromLink(record.shareUrl), { ownerKey: record.ownerKey })
+  saveInvitation({ ...record, status: 'revoked' })
 }

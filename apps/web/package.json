@@ -8,7 +8,8 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --pretty false",
     "preview": "vite preview",
-    "test": "node --test test/**/*.test.ts"
+    "test": "node --test test/**/*.test.ts",
+    "serve:invitations": "node server/invitation-relay.mjs"
   },
   "dependencies": {
     "@solana/web3.js": "^1.98.4",
