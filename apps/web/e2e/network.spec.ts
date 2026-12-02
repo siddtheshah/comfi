@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { PublicKey } from '@solana/web3.js'
 
 function pool(id: number) {
   const data = Buffer.alloc(206)
@@ -97,41 +98,84 @@ test('balance refresh uses the selected RPC and ignores a late previous-network 
   let release!: () => void
   let started!: () => void
   const pending = new Promise<void>(resolve => { started = resolve })
-  await page.route('http://127.0.0.1:8899/', route => {
-    const method = route.request().postDataJSON().method
-    const result = method === 'getHealth' ? 'ok' : method === 'getBalance' ? { value: 5_000_000_000 } : { value: [] }
-    return route.fulfill({ json: { result } })
-  })
-  await page.route('https://api.devnet.solana.com/', async route => {
-    const method = route.request().postDataJSON().method
-    if (method === 'getBalance') {
-      started()
-      await new Promise<void>(resolve => { release = resolve })
-      return route.fulfill({ json: { result: { value: 9_000_000_000 } } })
-    }
-    return route.fulfill({ json: { result: method === 'getHealth' ? 'ok' : method === 'getProgramAccounts' ? [] : { value: [] } } })
-  })
-  await page.route('https://api.testnet.solana.com/', route => {
-    const method = route.request().postDataJSON().method
-    const result = method === 'getHealth' ? 'ok' : method === 'getBalance' ? { value: 2_000_000_000 } : method === 'getProgramAccounts' ? [] : { value: [] }
-    return route.fulfill({ json: { result } })
-  })
+  const program = new PublicKey('3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP')
+  const [global] = PublicKey.findProgramAddressSync([Buffer.from('global')], program)
+  const tokenProgram = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
+  const context = { slot: 1 }
+  const account = (owner: string, data: Buffer) => ({ owner, data: [data.toString('base64'), 'base64'], lamports: 1, executable: false, rentEpoch: 0 })
+  for (const [endpoint, balance] of [
+    ['http://127.0.0.1:8899/', 5],
+    ['https://api.testnet.solana.com/', 2],
+    ['https://api.devnet.solana.com/', 9],
+  ] as const) {
+    const mint = new PublicKey(Buffer.alloc(32, balance))
+    const configData = Buffer.alloc(146)
+    createHash('sha256').update('account:GlobalConfig').digest().copy(configData, 0, 0, 8)
+    mint.toBuffer().copy(configData, 40)
+    const mintData = Buffer.alloc(82)
+    mintData[44] = 6
+    mintData[45] = 1
+    await page.route(endpoint, async route => {
+      const { method, params, id } = route.request().postDataJSON()
+      let result: unknown
+      switch (method) {
+        case 'getBalance':
+          if (balance === 9) {
+            started()
+            await new Promise<void>(resolve => { release = resolve })
+          }
+          result = { value: balance * 1_000_000_000 }
+          break
+        case 'getAccountInfo':
+          if (params[0] === global.toBase58()) result = { context, value: account(program.toBase58(), configData) }
+          else {
+            expect(params[0]).toBe(mint.toBase58())
+            result = { context, value: account(tokenProgram, mintData) }
+          }
+          break
+        case 'getTokenAccountsByOwner':
+          expect(params[1]).toEqual({ mint: mint.toBase58() })
+          result = { context, value: [{
+            pubkey: new PublicKey(Buffer.alloc(32, balance + 1)).toBase58(),
+            account: {
+              owner: tokenProgram,
+              data: { parsed: { type: 'account', info: {
+                mint: mint.toBase58(),
+                owner: params[0],
+                tokenAmount: { amount: String(balance * 1_000_000), decimals: 6 },
+              } } },
+            },
+          }] }
+          break
+        case 'getProgramAccounts':
+          result = []
+          break
+        default:
+          result = 'ok'
+      }
+      return route.fulfill({ json: { jsonrpc: '2.0', id, result } })
+    })
+  }
   await page.goto('/')
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await page.getByRole('button', { name: '⚡ In-Browser Wallet', exact: true }).click()
   await expect(page.getByText('5.0000 SOL', { exact: true })).toBeVisible()
+  await expect(page.getByText('$5.00', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Done', exact: true }).click()
   await page.getByLabel('Solana network', { exact: true }).selectOption('devnet')
   await pending
   await page.getByLabel('Solana network', { exact: true }).selectOption('testnet')
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await expect(page.getByText('2.0000 SOL', { exact: true })).toBeVisible()
+  await expect(page.getByText('$2.00', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: '💵 Mint 100 USDC', exact: true })).toBeDisabled()
   const oldResponse = page.waitForResponse(response => response.url().includes('api.devnet') && response.request().postDataJSON().method === 'getBalance')
   release()
   await oldResponse
   await expect(page.getByText('2.0000 SOL', { exact: true })).toBeVisible()
   await expect(page.getByText('9.0000 SOL', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('$2.00', { exact: true })).toBeVisible()
+  await expect(page.getByText('$9.00', { exact: true })).toHaveCount(0)
 })
 
 

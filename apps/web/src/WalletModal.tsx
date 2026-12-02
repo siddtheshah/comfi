@@ -169,7 +169,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
                 <div className="wallet-balance-col">
                   <span className="balance-token-label">USDC Balance</span>
                   <div className="balance-token-value">
-                    {browserWalletAvailable ? inBrowserWallet.usdcBalance ?? '$0.00' : 'Unavailable'}
+                    {inBrowserWallet.usdcBalance ?? (inBrowserWallet.isLoadingBalance ? 'Loading…' : 'Unavailable')}
                   </div>
                 </div>
                 <button

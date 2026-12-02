@@ -1,8 +1,11 @@
-import { Keypair, PublicKey } from '@solana/web3.js'
+import { Connection, Keypair, PublicKey } from '@solana/web3.js'
+import { formatUsdc } from './solana.ts'
 
 export const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 export const STORAGE_KEY_WALLET_SECRET = 'comfi_in_browser_wallet_secret_key'
 export const TOKEN_PROGRAM_ID = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
+const USDC_DECIMALS = 6
+const GLOBAL_CONFIG_DISCRIMINATOR = [0x95, 0x08, 0x9c, 0xca, 0xa0, 0xfc, 0xb0, 0xd9]
 
 /**
  * Encodes a Uint8Array into a Base58 string.
@@ -245,23 +248,40 @@ export async function fetchSolBalance(rpcUrl: string, publicKey: string): Promis
   return json.result.value / 1e9
 }
 
-/**
- * Queries the USDC (or SPL token) balance for a given address.
- * Formats as a USD currency string (e.g. "$500.00").
- */
-export async function fetchUsdcBalance(rpcUrl: string, publicKey: string, usdcMint?: string): Promise<string> {
+export async function fetchDeploymentUsdcMint(connection: Connection, programId: string): Promise<string> {
+  const program = new PublicKey(programId)
+  const [global] = PublicKey.findProgramAddressSync([new TextEncoder().encode('global')], program)
+  const config = await connection.getAccountInfo(global, 'confirmed')
+  if (!config) throw new Error('ComFi USDC is not configured on the selected network.')
+  if (!config.owner.equals(program) || config.data.length !== 146 ||
+    !GLOBAL_CONFIG_DISCRIMINATOR.every((byte, i) => config.data[i] === byte)) {
+    throw new Error('Invalid ComFi global configuration for USDC.')
+  }
+
+  const mint = new PublicKey(config.data.subarray(40, 72))
+  const account = await connection.getAccountInfo(mint, 'confirmed')
+  // A classic SPL Token Mint has 82 bytes, with decimals and initialization at offsets 44 and 45.
+  if (!account || account.owner.toBase58() !== TOKEN_PROGRAM_ID || account.data.length !== 82 ||
+    account.data[44] !== USDC_DECIMALS || account.data[45] !== 1) {
+    throw new Error('Configured USDC mint must be an initialized SPL Token mint with six decimals.')
+  }
+  return mint.toBase58()
+}
+
+/** Queries the configured mint only and formats the sum of its atomic balances. */
+export async function fetchUsdcBalance(rpcUrl: string, publicKey: string, usdcMint: string): Promise<string> {
   if (!rpcUrl || typeof rpcUrl !== 'string') {
     throw new Error('Missing or invalid rpcUrl for fetchUsdcBalance.')
   }
   if (!publicKey || typeof publicKey !== 'string') {
     throw new Error('Missing or invalid publicKey for fetchUsdcBalance.')
   }
+  if (!usdcMint || typeof usdcMint !== 'string') {
+    throw new Error('Missing or invalid USDC mint for fetchUsdcBalance.')
+  }
 
   new PublicKey(publicKey)
-
-  const filterParam = usdcMint
-    ? { mint: usdcMint }
-    : { programId: TOKEN_PROGRAM_ID }
+  new PublicKey(usdcMint)
 
   const response = await fetch(rpcUrl, {
     method: 'POST',
@@ -272,7 +292,7 @@ export async function fetchUsdcBalance(rpcUrl: string, publicKey: string, usdcMi
       method: 'getTokenAccountsByOwner',
       params: [
         publicKey,
-        filterParam,
+        { mint: usdcMint },
         { encoding: 'jsonParsed', commitment: 'confirmed' },
       ],
     }),
@@ -282,47 +302,57 @@ export async function fetchUsdcBalance(rpcUrl: string, publicKey: string, usdcMi
     throw new Error(`Solana RPC HTTP error ${response.status} when querying token accounts for ${publicKey}.`)
   }
 
+  type ParsedTokenAccount = {
+    pubkey?: string
+    account?: {
+      owner?: string
+      data?: {
+        parsed?: {
+          type?: string
+          info?: { mint?: string; owner?: string; tokenAmount?: { amount?: string; decimals?: number } }
+        }
+      }
+    }
+  }
   const json = await response.json() as {
     result?: {
-      value: Array<{
-        account: {
-          data: {
-            parsed: {
-              info: {
-                tokenAmount: {
-                  uiAmountString?: string
-                  uiAmount?: number
-                  amount?: string
-                }
-              }
-            }
-          }
-        }
-      }>
+      value: (ParsedTokenAccount | null)[]
     }
     error?: { message: string }
   }
 
-  if (json.error) {
+  if (json?.error) {
     throw new Error(`Solana RPC error when querying token accounts: ${json.error.message}`)
   }
 
-  const accounts = json.result?.value ?? []
-  if (accounts.length === 0) {
-    return '$0.00'
+  const accounts = json?.result?.value
+  if (!Array.isArray(accounts)) {
+    throw new Error('Invalid RPC response for USDC balance: missing token accounts.')
   }
 
-  let totalAmount = 0
-  for (const acc of accounts) {
-    const info = acc.account.data.parsed.info.tokenAmount
-    if (info.uiAmount != null) {
-      totalAmount += info.uiAmount
-    } else if (info.uiAmountString != null) {
-      totalAmount += parseFloat(info.uiAmountString) || 0
+  const seen = new Set<string>()
+  let totalAmount = 0n
+  for (const entry of accounts) {
+    const parsed = entry?.account?.data?.parsed
+    const info = parsed?.info
+    if (!info || typeof info.mint !== 'string') {
+      throw new Error('Invalid RPC response for USDC balance: missing token account mint.')
     }
+    new PublicKey(info.mint)
+    if (info.mint !== usdcMint) continue
+    const amount = info.tokenAmount?.amount
+    if (entry?.account?.owner !== TOKEN_PROGRAM_ID || parsed.type !== 'account' || info.owner !== publicKey ||
+      typeof entry.pubkey !== 'string' || seen.has(entry.pubkey) ||
+      info.tokenAmount?.decimals !== USDC_DECIMALS || typeof amount !== 'string' || !/^\d{1,20}$/.test(amount)) {
+      throw new Error('Invalid RPC response for USDC balance: malformed USDC token account.')
+    }
+    new PublicKey(entry.pubkey)
+    seen.add(entry.pubkey)
+    totalAmount += BigInt(amount)
+    if (totalAmount > 0xffff_ffff_ffff_ffffn) throw new Error('Invalid RPC response for USDC balance: amount exceeds the SPL Token limit.')
   }
 
-  return `$${totalAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  return formatUsdc(totalAmount)
 }
 
 /**

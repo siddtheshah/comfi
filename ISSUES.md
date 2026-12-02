@@ -15,7 +15,6 @@ This tracker contains **open findings only**. The November 30, 2026 review used 
 | COMFI-AUD-01 | High | Ending-cycle votes still use the next cycle’s electorate | Current rollover and threshold code trace |
 | COMFI-AUD-03 | High | Junior closure refunds can still depend on claim order | Current spend and settlement code trace |
 | COMFI-AUD-10 | Medium | Sponsor service has no working on-chain quote format/signing adapter | Wire-format comparison |
-| COMFI-AUD-13 | Medium | Wallet reports arbitrary SPL-token balances as USDC | Executed wallet/RPC reproduction |
 | UA-AUD-01 | Medium | A disclosed creation ID can be reserved by another authenticator/wallet | Actual UserAccount local-validator reproduction |
 | UA-AUD-02 | Medium | Successful pool recovery is blocked by subsequent legitimate Member/Pool changes | Executed recovery-helper reproduction |
 
@@ -46,16 +45,6 @@ The service signs sorted JSON strings and ships only an HMAC signer. The program
 Separately, the advertised `actionDigest` and program binding are absent from the on-chain quote, so the verifier cannot enforce the advertised binding to alias/encryption arguments and program domain after an adapter is added.
 
 **Required fix/check:** Define a shared, versioned signing payload with action-argument/domain binding, canonical binary encoding, Ed25519 signing, explicit ID/expiry conversion, and transaction construction. Test one API-issued quote through the real instruction, plus altered arguments, wrong authority/program, expiry, and replay rejection. Keep enrollment/capacity quotes documented as unsupported until corresponding program instructions exist.
-
-### COMFI-AUD-13 — The displayed USDC balance sums all SPL mints
-
-**Locations:** [`refreshBalances`](apps/web/src/wallet.tsx#L224), [`fetchUsdcBalance`](apps/web/src/in-browser-wallet.ts#L258).
-
-`refreshBalances` omits the optional mint argument. The helper consequently queries every account owned by the SPL Token program, sums token UI amounts across unrelated mints/decimals, and formats the result as dollars. A wallet with no USDC can appear to hold USDC simply by receiving another token.
-
-**Executed reproduction:** Mock a successful token-account response containing 999 units of an unrelated SPL token. The actual helper sends a program-wide filter and returns `$999.00`.
-
-**Required fix/check:** Resolve and require the configured cluster's USDC mint, filter by that mint, and sum its atomic units using its validated decimals. Test mixed mints, multiple USDC accounts, no USDC, and malformed RPC responses.
 
 ### UA-AUD-01 — Bootstrap identifiers are not bound to their intended initial authority
 

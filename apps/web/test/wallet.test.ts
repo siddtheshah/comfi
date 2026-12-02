@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
-import { Keypair } from '@solana/web3.js'
+import { Connection, Keypair, PublicKey } from '@solana/web3.js'
 import {
   clearStoredWalletSecret,
   exportKeypair,
+  fetchDeploymentUsdcMint,
   fetchSolBalance,
   fetchUsdcBalance,
   fromBase58,
@@ -14,6 +15,7 @@ import {
   requestSolAirdrop,
   STORAGE_KEY_WALLET_SECRET,
   storeWalletSecret,
+  TOKEN_PROGRAM_ID,
 } from '../src/in-browser-wallet.ts'
 import { toBase58 } from '../src/solana.ts'
 
@@ -227,20 +229,106 @@ test('fetchSolBalance escalates on missing or invalid parameters', async () => {
   )
 })
 
+const rpcUrl = 'http://127.0.0.1:8899'
+const wallet = Keypair.generate().publicKey.toBase58()
+const usdcMint = Keypair.generate().publicKey.toBase58()
+const otherMint = Keypair.generate().publicKey.toBase58()
+
 test('fetchUsdcBalance escalates on missing or invalid parameters', async () => {
   await assert.rejects(
     async () => {
-      await fetchUsdcBalance('', '11111111111111111111111111111111')
+      await fetchUsdcBalance('', wallet, usdcMint)
     },
     { message: /Missing or invalid rpcUrl/ }
   )
 
   await assert.rejects(
     async () => {
-      await fetchUsdcBalance('http://127.0.0.1:8899', '')
+      await fetchUsdcBalance(rpcUrl, '', usdcMint)
     },
     { message: /Missing or invalid publicKey/ }
   )
+  await assert.rejects(fetchUsdcBalance(rpcUrl, wallet, ''), { message: /Missing or invalid USDC mint/ })
+  await assert.rejects(fetchUsdcBalance(rpcUrl, wallet, 'invalid-mint'), { message: /Non-base58 character/ })
+})
+
+function tokenAccount(mint: string, amount: string, decimals = 6) {
+  return {
+    pubkey: Keypair.generate().publicKey.toBase58(),
+    account: {
+      owner: TOKEN_PROGRAM_ID,
+      data: {
+        parsed: {
+          type: 'account',
+          info: { mint, owner: wallet, tokenAmount: { amount, decimals, uiAmount: null, uiAmountString: '0' } },
+        },
+      },
+    },
+  }
+}
+
+test('fetchUsdcBalance filters the configured mint and adds atomic balances before rounding', async t => {
+  const accounts = [tokenAccount(usdcMint, '9007199254740000'), tokenAccount(otherMint, '42', 9), tokenAccount(usdcMint, '5000')]
+  const fetchRpc = t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const rpc = JSON.parse(String(init.body))
+    assert.equal(rpc.method, 'getTokenAccountsByOwner')
+    assert.deepEqual(rpc.params, [wallet, { mint: usdcMint }, { encoding: 'jsonParsed', commitment: 'confirmed' }])
+    return Response.json({ result: { value: accounts } })
+  })
+  assert.equal(await fetchUsdcBalance(rpcUrl, wallet, usdcMint), '$9,007,199,254.75')
+  assert.equal(fetchRpc.mock.callCount(), 1)
+})
+
+test('fetchUsdcBalance returns zero when the wallet has no accounts for the configured mint', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ result: { value: [] } }))
+  assert.equal(await fetchUsdcBalance(rpcUrl, wallet, usdcMint), '$0.00')
+})
+
+test('fetchUsdcBalance rejects malformed account data and missing RPC results', async t => {
+  let json: unknown
+  t.mock.method(globalThis, 'fetch', async () => Response.json(json))
+  for (const [response, error] of [
+    [{ result: {} }, /missing token accounts/],
+    [{ result: { value: [null] } }, /missing token account mint/],
+    [{ result: { value: [tokenAccount(usdcMint, '5abc')] } }, /malformed USDC token account/],
+    [{ result: { value: [tokenAccount(usdcMint, '50000', 2)] } }, /malformed USDC token account/],
+    [{ result: { value: [tokenAccount(usdcMint, '18446744073709551616')] } }, /amount exceeds the SPL Token limit/],
+    [{ error: { message: 'Node unavailable' } }, /Solana RPC error when querying token accounts: Node unavailable/],
+  ] as const) {
+    json = response
+    await assert.rejects(fetchUsdcBalance(rpcUrl, wallet, usdcMint), error)
+  }
+})
+
+test('fetchDeploymentUsdcMint verifies the selected program config and mint account', async t => {
+  const connection = new Connection(rpcUrl)
+  const program = Keypair.generate().publicKey
+  const mint = new PublicKey(usdcMint)
+  const [global] = PublicKey.findProgramAddressSync([Buffer.from('global')], program)
+  const configData = Buffer.alloc(146)
+  Buffer.from('95089ccaa0fcb0d9', 'hex').copy(configData)
+  mint.toBuffer().copy(configData, 40)
+  const mintData = Buffer.alloc(82)
+  mintData[44] = 6
+  mintData[45] = 1
+  const config = { owner: program, data: configData, executable: false, lamports: 1 }
+  const mintAccount = { owner: new PublicKey(TOKEN_PROGRAM_ID), data: mintData, executable: false, lamports: 1 }
+  let globalAccount: typeof config | null = config
+  const getAccountInfo = t.mock.method(connection, 'getAccountInfo', async (address: PublicKey) => {
+    if (address.equals(global)) return globalAccount
+    assert.ok(address.equals(mint))
+    return mintAccount
+  })
+  await assert.rejects(fetchDeploymentUsdcMint(connection, 'invalid-program-id'), /Non-base58 character/)
+  assert.equal(getAccountInfo.mock.callCount(), 0)
+  assert.equal(await fetchDeploymentUsdcMint(connection, program.toBase58()), usdcMint)
+  assert.equal(getAccountInfo.mock.callCount(), 2)
+  mintData[44] = 9
+  await assert.rejects(fetchDeploymentUsdcMint(connection, program.toBase58()), /initialized SPL Token mint with six decimals/)
+  configData[0] = 0
+  await assert.rejects(fetchDeploymentUsdcMint(connection, program.toBase58()), /Invalid ComFi global configuration/)
+  globalAccount = null
+  await assert.rejects(fetchDeploymentUsdcMint(connection, program.toBase58()), /ComFi USDC is not configured/)
 })
 
 test('requestSolAirdrop escalates on missing or invalid parameters', async () => {

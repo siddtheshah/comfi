@@ -13,6 +13,7 @@ import {
 } from './backpack-wallet'
 import {
   exportKeypair,
+  fetchDeploymentUsdcMint,
   fetchSolBalance,
   fetchUsdcBalance,
   generateNewKeypair,
@@ -236,26 +237,30 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
     setErrorMessage(null)
   }, [])
 
-  const balanceSource = useRef('')
-  balanceSource.current = `${endpoint}:${browserPublicKey ?? ''}`
+  const source = useMemo(() => ({ endpoint, network, programId, browserPublicKey }), [endpoint, network, programId, browserPublicKey])
+  const balanceSource = useRef(source)
+  balanceSource.current = source
+  const balanceRevision = useRef(0)
   const refreshBalances = useCallback(async () => {
-    const pubkey = requireBrowserKeypair(keypair).publicKey.toBase58()
-    const source = `${endpoint}:${pubkey}`
     if (source !== balanceSource.current) return
+    const pubkey = requireBrowserKeypair(keypair).publicKey.toBase58()
+    const revision = ++balanceRevision.current
     setIsLoadingBalance(true)
     setErrorMessage(null)
-    try {
-      const sol = await fetchSolBalance(endpoint, pubkey)
-      const usdc = await fetchUsdcBalance(endpoint, pubkey)
-      if (source === balanceSource.current) { setSolBalance(sol); setUsdcBalance(usdc) }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err)
-      console.warn('Could not refresh in-browser wallet balances:', msg)
-      if (source === balanceSource.current) setErrorMessage(msg)
-    } finally {
-      if (source === balanceSource.current) setIsLoadingBalance(false)
-    }
-  }, [endpoint, keypair])
+    const connection = new Connection(source.endpoint, 'confirmed')
+    const [sol, usdc] = await Promise.allSettled([
+      fetchSolBalance(source.endpoint, pubkey),
+      fetchDeploymentUsdcMint(connection, source.programId).then(mint => fetchUsdcBalance(source.endpoint, pubkey, mint)),
+    ])
+    if (source !== balanceSource.current || revision !== balanceRevision.current) return
+    setSolBalance(sol.status === 'fulfilled' ? sol.value : null)
+    setUsdcBalance(usdc.status === 'fulfilled' ? usdc.value : null)
+    const errors = [sol, usdc]
+      .filter(result => result.status === 'rejected')
+      .map(({ reason }) => reason instanceof Error ? reason.message : String(reason))
+    setErrorMessage(errors.length > 0 ? errors.join(' ') : null)
+    setIsLoadingBalance(false)
+  }, [source, keypair])
 
   const generateNew = useCallback(() => {
     clearMessages()
@@ -263,7 +268,7 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
     storeWalletSecret(exportData.secretKeyBase58)
     setBrowserWallet({ keypair: newKp, loadError: null })
     setSolBalance(0)
-    setUsdcBalance('$0.00')
+    setUsdcBalance(null)
     setStatusMessage('New in-browser wallet generated successfully!')
   }, [clearMessages])
 
@@ -339,7 +344,7 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
     setUsdcBalance(null)
     setIsLoadingBalance(false)
     clearMessages()
-  }, [endpoint, clearMessages])
+  }, [source.endpoint, source.network, source.programId, clearMessages])
 
   useEffect(() => {
     if (walletMode === 'in-browser' && connected && browserPublicKey) {
