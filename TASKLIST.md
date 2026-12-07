@@ -121,3 +121,4 @@
 ## Pool Automations
 
 - [x] [Completed: Codex-Automations] Implement ADR 0007 automation publishing, AI authoring, provider deployers, sample verification, and pool attachment proposals.
+- [ ] [Claimed: Subagent-Automations-Architecture | Deadline: 2026-12-07T19:00:00Z] Replace manifest-only automation stubs with ADR 0007 on-chain `AutomationDeployer`, `Automation` instance, `AutomationInstallation`, SOL vault/pull settlement, CPI lifecycle hooks with parent-deployer interaction, reference provider program, and downstream client/UI revisions.
