@@ -1,8 +1,17 @@
 use anchor_lang::prelude::*;
 
+pub mod automation;
 pub mod deployer;
 pub mod pool;
 
+pub use automation::{AutomationManifestArgs, ExecuteAttachAutomation, PublishAutomation};
+pub(crate) use automation::{
+    __client_accounts_execute_attach_automation, __client_accounts_publish_automation,
+};
+#[cfg(feature = "cpi")]
+pub(crate) use automation::{
+    __cpi_client_accounts_execute_attach_automation, __cpi_client_accounts_publish_automation,
+};
 pub use deployer::*;
 pub use pool::*;
 
@@ -100,6 +109,18 @@ pub mod comfi {
 
     pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> Result<()> {
         pool::pool_handlers::create_proposal(ctx, action)
+    }
+
+    pub fn publish_automation(
+        ctx: Context<PublishAutomation>,
+        seed: [u8; 32],
+        args: AutomationManifestArgs,
+    ) -> Result<()> {
+        automation::publish(ctx, seed, args)
+    }
+
+    pub fn execute_attach_automation(ctx: Context<ExecuteAttachAutomation>) -> Result<()> {
+        automation::execute_attach(ctx)
     }
 
     pub fn vote(ctx: Context<Vote>, approve: bool) -> Result<()> {
@@ -265,4 +286,8 @@ pub enum ComfiError {
     InvalidCandidate,
     #[msg("Candidate member is already enrolled in the pool.")]
     MemberAlreadyExists,
+    #[msg("Invalid automation manifest.")]
+    InvalidAutomationManifest,
+    #[msg("Automation manifest seed does not match the published contents.")]
+    InvalidAutomationManifestSeed,
 }

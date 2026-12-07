@@ -17,6 +17,7 @@ const PROPOSAL_KINDS = [
   'ClosePool',
   'EvictMember',
   'AdmitMember',
+  'AttachAutomation',
 ] as const
 
 export type ExecutionMode = 'on_deadline' | 'threshold_met'
@@ -470,6 +471,9 @@ export function decodeProposal(address: string, bytes: Uint8Array): DecodedPropo
       break
     case 'EvictMember':
       actionDetails.member = r.key()
+      break
+    case 'AttachAutomation':
+      actionDetails.manifest = r.key()
       break
     case 'AdmitMember':
       actionDetails.candidateWallet = r.key()

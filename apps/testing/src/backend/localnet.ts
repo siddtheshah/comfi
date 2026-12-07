@@ -77,9 +77,10 @@ export function isSupermajorityAction(action: any): boolean {
   if (typeof action === 'string') {
     return action === 'SetSpenderLimit' || action === 'set_spender_limit' ||
            action === 'ConfigurationModification' || action === 'configuration_modification' ||
-           action === 'EvictMember' || action === 'evict_member'
+           action === 'EvictMember' || action === 'evict_member' ||
+           action === 'AttachAutomation' || action === 'attach_automation'
   }
-  return Boolean(action.setSpenderLimit || action.configurationModification || action.evictMember)
+  return Boolean(action.setSpenderLimit || action.configurationModification || action.evictMember || action.attachAutomation)
 }
 
 export function isMajorityAction(action: any): boolean {
@@ -673,6 +674,9 @@ export async function getPoolDetails(poolAddress: string): Promise<{
       const mStr = p.action.evictMember.member.toBase58()
       targetMember = mStr
       actionDetails = `Target Member: ${mStr.slice(0, 8)}…`
+    } else if (p.action.attachAutomation) {
+      actionType = 'AttachAutomation'
+      actionDetails = `Automation: ${p.action.attachAutomation.manifest.toBase58()}`
     } else if (p.action.admitMember) {
       actionType = 'AdmitMember'
       const cStr = p.action.admitMember.candidateWallet.toBase58()

@@ -368,3 +368,141 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
   expect(admitted).toBe(true)
   expect(broadcasts).toEqual(['create', 'execute'])
 })
+
+test('automation menu searches all published types and sends a signed proposal for the selection', async ({ page }) => {
+  test.setTimeout(60_000)
+  const signer = Keypair.fromSeed(new Uint8Array(32).fill(7))
+  const program = new PublicKey(programId)
+  const memberPda = PublicKey.findProgramAddressSync([Buffer.from('member'), new PublicKey(poolAddress).toBuffer(), signer.publicKey.toBuffer()], program)[0].toBase58()
+  const pool = poolBytes({ locked: false })
+  const member = memberBytes()
+  signer.publicKey.toBuffer().copy(member, 40)
+  const tag = (name: string) => createHash('sha256').update(name).digest().subarray(0, 8)
+  const account = (data: Buffer) => ({
+    data: [data.toString('base64'), 'base64'], executable: false, lamports: 10_000_000, owner: programId, rentEpoch: 0,
+  })
+  const published = [
+    { address: Keypair.generate().publicKey, title: 'Court booking', typeId: 'comfi/weekly-booking@1' },
+    { address: Keypair.generate().publicKey, title: 'Studio access', typeId: 'venue/access@2' },
+  ].map(item => {
+    const fields = [item.typeId, item.title, 'A published automation.', '{}'].flatMap(value => {
+      const length = Buffer.alloc(4)
+      length.writeUInt32LE(Buffer.byteLength(value))
+      return [length, Buffer.from(value)]
+    })
+    return { pubkey: item.address.toBase58(), account: account(Buffer.concat([
+      tag('account:AutomationManifest'), Buffer.from([1]), signer.publicKey.toBuffer(), ...fields,
+    ])) }
+  })
+  let proposed = ''
+  let proposalKey = ''
+  let hideManifest = false
+  const proposal = () => {
+    const data = writer('Proposal')
+    data.key(poolAddress); data.u64(5n); data.key(memberPda); data.byte(6); data.key(proposed)
+    data.u32(0); data.u32(0)
+    for (const value of [9n, 9n, 0n, 1_800_000_000n, 0n]) data.u64(value)
+    data.byte(1); data.byte(255); data.byte(0); data.u32(5001); data.byte(0)
+    return { pubkey: proposalKey, account: account(data.result()) }
+  }
+  await page.addInitScript(({ address, secret }) => {
+    Object.assign(window, {
+      solana: {
+        isPhantom: true,
+        connect: async () => ({ publicKey: { toBase58: () => address } }),
+        disconnect: async () => {},
+        on: () => {},
+        removeListener: () => {},
+        signTransaction: async (tx: Transaction) => {
+          tx.partialSign({ publicKey: tx.feePayer!, secretKey: Uint8Array.from(secret) })
+          return tx
+        },
+      },
+    })
+  }, { address: signer.publicKey.toBase58(), secret: [...signer.secretKey] })
+  await showTestPool(page, { locked: false })
+  await page.route('**/api/automations/draft', async route => {
+    expect(route.request().postDataJSON()).toEqual({ typeId: 'comfi/weekly-booking@1', prompt: 'Book one court every Tuesday.' })
+    await route.fulfill({ json: { draft: {
+      typeId: 'comfi/weekly-booking@1', title: 'AI court booking', description: 'A weekly court reservation.',
+      config: { venue: 'Riverside', weekday: 'Tuesday', startUtc: '22:00', durationMinutes: 60, priceLamports: 10_000_000 },
+    } } })
+  })
+  await page.route('http://127.0.0.1:8899/', route => {
+    const { method, params, id } = route.request().postDataJSON()
+    const context = { slot: 1 }
+    let result: unknown
+    switch (method) {
+      case 'getHealth': result = 'ok'; break
+      case 'getGenesisHash': result = creator; break
+      case 'getAccountInfo': result = { context, value: params[0] === poolAddress ? account(pool) : hideManifest ? null : published.find(item => item.pubkey === params[0])?.account ?? null }; break
+      case 'getMultipleAccounts': result = { context, value: params[0].map((address: string) => address === memberPda ? account(member) : null) }; break
+      case 'getTokenAccountBalance': result = { context, value: { amount: '100000000', decimals: 6, uiAmount: 100 } }; break
+      case 'getSlot': result = 1; break
+      case 'getBlockTime': result = 1_790_000_000; break
+      case 'getLatestBlockhash': result = { context, value: { blockhash: creator, lastValidBlockHeight: 1000 } }; break
+      case 'getSignatureStatuses': result = { context, value: [{ slot: 1, confirmations: 1, err: null, confirmationStatus: 'confirmed' }] }; break
+      case 'getProgramAccounts': {
+        const filter = params[1].filters[0].memcmp.bytes
+        if (filter === toBase58(tag('account:Member'))) result = [{ pubkey: memberPda, account: account(member) }]
+        else if (filter === toBase58(Buffer.concat([tag('account:AutomationManifest'), Buffer.from([1])]))) result = published
+        else if (filter === toBase58(tag('account:Proposal')) && proposalKey) result = [proposal()]
+        else result = []
+        break
+      }
+      case 'sendTransaction': {
+        const tx = Transaction.from(Buffer.from(params[0], 'base64'))
+        expect(tx.verifySignatures()).toBe(true)
+        expect(tx.instructions).toHaveLength(1)
+        const [instruction] = tx.instructions
+        expect(instruction.data.subarray(0, 8)).toEqual(tag('global:create_proposal'))
+        expect(instruction.data[8]).toBe(6)
+        proposalKey = instruction.keys[3].pubkey.toBase58()
+        proposed = new PublicKey(instruction.data.subarray(9, 41)).toBase58()
+        expect(instruction.keys[5].pubkey.toBase58()).toBe(proposed)
+        result = toBase58(tx.signature!)
+        break
+      }
+      default: return route.fulfill({ json: { jsonrpc: '2.0', id, error: { code: -32601, message: `Unhandled test RPC: ${method}` } } })
+    }
+    return route.fulfill({ json: { jsonrpc: '2.0', id, result } })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
+  await page.getByRole('button', { name: 'Phantom', exact: true }).click()
+  await page.getByRole('button', { name: 'Connect Phantom', exact: true }).click()
+  await page.getByRole('button', { name: 'Done', exact: true }).click()
+  await page.getByTestId('pool-pool-0').click()
+  await page.getByTestId('tab-proposals').click()
+  await page.getByRole('button', { name: 'Write or attach a draft' }).click()
+  await page.getByLabel('Describe the automation').fill('Book one court every Tuesday.')
+  await page.getByRole('button', { name: 'Write with AI' }).click()
+  await expect(page.getByLabel('Manifest JSON')).toHaveValue(/AI court booking/)
+  expect(proposed).toBe('')
+  const sampleFile = { typeId: 'comfi/receipt-reward@1', title: 'Gift receipts', description: 'Review and reward receipts.', config: {
+    category: 'Gifts', reviewInstructions: 'Review an itemized receipt.', rewardLamports: 100, minimumReceiptLamports: 1000,
+  } }
+  await page.getByLabel('Attach a JSON manifest').setInputFiles({ name: 'manifest.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(sampleFile)) })
+  await expect(page.getByLabel('Manifest JSON')).toHaveValue(/Gift receipts/)
+  await expect(page.getByRole('button', { name: 'Propose draft attachment' })).toBeEnabled()
+  await page.getByRole('button', { name: 'Published automations' }).click()
+  await page.getByLabel('Search published automations').fill('studio venue')
+  await expect(page.getByLabel('Choose an automation').locator('option')).toHaveCount(2)
+  await page.getByLabel('Choose an automation').selectOption(published[1].pubkey)
+  await expect(page.getByText('Studio access', { exact: true })).toBeVisible()
+  await page.screenshot({ path: '/tmp/comfi-automation-catalog.png', fullPage: true })
+  await page.getByRole('button', { name: 'Propose attachment' }).click()
+  await expect(page.getByText(/Automation attachment proposal submitted/)).toBeVisible()
+  expect(proposed).toBe(published[1].pubkey)
+  hideManifest = true
+  await page.getByRole('button', { name: 'Vote', exact: true }).click()
+  const vote = page.getByRole('dialog', { name: /Vote on #5/ })
+  await expect(vote.getByRole('alert')).toHaveText('Manifest is missing from the selected network.')
+  await expect(vote.getByRole('button', { name: 'Vote YES' })).toBeDisabled()
+  await expect(vote.getByRole('button', { name: 'Vote NO' })).toBeEnabled()
+  await vote.getByRole('button', { name: 'Cancel' }).click()
+  hideManifest = false
+  await page.getByRole('button', { name: 'Vote', exact: true }).click()
+  await expect(vote.getByText('Studio access', { exact: true })).toBeVisible()
+  await expect(vote.getByRole('button', { name: 'Vote YES' })).toBeEnabled()
+})

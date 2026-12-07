@@ -52,6 +52,22 @@ test('required votes match critical supermajority and closure/eviction electorat
  p.voteThreshold=0;assert.throws(()=>requiredVotes(s.pool,p),/Invalid proposal/)
  s.pool.metrics=null;assert.throws(()=>requiredVotes(s.pool,p),/current pool account/)
 })
+test('automation attachments use critical thresholds over the voting window and bind the manifest', () => {
+  const s = snapshot()
+  const action = { kind: 'AttachAutomation', manifest: proposalAddress } as const
+  const proposal = { ...s.proposals[0], action, state: 'Executable' as const }
+  assert.equal(requiredVotes(s.pool, proposal), 5)
+  const create = buildGovernanceTransaction(programId, creator, s, { kind: 'create', action })
+  assert.equal(create.instructions[0].keys[5].pubkey.toBase58(), proposalAddress)
+  assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal }), /timelock\/cycle delay/)
+  s.pool.currentCycle = proposal.executableCycle
+  const execute = buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal })
+  const [attachment] = PublicKey.findProgramAddressSync([
+    Buffer.from('automation_attachment'), new PublicKey(poolAddress).toBuffer(), new PublicKey(proposalAddress).toBuffer(),
+  ], new PublicKey(programId))
+  assert.equal(execute.instructions[0].keys[3].pubkey.toBase58(), proposalAddress)
+  assert.equal(execute.instructions[0].keys[4].pubkey.toBase58(), attachment.toBase58())
+})
 test('lifecycle uses cycle windows, finalization and both execution delays',()=>{
  const s=snapshot(),p=s.proposals[0]
  s.pool.currentCycle=8n;assert.equal(proposalEligibility(s.pool,p,s.now).status,'Queued');assert.equal(proposalEligibility(s.pool,p,s.now).canVote,false)

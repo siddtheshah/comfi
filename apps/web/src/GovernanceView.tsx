@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { Connection } from '@solana/web3.js'
+import { AutomationManifestDetails, AutomationPanel, AutomationProposalDetails, useAutomationManifest } from './AutomationPanel'
 import { useWallet } from './wallet'
 import { formatUsdc } from './solana'
-import { buildGovernanceTransaction, fetchGovernance, parseUsdc, proposalEligibility, proposalKinds, votingPower, type GovernanceSnapshot, type Proposal, type ProposalAction, type ProposalKind } from './governance'
+import { buildGovernanceTransaction, fetchGovernance, parseUsdc, proposalEligibility, genericProposalKinds, votingPower, type GovernanceSnapshot, type Proposal, type ProposalAction } from './governance'
 
 const short = (value: string) => `${value.slice(0, 6)}…${value.slice(-6)}`
 function actionDetails(a: ProposalAction) {
   switch (a.kind) {
+    case 'AttachAutomation': return 'Attach an automation manifest to this pool.'
     case 'SetSpenderLimit': return `${short(a.member)} · ${formatUsdc(a.cap)} per cycle`
     case 'ApproveWithdrawal': return `Withdrawal request ${short(a.request)}`
     case 'EvictMember': return `Remove member ${short(a.member)}; refundable capital is preserved.`
@@ -25,6 +27,7 @@ export function GovernanceView({ address }: { address: string }) {
   const [error, setError] = useState(''), [message, setMessage] = useState(''), [busy, setBusy] = useState(false)
   const [vote, setVote] = useState<Proposal | null>(null), [creating, setCreating] = useState(false)
   const [refresh, setRefresh] = useState(0)
+  const voteManifest = useAutomationManifest(vote?.action.kind === 'AttachAutomation' ? vote.action.manifest : undefined)
   useEffect(() => {
     let disposed = false
     let pending = false
@@ -71,6 +74,7 @@ export function GovernanceView({ address }: { address: string }) {
     {!snapshot && !error && <p role="status">Loading governance…</p>}
     {snapshot && !snapshot.pool.metrics && <p>Governance is unavailable for this legacy pool layout.</p>}
     {snapshot?.pool.metrics && <>
+      <AutomationPanel key={source} pool={address} onConfirmed={result => { setMessage(result); setRefresh(n => n + 1) }} />
       {snapshot.proposals.length === 0 && <p>No proposals have been created.</p>}
       {snapshot.proposals.map(p => {
         const eligibility = proposalEligibility(snapshot.pool, p, snapshot.now)
@@ -78,7 +82,7 @@ export function GovernanceView({ address }: { address: string }) {
         const voted = snapshot.receipts.some(r => r.proposal === p.address && r.voter === own?.address)
         return <article className="governance-proposal" key={p.address}>
           <div className="section-head compact"><h3>#{p.id.toString()} · {p.action.kind}</h3><span className={`tag proposal-${p.state.toLowerCase()}`}>{eligibility.status}</span></div>
-          <p>{actionDetails(p.action)}</p><p title={p.address}>Proposal: {p.address}</p>
+          <p>{actionDetails(p.action)}</p>{p.action.kind === 'AttachAutomation' && <AutomationProposalDetails address={p.action.manifest} />}<p title={p.address}>Proposal: {p.address}</p>
           <p>YES {p.yesVotes} · NO {p.noVotes} · {eligibility.required} YES required, with more YES than NO</p>
           <p>Voting cycles {p.votingCycle.toString()}–{p.deadlineCycle.toString()} · Current cycle {snapshot.pool.currentCycle.toString()} · {p.executionMode === 'threshold_met' ? 'Finalize when threshold is met or after deadline' : 'Finalize after deadline cycle'}</p>
           {p.state === 'Executable' && <p>Execution from cycle {p.executableCycle.toString()} and {new Date(Number(p.executableAfter) * 1000).toLocaleString()} · {eligibility.canExecute ? 'Ready' : 'Waiting for delay or pool eligibility'}</p>}
@@ -92,9 +96,9 @@ export function GovernanceView({ address }: { address: string }) {
         </article>
       })}
       {vote && <div className="governance-overlay"><section className="governance-dialog" role="dialog" aria-modal="true" aria-labelledby="vote-title"><h2 id="vote-title">Vote on #{vote.id.toString()} · {vote.action.kind}</h2>
-        <p>{actionDetails(vote.action)}</p>{error && <p role="alert">{error}</p>}{busy && <p role="status">Awaiting wallet approval and chain confirmation…</p>}<dl><dt>Current cycle funded</dt><dd>{own?.isFunded && own.fundedCycle === snapshot.pool.currentCycle ? 'Yes' : 'No'}</dd><dt>Funded streak</dt><dd>{own?.fundedCycleStreak.toString() ?? '0'} cycles</dd><dt>Maturation</dt><dd>{own?.isMaturedVoter ? 'Matured voter' : 'Not matured'} · required streak {snapshot.pool.metrics.votingMaturationCycles.toString()} cycles</dd></dl>
+        <p>{actionDetails(vote.action)}</p>{vote.action.kind === 'AttachAutomation' && <AutomationManifestDetails result={voteManifest} />}{error && <p role="alert">{error}</p>}{busy && <p role="status">Awaiting wallet approval and chain confirmation…</p>}<dl><dt>Current cycle funded</dt><dd>{own?.isFunded && own.fundedCycle === snapshot.pool.currentCycle ? 'Yes' : 'No'}</dd><dt>Funded streak</dt><dd>{own?.fundedCycleStreak.toString() ?? '0'} cycles</dd><dt>Maturation</dt><dd>{own?.isMaturedVoter ? 'Matured voter' : 'Not matured'} · required streak {snapshot.pool.metrics.votingMaturationCycles.toString()} cycles</dd></dl>
         <p>{votingPower(snapshot.pool, own, vote.action).reason}</p>
-        <div className="governance-actions"><button className="primary" disabled={busy} onClick={() => void transact({ kind: 'vote', proposal: vote, approve: true })}>Vote YES</button><button className="outline" disabled={busy} onClick={() => void transact({ kind: 'vote', proposal: vote, approve: false })}>Vote NO</button><button className="outline" disabled={busy} onClick={() => setVote(null)}>Cancel</button></div>
+        <div className="governance-actions"><button className="primary" disabled={busy || (vote.action.kind === 'AttachAutomation' && !voteManifest?.manifest)} onClick={() => void transact({ kind: 'vote', proposal: vote, approve: true })}>Vote YES</button><button className="outline" disabled={busy} onClick={() => void transact({ kind: 'vote', proposal: vote, approve: false })}>Vote NO</button><button className="outline" disabled={busy} onClick={() => setVote(null)}>Cancel</button></div>
       </section></div>}
       {creating && <CreateProposal snapshot={snapshot} ownAddress={own?.wallet ?? ''} busy={busy} transactionError={error} close={() => setCreating(false)} submit={action => void transact({ kind: 'create', action })} />}
     </>}
@@ -103,7 +107,7 @@ export function GovernanceView({ address }: { address: string }) {
 }
 function CreateProposal({ snapshot, ownAddress, busy, transactionError, close, submit }: { transactionError: string; snapshot: GovernanceSnapshot; ownAddress: string; busy: boolean; close: () => void; submit: (action: ProposalAction) => void }) {
   const pool = snapshot.pool
-  const [kind, setKind] = useState<ProposalKind>('SetSpenderLimit'), [target, setTarget] = useState(''), [amount, setAmount] = useState('100'), [candidate, setCandidate] = useState(''), [vouch] = useState(ownAddress), [error, setError] = useState('')
+  const [kind, setKind] = useState<typeof genericProposalKinds[number]>('SetSpenderLimit'), [target, setTarget] = useState(''), [amount, setAmount] = useState('100'), [candidate, setCandidate] = useState(''), [vouch] = useState(ownAddress), [error, setError] = useState('')
   const [config, setConfig] = useState({ voteThreshold: pool.voteThreshold.toString(), cycleDurationSeconds: pool.cycleDurationSeconds.toString(), memberObligationAmount: (pool.memberObligationAmountAtomic / 1_000_000n).toString() + '.' + (pool.memberObligationAmountAtomic % 1_000_000n).toString().padStart(6,'0'), spenderLimitDeadlineCycles: pool.spenderLimitDeadlineCycles.toString(), withdrawalDeadlineCycles: pool.withdrawalDeadlineCycles.toString(), configModificationDeadlineCycles: pool.configModificationDeadlineCycles.toString(), spenderLimitExecutionMode: pool.spenderLimitExecutionMode, withdrawalExecutionMode: pool.withdrawalExecutionMode, configModificationExecutionMode: pool.configModificationExecutionMode })
   const action = (): ProposalAction => {
     switch (kind) {
@@ -117,7 +121,7 @@ function CreateProposal({ snapshot, ownAddress, busy, transactionError, close, s
   }
   return <div className="governance-overlay"><section className="governance-dialog" role="dialog" aria-modal="true" aria-labelledby="create-proposal-title"><h2 id="create-proposal-title">Create Proposal</h2>
     <form onSubmit={event => { event.preventDefault(); setError(''); try { submit(action()) } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) } }}>
-      <label>Proposal type<select value={kind} onChange={e => { setKind(e.target.value as ProposalKind); setTarget('') }}>{proposalKinds.map(k => <option key={k}>{k}</option>)}</select></label>
+      <label>Proposal type<select value={kind} onChange={e => { setKind(e.target.value as typeof genericProposalKinds[number]); setTarget('') }}>{genericProposalKinds.map(k => <option key={k}>{k}</option>)}</select></label>
       {(kind === 'SetSpenderLimit' || kind === 'EvictMember') && <label>Target member<select required value={target} onChange={e => setTarget(e.target.value)}><option value="">Select member</option>{snapshot.members.filter(m => m.status === 'Active').map(m => <option key={m.address} value={m.address}>{m.wallet} · {m.role}</option>)}</select></label>}
       {kind === 'SetSpenderLimit' && <label>USDC limit per cycle<input required inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></label>}
       {kind === 'ApproveWithdrawal' && <label>Pending request<select required value={target} onChange={e => setTarget(e.target.value)}><option value="">Select request</option>{snapshot.withdrawals.filter(r => r.status === 'Pending' && r.requiresProposal).map(r => <option key={r.address} value={r.address}>{short(r.address)} · {formatUsdc(r.amount)} → {short(r.recipient)}</option>)}</select></label>}

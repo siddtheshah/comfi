@@ -120,4 +120,4 @@
 
 ## Pool Automations
 
-- [ ] [Claimed: Codex-Automations | Deadline: 2026-12-07T08:05:00Z] Implement ADR 0007 automation publishing, AI authoring, provider deployers, sample verification, and pool attachment proposals.
+- [x] [Completed: Codex-Automations] Implement ADR 0007 automation publishing, AI authoring, provider deployers, sample verification, and pool attachment proposals.

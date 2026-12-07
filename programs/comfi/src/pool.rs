@@ -948,7 +948,7 @@ impl Pool {
 
     pub fn get_proposal_deadline_cycles(&self, action: &ProposalAction) -> u64 {
         match action {
-            ProposalAction::SetSpenderLimit { .. } => self.spender_limit_deadline_cycles,
+            ProposalAction::SetSpenderLimit { .. } | ProposalAction::AttachAutomation { .. } => self.spender_limit_deadline_cycles,
             ProposalAction::ApproveWithdrawal { .. } => self.withdrawal_deadline_cycles,
             ProposalAction::ConfigurationModification { .. } => {
                 self.config_modification_deadline_cycles
@@ -973,7 +973,7 @@ impl Pool {
 
     pub fn get_proposal_execution_mode(&self, action: &ProposalAction) -> ExecutionMode {
         match action {
-            ProposalAction::SetSpenderLimit { .. } => self.spender_limit_execution_mode,
+            ProposalAction::SetSpenderLimit { .. } | ProposalAction::AttachAutomation { .. } => self.spender_limit_execution_mode,
             ProposalAction::ApproveWithdrawal { .. } => self.withdrawal_execution_mode,
             ProposalAction::ConfigurationModification { .. } => {
                 self.config_modification_execution_mode
@@ -1266,6 +1266,7 @@ impl Proposal {
             ProposalAction::SetSpenderLimit { .. }
                 | ProposalAction::ConfigurationModification { .. }
                 | ProposalAction::EvictMember { .. }
+                | ProposalAction::AttachAutomation { .. }
         ) {
             threshold_bps = threshold_bps.max(6667);
         } else if matches!(
@@ -1410,6 +1411,9 @@ pub enum ProposalAction {
     AdmitMember {
         candidate_wallet: Pubkey,
         vouched_by: Pubkey,
+    },
+    AttachAutomation {
+        manifest: Pubkey,
     },
 }
 
@@ -2299,6 +2303,9 @@ pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> 
     ctx.accounts
         .proposer
         .ensure_governance_eligibility(&ctx.accounts.pool, action)?;
+    if let ProposalAction::AttachAutomation { manifest } = action {
+        crate::automation::validate_manifest_account(manifest, ctx.remaining_accounts)?;
+    }
     let deadline_cycles = ctx.accounts.pool.get_proposal_deadline_cycles(&action);
     require!(deadline_cycles > 0, ComfiError::InvalidProposalDeadline);
     if let ProposalAction::ConfigurationModification {

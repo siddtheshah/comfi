@@ -36,6 +36,16 @@ For complete, step-by-step setup instructions—including toolchain prerequisite
 
 ---
 
+## Pool automations
+
+Open a pool’s **Proposals** tab and select **Published automations** to search the selected network’s catalog. Choose a manifest and select **Propose attachment** to sign a pool governance proposal. After approval and execution, the pool records the attachment on-chain.
+
+**Write or attach a draft** accepts a JSON manifest, provides tennis booking and charity receipt reward samples, and can draft a manifest with AI. To enable AI in Vite dev or preview, set `COMFI_OPENAI_API_KEY` in the server environment or local `.env` and restart. A static deployment can mount the authoring middleware at `/api/automations/draft` behind its existing authentication and rate limiting. Review the draft before publishing it or proposing it as an unlisted attachment. Both record its contents on-chain.
+
+Each provider can register an `AutomationDeployer` with a versioned type ID and a configuration validator in the application factory. This release records governance-approved attachments and includes reference booking and reward rules. Runtime activation and SOL spending are later steps in ADR 0007. [Factory and samples](apps/web/src/automation-deployers.ts) · [ADR 0007](programs/comfi/adrs/0007-pool-service-automations.md)
+
+To verify both sample governance flows, deploy the testing build to localnet, create a fresh cycle-zero pool with `npm run localnet:create-test-pool`, and run `node scripts/verify-automation-localnet.mjs`. If the default test pool has already been used, create another with `node scripts/create-test-pool.mjs --operation=next`. The verification script advances the test pool’s cycle and submits transactions.
+
 ## Testing & Verification
 
 Always run test suites before committing changes:

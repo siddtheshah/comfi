@@ -1,5 +1,5 @@
 import type { PoolItem } from './data'
-import { PublicKey } from '@solana/web3.js'
+import { PublicKey, type Commitment } from '@solana/web3.js'
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 const POOL_DISCRIMINATOR_BS58 = 'hQrXeCntzbV' // sha256("account:Pool")[..8]
@@ -257,7 +257,7 @@ export function decodePoolAccountData(address: string, dataBytes: Uint8Array): O
   }
 }
 
-export async function fetchVaultBalanceAtomic(rpcUrl: string, vaultPubkey: string): Promise<bigint> {
+export async function fetchVaultBalanceAtomic(rpcUrl: string, vaultPubkey: string, commitment?: Commitment): Promise<bigint> {
   if (!rpcUrl) throw new Error('Missing rpcUrl in fetchVaultBalance')
   if (!vaultPubkey) throw new Error('Missing vaultPubkey in fetchVaultBalance')
 
@@ -268,7 +268,7 @@ export async function fetchVaultBalanceAtomic(rpcUrl: string, vaultPubkey: strin
       jsonrpc: '2.0',
       id: 2,
       method: 'getTokenAccountBalance',
-      params: [vaultPubkey],
+      params: commitment ? [vaultPubkey, { commitment }] : [vaultPubkey],
     }),
   })
 

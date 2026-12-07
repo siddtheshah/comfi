@@ -29,11 +29,20 @@ ComFi currently uses a native-USDC vault and member-governed withdrawals. This p
 
 | Entity | Responsibility |
 | --- | --- |
+| `AutomationDeployerFactory` | The ComFi application registry of supported, versioned automation types. Each provider registers its own `AutomationDeployer` under a unique type ID. The factory routes draft validation and preparation to that deployer. Installing provider code into the app remains an explicit integration step. |
 | `AutomationDeployer` | A provider-controlled factory or registry. It creates an automation for a specified pool and publishes the implementation program, interface version, and instance address. Creating an instance gives it no treasury access. Pools can integrate deployers independently. |
 | `Automation` | A provider program's instance with an immutable `parent_pool`, a deployer reference, and provider-defined state. It implements the core methods and can expose additional instructions such as `post_receipt`, `book`, `claim`, or `on_event`. |
 | `AutomationInstallation` | A ComFi-owned link from one pool to one instance. It records the approved program deployment, instance and PDA authority, installation generation, configuration revision, governance settings, and SOL spending policy. It serves as the source of truth for whether the instance may pull from the pool. |
 
 Either the provider or a member can prepare the link. Only a passed pool proposal can activate it or grant an allowance. On installation ComFi verifies the program and instance, checks the instance's parent and authority derivation, and binds those values to the record. The factory can create another instance for a different pool, with independent authorization. An installed automation can submit a proposal scoped to its own link. It can propose a renewal, a new policy, or an ordered batch of its own calls. Only eligible pool members vote. [ComFi proposal lifecycle](../src/pool.rs).
+
+### Publication, authoring, and attachment
+
+The first delivery records immutable, wallet-authored automation manifests on-chain. Each manifest contains a versioned type ID, a title, a description, and bounded type-specific configuration. The program checks that the manifest address binds the publisher and the SHA-256 digest of the serialized manifest, including its listing status. A new revision receives a new address. The selected network and ComFi program define the catalog. The app indexes every public manifest for that program and searches by title, description, type, and publisher. Public manifests from providers without a registered app adapter remain discoverable. Wallet signatures identify the publisher of a manifest. Provider endorsement requires separate evidence.
+
+Members can choose a published manifest or attach a reviewed draft. AI authoring uses a server-side model to generate structured configuration for registered types. The app validates the result through the same factory used for manual attachments. A member reviews the contents and approves the wallet transaction. AI drafts receive no signing or deployment authority. Drafts submitted directly are unlisted in catalog search. Their contents are still public on-chain.
+
+The first delivery uses `AttachAutomation`, an appended proposal action that references the immutable manifest. A member can create the manifest and submit the proposal in one transaction. The proposal uses the pool's spender-limit deadline and execution mode, with the critical-action voting threshold and existing timelock. Governance execution creates a unique, durable pool-to-manifest link. Executing another passed proposal for the same pair preserves the first link and its originating proposal. This attachment records approval for the manifest only. The separate installation, provider invocation, and SOL grant described below require their own protocol implementation and votes. The app displays the contents and publisher behind the proposal reference. The reference booking and receipt-reward manifests can be validated in this delivery without granting access to funds.
 
 ### Governance settings and approvals
 

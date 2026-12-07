@@ -124,3 +124,12 @@ test('RPC failures and malformed responses reject instead of reporting zero bala
   await assert.rejects(fetchVaultBalanceAtomic('rpc', creator), /Invalid or missing vault/)
   await assert.rejects(fetchOnChainPools('rpc', creator), /Invalid or missing program accounts/)
 })
+
+
+test('vault balance uses confirmed commitment alongside freshly created pool state', async t => {
+  t.mock.method(globalThis, 'fetch', async (_url: string, request: RequestInit) => {
+    assert.deepEqual(JSON.parse(request.body as string).params, [creator, { commitment: 'confirmed' }])
+    return Response.json({ result: { value: { amount: '20000000' } } })
+  })
+  assert.equal(await fetchVaultBalanceAtomic('http://localhost:8899', creator, 'confirmed'), 20_000_000n)
+})

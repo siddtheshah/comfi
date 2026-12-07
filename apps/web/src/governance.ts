@@ -2,7 +2,8 @@ import { Buffer } from 'buffer'
 import { Connection, PublicKey, SystemProgram, Transaction, TransactionInstruction, type AccountMeta } from '@solana/web3.js'
 import { decodePoolAccountData, fetchVaultBalanceAtomic, formatUsdc, toBase58, type OnChainPool, type ExecutionMode } from './solana.ts'
 
-export const proposalKinds = ['SetSpenderLimit', 'ApproveWithdrawal', 'ConfigurationModification', 'ClosePool', 'EvictMember', 'AdmitMember'] as const
+export const genericProposalKinds = ['SetSpenderLimit', 'ApproveWithdrawal', 'ConfigurationModification', 'ClosePool', 'EvictMember', 'AdmitMember'] as const
+export const proposalKinds = [...genericProposalKinds, 'AttachAutomation'] as const
 export type ProposalKind = typeof proposalKinds[number]
 export type Configuration = {
   voteThreshold: number; cycleDurationSeconds: bigint; memberObligationAmount: bigint
@@ -16,6 +17,7 @@ export type ProposalAction =
   | { kind: 'ClosePool' }
   | { kind: 'EvictMember'; member: string }
   | { kind: 'AdmitMember'; candidateWallet: string; vouchedBy: string }
+  | { kind: 'AttachAutomation'; manifest: string }
 export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected'
 export type Proposal = { address: string; pool: string; id: bigint; proposer: string; action: ProposalAction; yesVotes: number; noVotes: number; votingCycle: bigint; deadlineCycle: bigint; executableCycle: bigint; deadline: bigint; executableAfter: bigint; state: ProposalState; executionMode: ExecutionMode; voteThreshold: number; targetIsVoter?: boolean }
 export type VotingMember = {
@@ -94,6 +96,7 @@ export function decodeProposal(address: string, bytes: Uint8Array): Proposal {
     case 'SetSpenderLimit': action = { kind, member: r.key(), cap: r.u64() }; break
     case 'ApproveWithdrawal': action = { kind, request: r.key() }; break
     case 'EvictMember': action = { kind, member: r.key() }; break
+    case 'AttachAutomation': action = { kind, manifest: r.key() }; break
     case 'AdmitMember': action = { kind, candidateWallet: r.key(), vouchedBy: r.key() }; break
     case 'ClosePool': action = { kind }; break
     case 'ConfigurationModification': action = { kind, voteThreshold: r.u32(), cycleDurationSeconds: r.i64(), memberObligationAmount: r.u64(), spenderLimitDeadlineCycles: r.u64(), withdrawalDeadlineCycles: r.u64(), configModificationDeadlineCycles: r.u64(), spenderLimitExecutionMode: r.mode(), withdrawalExecutionMode: r.mode(), configModificationExecutionMode: r.mode() }; break
@@ -202,7 +205,7 @@ export async function fetchGovernance(connection: Connection, programId: string,
   const info = await connection.getAccountInfo(key, 'confirmed')
   if (!info || !info.owner.equals(program)) throw new Error('Pool account missing or owned by another program')
   const decoded = decodePoolAccountData(address, info.data)
-  const balance = await fetchVaultBalanceAtomic(connection.rpcEndpoint, decoded.vault)
+  const balance = await fetchVaultBalanceAtomic(connection.rpcEndpoint, decoded.vault, 'confirmed')
   const lists = await Promise.all((['Proposal', 'Member', 'WithdrawalRequest'] as const).map(name => connection.getProgramAccounts(program, { commitment: 'confirmed', filters: [accountFilter(name), poolFilter(address)] })))
   const proposals = lists[0].map(a => decodeProposal(a.pubkey.toBase58(), a.account.data)).sort((a,b) => a.id > b.id ? -1 : a.id < b.id ? 1 : 0)
   const members = lists[1].map(a => decodeVotingMember(a.pubkey.toBase58(), a.account.data))
@@ -228,19 +231,27 @@ function governanceVoterCount(m: ReturnType<typeof metrics>) {
 export function requiredVotes(pool: OnChainPool, p: Proposal): number {
   const m = metrics(pool)
   if (!Number.isInteger(p.voteThreshold) || p.voteThreshold < 100 || p.voteThreshold > 10_000) throw new Error('Invalid proposal vote threshold')
-  const critical = ['SetSpenderLimit', 'ConfigurationModification', 'EvictMember'].includes(p.action.kind)
+  const critical = ['SetSpenderLimit', 'ConfigurationModification', 'EvictMember', 'AttachAutomation'].includes(p.action.kind)
   const bps = Math.max(p.voteThreshold, critical ? 6667 : 5001)
   const base = governanceVoterCount(m)
   const count = p.action.kind === 'ClosePool' ? (m.fundedMemberCount || pool.memberCount) : (p.action.kind === 'EvictMember' && p.targetIsVoter) ? base - 1 : base
+  if (p.action.kind === 'AttachAutomation') {
+    const duration = p.deadlineCycle < p.votingCycle ? 1n : p.deadlineCycle - p.votingCycle + 1n
+    return Number((BigInt(Math.max(1, count)) * duration * BigInt(bps) + 9999n) / 10_000n)
+  }
   return Math.max(1, Math.ceil(Math.max(1, count) * bps / 10_000))
+}
+function isGovernanceCycleCurrent(pool: OnChainPool, now: bigint) {
+  if (typeof now !== 'bigint' || now < 0n) throw new Error('Invalid chain time')
+  const m = metrics(pool)
+  return pool.testingEnabled || m.isClosing || (!m.rolloverCursor && now < pool.cycleStartedAt + pool.cycleDurationSeconds)
 }
 export function proposalEligibility(pool: OnChainPool, p: Proposal, now: bigint) {
   if (p.pool !== pool.address) throw new Error('Proposal belongs to another pool')
-  if (typeof now !== 'bigint' || now < 0n) throw new Error('Invalid chain time')
+  const cycleCurrent = isGovernanceCycleCurrent(pool, now)
   const m = metrics(pool), required = requiredVotes(pool, p)
   const hasElectorate = p.action.kind === 'ClosePool' || governanceVoterCount(m) > 0
   const passed = hasElectorate && p.yesVotes >= required && p.yesVotes > p.noVotes
-  const cycleCurrent = pool.testingEnabled || m.isClosing || (!m.rolloverCursor && now < pool.cycleStartedAt + pool.cycleDurationSeconds)
   const allowed = cycleCurrent && (!m.isLocked || p.action.kind === 'ClosePool')
   const pending = p.state === 'Queued' || p.state === 'Open'
   const canFinalize = allowed && pending && (pool.currentCycle > p.deadlineCycle || (p.executionMode === 'threshold_met' && passed))
@@ -259,6 +270,7 @@ export function votingPower(pool: OnChainPool, member: VotingMember | undefined,
   if (!member.isFunded || member.fundedCycle !== pool.currentCycle || member.depositedTotal < pool.memberObligationAmountAtomic) return { eligible: false, reason: 'You must be funded for the current cycle.' }
   if (action.kind === 'ClosePool') return { eligible: true, reason: 'Funded members can vote for closure.' }
   if (m.votingMaturationCycles > 0n && !member.isMaturedVoter) return { eligible: false, reason: 'Your funded streak has not matured for voting.' }
+  if (action.kind === 'AttachAutomation') return { eligible: true, reason: 'Eligible to vote on this attachment.' }
   return { eligible: true, reason: '1 member = 1 vote. Streak establishes eligibility, not extra weight.' }
 }
 function u64(value: bigint, signed = false) {
@@ -280,6 +292,7 @@ export function encodeAction(action: ProposalAction): Buffer {
     case 'SetSpenderLimit': payload = [keyBytes(action.member), u64(action.cap)]; break
     case 'ApproveWithdrawal': payload = [keyBytes(action.request)]; break
     case 'EvictMember': payload = [keyBytes(action.member)]; break
+    case 'AttachAutomation': payload = [keyBytes(action.manifest)]; break
     case 'AdmitMember': payload = [keyBytes(action.candidateWallet), keyBytes(action.vouchedBy)]; break
     case 'ConfigurationModification': {
       if (!Number.isInteger(action.voteThreshold) || action.voteThreshold < 5001 || action.voteThreshold > 10_000) throw new Error('Vote threshold must be 5001–10000 basis points')
@@ -292,6 +305,7 @@ export function encodeAction(action: ProposalAction): Buffer {
 }
 const instructions = {
   create_proposal: [132,116,68,174,216,160,198,22], vote: [227,110,155,23,136,126,172,25], finalize_proposal: [23,68,51,167,109,173,187,164],
+  execute_attach_automation: [141,240,21,157,241,124,173,204],
   execute_spender_limit: [22,152,142,129,180,124,223,70], execute_configuration_modification: [66,178,39,67,26,209,95,182],
   execute_close_pool: [132,137,18,177,43,117,143,230], execute_evict_member: [144,68,112,101,164,17,169,56], execute_admit_member: [35,69,67,41,234,236,122,179], spend: [242,205,255,87,101,217,245,57],
   set_paused: [91,60,125,192,176,225,166,218], leave_pool: [249,99,213,170,247,191,36,115],
@@ -331,10 +345,11 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
     }
     const power = votingPower(pool, own, operation.action, true)
     if (!power.eligible) throw new Error(power.reason)
-    if (!proposalEligibility(pool, { pool: pool.address, voteThreshold: pool.voteThreshold, action: operation.action, state: 'Queued', yesVotes: 0, noVotes: 0 } as Proposal, snapshot.now).cycleCurrent) throw new Error('Roll the overdue cycle before creating proposals')
+    if (!isGovernanceCycleCurrent(pool, snapshot.now)) throw new Error('Roll the overdue cycle before creating proposals')
     name = 'create_proposal'; data = encodeAction(operation.action)
     keys = [account(wallet,true,true), account(pool.address,true), account(member), account(pda('proposal',keyBytes(pool.address),u64(pool.nextProposalId)),true), account(sys)]
     if (action.kind === 'EvictMember') keys.push(account(action.member))
+    if (action.kind === 'AttachAutomation') keys.push(account(action.manifest))
   } else if (operation.kind === 'set_paused') {
     if (typeof operation.paused !== 'boolean') throw new Error('Paused flag must be a boolean')
     if (!own) throw new Error('You are not a member of this pool')
@@ -387,6 +402,10 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
         case 'SetSpenderLimit': name = 'execute_spender_limit'; keys = [account(wallet,true,true),account(pool.address,true),account(p.address,true),account(a.member,true),account(pda('cycle',keyBytes(pool.address),keyBytes(a.member),u64(pool.currentCycle)),true),account(sys)]; break
         case 'ConfigurationModification': name = 'execute_configuration_modification'; keys = [account(wallet,true,true),account(pool.address,true),account(p.address,true)]; break
         case 'ClosePool': name = 'execute_close_pool'; keys = [account(wallet,false,true),account(global),account(pool.address,true),account(p.address,true),account(pool.vault,true)]; break
+        case 'AttachAutomation':
+          name = 'execute_attach_automation'
+          keys = [account(wallet,true,true),account(pool.address),account(p.address,true),account(a.manifest),account(pda('automation_attachment',keyBytes(pool.address),keyBytes(a.manifest)),true),account(sys)]
+          break
         case 'AdmitMember': {
           const inviter = snapshot.members.find(m => m.wallet === a.vouchedBy)
           if (!inviter || inviter.status !== 'Active') throw new Error('Inviter is not an active pool member')
