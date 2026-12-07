@@ -24,6 +24,7 @@ Architecture Decision Records (ADRs) capture important architectural decisions a
 | [0004](0004-sybil-resistance-and-governance-takeover-defense.md) | Sybil Resistance and Constrained Pool Admission via Lineage-Vouched Governance | Implemented | 2026-10-01 |
 | [0005](0005-user-accounts-wallet-authority-and-social-verification.md) | User Accounts, Wallet Selection, and Social Verification | Proposed | 2026-10-04 |
 | [0006](0006-passkey-user-account-administration-and-withdrawal-tickets.md) | Passkey Authorization for User Account Administration and Withdrawal Tickets | Proposed | 2026-10-04 |
+| [0007](0007-pool-service-automations.md) | Pool Automations | Proposed | 2026-12-07 |
 
 ## ADR Template
 
