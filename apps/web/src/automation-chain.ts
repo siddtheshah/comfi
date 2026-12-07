@@ -22,7 +22,7 @@ function signedManifestBytes(draft: AutomationDraft, listed: boolean) {
     const content = Buffer.from(text, 'utf8')
     if (!content.length || content.length > [64, 80, 160, 384][i]) throw new Error('Automation manifest exceeds its on-chain field limits.')
     const length = Buffer.alloc(4)
-    length.writeUInt32LE(content.length)
+    length.writeUInt32LE(content.length, 0)
     return Buffer.concat([length, content])
   })])
 }
@@ -52,7 +52,7 @@ export async function prepareAutomationPublication(program: PublicKey, publisher
 
 export function decodeAutomationManifest(address: string, data: Buffer): AutomationManifest {
   new PublicKey(address)
-  if (data.length < 41 || !data.subarray(0, 8).equals(manifestTag) || data[8] > 1) throw new Error('Invalid automation manifest account.')
+  if (data.length < 41 || !manifestTag.every((byte, index) => data[index] === byte) || data[8] > 1) throw new Error('Invalid automation manifest account.')
   let offset = 41
   const read = (max: number) => {
     if (offset + 4 > data.length) throw new Error('Truncated automation manifest.')

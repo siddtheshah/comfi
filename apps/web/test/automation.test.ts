@@ -36,8 +36,8 @@ test('factory registers distinct provider types and rejects invalid drafts', () 
   const factory = new AutomationDeployerFactory()
   const provider = {
     typeId: 'venue/studio-access@2',
-    label: 'Studio access',
     authoringInstructions: 'Use an integer limit.',
+    getMetadata: () => ({ label: 'Studio access', provider: 'Venue', description: 'Manage access to a studio.' }),
     prepare(config: Record<string, unknown>) {
       if (!Number.isInteger(config.limit)) throw new Error('Studio limit must be an integer.')
       return { limit: config.limit }
@@ -45,6 +45,10 @@ test('factory registers distinct provider types and rejects invalid drafts', () 
   }
   factory.register(provider)
   assert.equal(factory.types()[0], provider)
+  assert.deepEqual(factory.getMetadata(provider.typeId), provider.getMetadata())
+  assert.equal(factory.getMetadata(booking.typeId), undefined)
+  assert.equal(factory.getMetadata('x/y@01'), undefined)
+  assert.equal(automationDeployers.getMetadata(rewards.typeId)?.label, 'Receipt reward')
   assert.deepEqual(factory.prepare({ ...booking, typeId: provider.typeId, config: { limit: 4 } }).config, { limit: 4 })
   assert.throws(() => factory.register(provider), /Automation deployer already registered/)
   assert.throws(() => factory.register({ ...provider, typeId: 'x/y@01' }), /provider\/name@version/)

@@ -239,8 +239,9 @@
 .pool-title > div > div { flex-wrap: wrap; }
 .pda-pill { max-width: 100%; overflow-wrap: anywhere; }
 
-.governance-view { margin-top: 32px; }
+.governance-group { margin-top: 28px; }
 .governance-proposal { border: 1px solid #d9ded8; border-radius: 16px; padding: 20px; margin: 16px 0; background: #fff; overflow-wrap: anywhere; }
+.governance-proposal h4 { font: 600 20px 'Playfair Display', serif; margin: 0; }
 .governance-proposal p { line-height: 1.6; }
 .governance-actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 16px 0; }
 .governance-overlay { position: fixed; inset: 0; z-index: 100; background: #16251bc9; display: grid; place-items: center; padding: 24px; }
@@ -253,7 +254,7 @@
 .proposal-rejected { background: #ffe1dc; }
 .proposal-executable { background: #e5e0ff; }
 button:disabled { cursor: not-allowed; opacity: .55; }
-.governance-view .outline, .governance-dialog .outline { color: #26332c; background: #fff; }
+.governance-view .outline, .governance-dialog .outline, .automation-panel .outline { color: #26332c; background: #fff; }
 
 /* Group 4: Member Invitation & Onboarding Pipeline Styling */
 .create-pool-modal-card,
@@ -1679,6 +1680,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   margin: 0 0 .75rem;
 }
 .automation-panel > .section-head .governance-actions { margin: 0; }
+.automation-panel button[aria-pressed="true"] { background: #e8eee9; border-color: #89998d; }
 .automation-form, .automation-form form {
   display: grid;
   gap: .75rem;
@@ -1701,7 +1703,8 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   font: inherit;
 }
 .automation-form textarea { resize: vertical; }
-.automation-manifest { max-width: 100%; overflow-wrap: anywhere; }
-.automation-manifest dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .35rem .65rem; }
-.automation-manifest dd { margin: 0; }
+.automation-manifest, .automation-deployer { max-width: 100%; overflow-wrap: anywhere; }
+.automation-manifest dl, .automation-deployer dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .35rem .65rem; }
+.automation-manifest dd, .automation-deployer dd { margin: 0; }
+.automation-deployer h3 { font-size: 1rem; }
 .automation-manifest pre { white-space: pre-wrap; overflow-wrap: anywhere; }

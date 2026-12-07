@@ -47,6 +47,7 @@ async function setup(page: Page, signing = false) {
   })
   await page.goto('/')
   await page.getByTestId('pool-pool-0').click()
+  await page.getByTestId('tab-proposals').click()
   await expect(page.getByRole('heading',{name:'Governance & proposals'})).toBeVisible()
   return { getBroadcasts:()=>broadcasts, setProposals: (next:Buffer[])=>{proposals=next} }
 }

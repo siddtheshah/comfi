@@ -5,10 +5,16 @@ export type AutomationDraft = {
   config: Record<string, unknown>
 }
 
+export type AutomationDeployerMetadata = {
+  label: string
+  provider: string
+  description: string
+}
+
 export interface AutomationDeployer {
   readonly typeId: string
-  readonly label: string
   readonly authoringInstructions: string
+  getMetadata(): AutomationDeployerMetadata
   prepare(config: Record<string, unknown>): Record<string, unknown>
 }
 
@@ -50,6 +56,10 @@ export class AutomationDeployerFactory {
     const deployer = this.deployers.get(id)
     if (!deployer) throw new Error(`No automation deployer registered for ${id}.`)
     return deployer
+  }
+
+  getMetadata(id: string): AutomationDeployerMetadata | undefined {
+    return this.deployers.get(id)?.getMetadata()
   }
 
   prepare(input: unknown): AutomationDraft {
@@ -121,15 +131,23 @@ export function previewReceiptReward(config: Record<string, unknown>, receipt: {
 
 const booking: AutomationDeployer = {
   typeId: 'comfi/weekly-booking@1',
-  label: 'Weekly booking',
   authoringInstructions: 'Configuration fields: venue (string), weekday (full English weekday), startUtc (HH:MM UTC), durationMinutes (integer 1–1440), priceLamports (positive integer).',
+  getMetadata: () => ({
+    label: 'Weekly booking',
+    provider: 'ComFi',
+    description: 'Configures a recurring venue reservation with a weekly UTC start time, duration, and price.',
+  }),
   prepare: prepareBooking,
 }
 
 const receiptReward: AutomationDeployer = {
   typeId: 'comfi/receipt-reward@1',
-  label: 'Receipt reward',
   authoringInstructions: 'Configuration fields: category (string, 48 UTF-8 bytes), reviewInstructions (string, 120 UTF-8 bytes), rewardLamports and minimumReceiptLamports (positive integers).',
+  getMetadata: () => ({
+    label: 'Receipt reward',
+    provider: 'ComFi',
+    description: 'Configures a fixed reward for approved receipts that match a category and minimum amount.',
+  }),
   prepare: prepareReceiptReward,
 }
 

@@ -12,6 +12,18 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
 
+function DeployerDetails({ typeId }: { typeId: string }) {
+  const metadata = automationDeployers.getMetadata(typeId)
+  return metadata ? <div className="automation-deployer">
+    <h3>Deployer details</h3>
+    <dl>
+      <dt>Deployer</dt><dd>{metadata.label}</dd>
+      <dt>Type provider</dt><dd>{metadata.provider}</dd>
+    </dl>
+    <p>{metadata.description}</p>
+  </div> : <p>Deployer metadata is unavailable for this type.</p>
+}
+
 function ManifestContents({ manifest }: { manifest: AutomationManifest }) {
   return <div className="automation-manifest">
     <strong>{manifest.title}</strong>
@@ -21,6 +33,7 @@ function ManifestContents({ manifest }: { manifest: AutomationManifest }) {
       <dt>Publisher</dt><dd>{manifest.publisher}</dd>
       <dt>Manifest</dt><dd>{manifest.address}</dd>
     </dl>
+    <DeployerDetails typeId={manifest.typeId} />
     <pre>{manifest.configJson}</pre>
   </div>
 }
@@ -52,19 +65,20 @@ export function AutomationProposalDetails({ address }: { address: string }) {
   return <AutomationManifestDetails result={useAutomationManifest(address)} />
 }
 
-export function AutomationPanel({ pool, onConfirmed }: { pool: string; onConfirmed: (message: string) => void }) {
+export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: string; canPropose: boolean; onViewProposals: () => void }) {
   const wallet = useWallet()
-  const [mode, setMode] = useState<'catalog' | 'draft' | null>(null)
+  const [mode, setMode] = useState<'catalog' | 'draft'>('catalog')
   const [catalog, setCatalog] = useState<AutomationManifest[]>([])
   const [attachments, setAttachments] = useState<string[]>([])
   const [query, setQuery] = useState('')
   const [selectedAddress, setSelectedAddress] = useState('')
   const [refresh, setRefresh] = useState(0)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [working, setWorking] = useState(false)
   const [error, setError] = useState('')
   const [status, setStatus] = useState('')
+  const [submitted, setSubmitted] = useState(false)
   const [typeId, setTypeId] = useState(sampleAutomations[0].typeId)
   const [prompt, setPrompt] = useState('')
   const [draftSource, setDraftSource] = useState('')
@@ -109,6 +123,7 @@ export function AutomationPanel({ pool, onConfirmed }: { pool: string; onConfirm
     setWorking(true)
     setError('')
     setStatus('')
+    setSubmitted(false)
     try {
       await action()
     } catch (failure) {
@@ -117,6 +132,13 @@ export function AutomationPanel({ pool, onConfirmed }: { pool: string; onConfirm
       actionInFlight.current = false
       if (alive.current) setWorking(false)
     }
+  }
+
+  function selectMode(nextMode: typeof mode) {
+    if (nextMode === mode) return
+    setMode(nextMode)
+    setError('')
+    if (!submitted) setStatus('')
   }
 
   function setReviewed(input: unknown) {
@@ -148,6 +170,7 @@ export function AutomationPanel({ pool, onConfirmed }: { pool: string; onConfirm
     const signer = new PublicKey(wallet.publicKey)
     const transaction = new Transaction()
     const publishOnly = 'draft' in choice && choice.listed
+    if (!publishOnly && !canPropose) throw new Error('Attachment proposals are unavailable for this pool layout.')
     let address: PublicKey
     if ('manifest' in choice) {
       address = new PublicKey(choice.manifest.address)
@@ -188,16 +211,17 @@ export function AutomationPanel({ pool, onConfirmed }: { pool: string; onConfirm
       setStatus(`Published automation. Confirmed transaction ${signature}`)
       setRefresh(value => value + 1)
     } else {
-      onConfirmed(`Automation attachment proposal submitted. Confirmed transaction ${signature}`)
+      setStatus(`Automation attachment proposal submitted. Confirmed transaction ${signature}`)
+      setSubmitted(true)
     }
   }
 
   return <section className="automation-panel" aria-label="Pool automations">
     <div className="section-head compact">
-      <h3>Pool automations</h3>
+      <h2>Pool automations</h2>
       <div className="governance-actions">
-        <button type="button" className="outline" aria-expanded={mode === 'catalog'} disabled={working} onClick={() => { setMode(mode === 'catalog' ? null : 'catalog'); setError(''); setStatus('') }}>Published automations</button>
-        <button type="button" className="outline" aria-expanded={mode === 'draft'} disabled={working} onClick={() => { setMode(mode === 'draft' ? null : 'draft'); setError(''); setStatus('') }}>Write or attach a draft</button>
+        <button type="button" className="outline" aria-pressed={mode === 'catalog'} disabled={working} onClick={() => selectMode('catalog')}>Published automations</button>
+        <button type="button" className="outline" aria-pressed={mode === 'draft'} disabled={working} onClick={() => selectMode('draft')}>Write or attach a draft</button>
       </div>
     </div>
     {mode === 'catalog' && <div className="automation-form">
@@ -211,14 +235,14 @@ export function AutomationPanel({ pool, onConfirmed }: { pool: string; onConfirm
         </select></label> : <p>{query.trim() ? 'No published automations match your search.' : 'No automations have been published on this network.'}</p>}
         {selected && <>
           <ManifestContents manifest={selected} />
-          {attachments.includes(selected.address) ? <p>Attached to this pool</p> : <button type="button" className="primary" disabled={!canSign || working} onClick={() => void run(() => submit({ manifest: selected }))}>Propose attachment</button>}
+          {attachments.includes(selected.address) ? <p>Attached to this pool</p> : <button type="button" className="primary" disabled={!canSign || !canPropose || working} onClick={() => void run(() => submit({ manifest: selected }))}>Propose attachment</button>}
         </>}
       </>}
     </div>}
     {mode === 'draft' && <div className="automation-form">
       <form onSubmit={event => { event.preventDefault(); generate() }}>
         <label>Automation type<select value={typeId} disabled={working} onChange={event => setTypeId(event.target.value)}>
-          {automationDeployers.types().map(type => <option key={type.typeId} value={type.typeId}>{type.label}</option>)}
+          {automationDeployers.types().map(type => <option key={type.typeId} value={type.typeId}>{type.getMetadata().label}</option>)}
         </select></label>
         <label>Describe the automation<textarea required maxLength={2000} value={prompt} disabled={working} onChange={event => setPrompt(event.target.value)} /></label>
         <button className="outline" disabled={working}>Write with AI</button>
@@ -237,19 +261,22 @@ export function AutomationPanel({ pool, onConfirmed }: { pool: string; onConfirm
           if (alive.current) setReviewed(contents)
         })
       }} /></label>
-      <label>Manifest JSON<textarea rows={9} spellCheck={false} disabled={working} value={draftSource} onChange={event => { setDraftSource(event.target.value); setDraft(null); setStatus(''); setError('') }} /></label>
+      <label>Manifest JSON<textarea rows={9} spellCheck={false} disabled={working} value={draftSource} onChange={event => { setDraftSource(event.target.value); setDraft(null); if (!submitted) setStatus(''); setError('') }} /></label>
       <button type="button" className="outline" disabled={working || !draftSource.trim()} onClick={() => void run(async () => setReviewed(JSON.parse(draftSource)))}>Validate draft</button>
       {draft && <>
+        <DeployerDetails typeId={draft.typeId} />
         <p>Proposing submits this manifest on-chain as an unlisted draft. Publishing makes it searchable. Both actions record the contents publicly.</p>
         <div className="governance-actions">
-          <button type="button" className="primary" disabled={!canSign || working} onClick={() => void run(() => submit({ draft, listed: false }))}>Propose draft attachment</button>
+          <button type="button" className="primary" disabled={!canSign || !canPropose || working} onClick={() => void run(() => submit({ draft, listed: false }))}>Propose draft attachment</button>
           <button type="button" className="outline" disabled={!canSign || working} onClick={() => void run(() => submit({ draft, listed: true }))}>Publish to catalog</button>
         </div>
       </>}
     </div>}
-    {mode && !canSign && <p>Connect ComFi Wallet, Phantom, or Backpack to publish or propose an attachment.</p>}
+    {!canPropose && <p>Attachment proposals are unavailable for this pool layout.</p>}
+    {!canSign && <p>Connect ComFi Wallet, Phantom, or Backpack to publish or propose an attachment.</p>}
     {working && <p role="status">Working on your automation request…</p>}
-    {status && <p role="status">{status}</p>}
+    {status && <p role="status" className="transaction-result">{status}</p>}
+    {submitted && <button type="button" className="outline" onClick={onViewProposals}>View proposals</button>}
     {error && <p role="alert" className="pool-error">{error}</p>}
   </section>
 }

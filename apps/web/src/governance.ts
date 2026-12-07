@@ -19,7 +19,8 @@ export type ProposalAction =
   | { kind: 'AdmitMember'; candidateWallet: string; vouchedBy: string }
   | { kind: 'AttachAutomation'; manifest: string }
 export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected'
-export type Proposal = { address: string; pool: string; id: bigint; proposer: string; action: ProposalAction; yesVotes: number; noVotes: number; votingCycle: bigint; deadlineCycle: bigint; executableCycle: bigint; deadline: bigint; executableAfter: bigint; state: ProposalState; executionMode: ExecutionMode; voteThreshold: number; targetIsVoter?: boolean }
+export type ProposalOrigin = 'member' | 'automation'
+export type Proposal = { address: string; pool: string; id: bigint; proposer: string; origin: ProposalOrigin; action: ProposalAction; yesVotes: number; noVotes: number; votingCycle: bigint; deadlineCycle: bigint; executableCycle: bigint; deadline: bigint; executableAfter: bigint; state: ProposalState; executionMode: ExecutionMode; voteThreshold: number; targetIsVoter?: boolean }
 export type VotingMember = {
   address: string
   pool: string
@@ -107,7 +108,8 @@ export function decodeProposal(address: string, bytes: Uint8Array): Proposal {
   const executionMode = r.mode(), voteThreshold = r.u32()
   if (voteThreshold < 100 || voteThreshold > 10_000) throw new Error('Invalid proposal vote threshold')
   const targetIsVoter = r.remaining() > 0 ? r.bool() : false
-  return { address, pool, id, proposer, action, yesVotes, noVotes, votingCycle, deadlineCycle, executableCycle, deadline, executableAfter, state, executionMode, voteThreshold, targetIsVoter }
+  // The current program's only proposal creation instruction requires a Member PDA.
+  return { address, pool, id, proposer, origin: 'member', action, yesVotes, noVotes, votingCycle, deadlineCycle, executableCycle, deadline, executableAfter, state, executionMode, voteThreshold, targetIsVoter }
 }
 export function decodeVotingMember(address: string, bytes: Uint8Array): VotingMember {
   new PublicKey(address)

@@ -11,6 +11,7 @@ import { NetworkSwitcher } from './NetworkSwitcher'
 import { NETWORK_LABELS } from './network'
 import { CopilotPanel } from './CopilotPanel'
 import { GovernanceView } from './GovernanceView'
+import { AutomationPanel } from './AutomationPanel'
 import { PeopleView } from './PeopleView'
 import { TreasuryView } from './TreasuryView'
 import { CreatePoolModal } from './CreatePoolModal'
@@ -554,7 +555,8 @@ function Pool({
   onboarding: ReturnType<typeof useInvitations>
   onRefreshPools?: () => void
 }) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'proposals' | 'people' | 'treasury' | 'invites' | 'activity' | 'rules'>('overview')
+  const [activeTab, setActiveTab] = useState<'overview' | 'proposals' | 'automations' | 'people' | 'treasury' | 'invites' | 'activity' | 'rules'>('overview')
+  const wallet = useWallet()
 
   return <section className="page pool-page">
     <div className="pool-title">
@@ -584,6 +586,7 @@ function Pool({
     <div className="tabs">
       <button className={activeTab === 'overview' ? 'tab-active' : ''} data-testid="tab-overview" onClick={() => setActiveTab('overview')}>Overview</button>
       <button className={activeTab === 'proposals' ? 'tab-active' : ''} data-testid="tab-proposals" onClick={() => setActiveTab('proposals')}>Proposals <i>{pool.proposals}</i></button>
+      <button className={activeTab === 'automations' ? 'tab-active' : ''} data-testid="tab-automations" onClick={() => setActiveTab('automations')}>Automations</button>
       <button className={activeTab === 'people' ? 'tab-active' : ''} data-testid="tab-people" onClick={() => setActiveTab('people')}>People <i>{pool.funds.split(' ')[0]}</i></button>
       <button className={activeTab === 'treasury' ? 'tab-active' : ''} data-testid="tab-treasury" onClick={() => setActiveTab('treasury')}>Treasury</button>
       <button className={activeTab === 'invites' ? 'tab-active' : ''} data-testid="tab-invites" onClick={() => setActiveTab('invites')}>Invitations & Onboarding</button>
@@ -633,7 +636,6 @@ function Pool({
             )}
 
             <PoolMetricsView pool={pool} />
-            {pool.chain?.address && <GovernanceView key={pool.address} address={pool.chain.address} />}
 
             <InviteTrackingCard
               poolAddress={pool.address ?? ''}
@@ -652,6 +654,15 @@ function Pool({
           ) : (
             <p>Governance is unavailable for this pool layout.</p>
           )
+        )}
+
+        {activeTab === 'automations' && (
+          <AutomationPanel
+            key={JSON.stringify([wallet.endpoint, wallet.programId, wallet.walletMode, wallet.publicKey, pool.chain.address])}
+            pool={pool.chain.address}
+            canPropose={Boolean(pool.chain.metrics)}
+            onViewProposals={() => setActiveTab('proposals')}
+          />
         )}
 
         {activeTab === 'people' && (

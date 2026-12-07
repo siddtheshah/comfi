@@ -172,6 +172,7 @@ test('pool page has all tabs for proposals and people accessible, navigable and 
   // 1. Verify all tabs exist in the pool tabs navigation
   const tabOverview = page.getByTestId('tab-overview')
   const tabProposals = page.getByTestId('tab-proposals')
+  const tabAutomations = page.getByTestId('tab-automations')
   const tabPeople = page.getByTestId('tab-people')
   const tabInvites = page.getByTestId('tab-invites')
   const tabActivity = page.getByTestId('tab-activity')
@@ -179,6 +180,7 @@ test('pool page has all tabs for proposals and people accessible, navigable and 
 
   await expect(tabOverview).toBeVisible()
   await expect(tabProposals).toBeVisible()
+  await expect(tabAutomations).toBeVisible()
   await expect(tabPeople).toBeVisible()
   await expect(tabInvites).toBeVisible()
   await expect(tabActivity).toBeVisible()
@@ -187,12 +189,20 @@ test('pool page has all tabs for proposals and people accessible, navigable and 
   // Default tab is overview
   await expect(tabOverview).toHaveClass(/tab-active/)
   await expect(page.getByRole('heading', { name: 'Financial accounting' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Governance & proposals' })).toHaveCount(0)
 
   // 2. Click Proposals tab and verify Governance view is displayed
   await tabProposals.click()
   await expect(tabProposals).toHaveClass(/tab-active/)
   await expect(page.getByRole('heading', { name: 'Governance & proposals' })).toBeVisible()
-  await expect(page.locator('.governance-proposal')).toHaveCount(2)
+  await expect(page.getByRole('region', { name: 'Member proposals' }).getByRole('article')).toHaveCount(2)
+  await expect(page.getByRole('region', { name: 'Automation proposals' })).toContainText('No proposals from automations yet.')
+  await expect(page.getByRole('region', { name: 'Pool automations' })).toHaveCount(0)
+
+  await tabAutomations.click()
+  await expect(page.getByRole('region', { name: 'Pool automations' })).toBeVisible()
+  await expect(page.getByLabel('Search published automations')).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Governance & proposals' })).toHaveCount(0)
 
   // 3. Click People tab and verify Member Directory & People view
   await tabPeople.click()

@@ -14,6 +14,7 @@ function snapshot(): GovernanceSnapshot {
 }
 for (const [tag, kind] of proposalKinds.entries()) test(`decodes ${kind} in independent Rust field order`, () => {
   const p=decodeProposal(proposalAddress,proposalBytes(tag))
+  assert.equal(p.origin, 'member')
   assert.equal(p.action.kind,kind);assert.equal(p.yesVotes,2);assert.equal(p.votingCycle,9n);assert.equal(p.deadlineCycle,10n);assert.equal(p.executableCycle,11n);assert.equal(p.executionMode,'on_deadline');assert.equal(p.voteThreshold,5001)
   if(p.action.kind==='SetSpenderLimit')assert.equal(p.action.cap,9_007_199_254_740_993n)
   if(p.action.kind==='ConfigurationModification')assert.equal(p.action.withdrawalExecutionMode,'threshold_met')
