@@ -1,3 +1,4 @@
+import { CopyAddress, CopyAddressButton } from './CopyAddress'
 import { useEffect, useRef, useState } from 'react'
 import { Connection } from '@solana/web3.js'
 import { useWallet } from './wallet'
@@ -147,7 +148,7 @@ export function UserAccountPanel() {
     <div className="user-account-grid">
       <div className="form-card">
         <h2>{account ? 'Update your profile' : saved ? 'Your saved account' : 'Create a UserAccount'}</h2>
-        <p className="account-base">Base wallet: <code>{wallet.publicKey ?? 'Disconnected'}</code></p>
+        <p className="account-base">Base wallet: {wallet.publicKey ? <CopyAddress address={wallet.publicKey} label="base wallet address" /> : 'Disconnected'}</p>
         {wallet.walletMode === 'mock' && <button className="primary" onClick={() => wallet.setWalletMode('in-browser')}>Use ComFi base wallet</button>}
         <form onSubmit={event => { event.preventDefault(); void run(account ? 'update' : 'create') }}>
           {account && <label>Profile label
@@ -177,7 +178,7 @@ export function UserAccountPanel() {
       <aside className="form-card account-details">
         <h2>Account details</h2>
         {account ? <dl>
-          <dt>UserAccount address</dt><dd data-testid="user-account-address">{account.address}</dd>
+          <dt>UserAccount address</dt><dd><code data-testid="user-account-address">{account.address}</code> <CopyAddressButton address={account.address} label="UserAccount address" /></dd>
           <dt>Next approval sequence</dt><dd data-testid="user-account-sequence">{account.nextSequence.toString()}</dd>
           <dt>Profile reference</dt><dd data-testid="user-account-profile">{account.profileReference}</dd>
         </dl> : <p>{saved ? 'Enter your passcode and load the saved account to see its on-chain state.' : 'Your account address will appear after creation is confirmed.'}</p>}

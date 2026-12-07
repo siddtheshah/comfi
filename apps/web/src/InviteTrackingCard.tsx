@@ -1,3 +1,4 @@
+import { CopyAddress } from './CopyAddress'
 import { useState } from 'react'
 import type { InvitationStatus } from './invitation-types'
 import type { useInvitations } from './useInvitations'
@@ -43,7 +44,7 @@ export function InviteTrackingCard({ poolAddress, onboarding, onOpenInviteModal 
 
   return <section className="invite-tracking-card" data-testid="invite-tracking-card">
     <div className="tracking-header">
-      <h3>Member Invitations &amp; Admission Tracking</h3>
+      <h2>Onboarding</h2>
       {onOpenInviteModal && <button type="button" className="primary-small" data-testid="open-invite-modal-btn" onClick={onOpenInviteModal}>＋ Invite Member</button>}
     </div>
     {notice && <p role="status">{notice}</p>}
@@ -60,8 +61,8 @@ export function InviteTrackingCard({ poolAddress, onboarding, onOpenInviteModal 
             </div>
             <div className="invite-meta-row">
               <span>{new Date(record.createdAt).toLocaleDateString()}</span>
-              {candidateWallet && <code title={candidateWallet}>{candidateWallet.slice(0, 6)}…{candidateWallet.slice(-6)}</code>}
-              {proposalId && <span title={proposalAddress}>AdmitMember #{proposalId}</span>}
+              {candidateWallet && <CopyAddress address={candidateWallet} label="candidate wallet address" short={6} />}
+              {proposalId && <span>AdmitMember #{proposalId} {proposalAddress && <CopyAddress address={proposalAddress} label="admission proposal address" short={6} />}</span>}
             </div>
             {executionBlocker && <small>{executionBlocker}</small>}
             {status === 'legacy' && <small>Create a new invitation to enable wallet submissions.</small>}

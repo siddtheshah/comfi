@@ -1,3 +1,4 @@
+import { CopyAddress } from './CopyAddress'
 import { useEffect, useState } from 'react'
 import { Connection } from '@solana/web3.js'
 import { fetchDepositHistory, type DepositEvent } from './deposit-history'
@@ -45,7 +46,7 @@ export function DepositHistory({ endpoint, programId, pool, vault }: {
             <strong>{event.kind}</strong>
             <span>{formatFundingAmount(event.amount)}</span>
           </div>
-          <p>Wallet <code title={event.wallet}>{event.wallet.slice(0, 4)}…{event.wallet.slice(-4)}</code></p>
+          <p>Wallet <CopyAddress address={event.wallet} label="deposit wallet address" short={4} /></p>
           <p>
             {event.blockTime !== null && <time dateTime={new Date(event.blockTime * 1000).toISOString()}>{new Date(event.blockTime * 1000).toLocaleString()}</time>}
             {event.blockTime !== null && ' · '}

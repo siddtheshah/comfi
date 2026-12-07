@@ -175,7 +175,7 @@ test('pool page has all tabs for proposals and people accessible, navigable and 
   const tabAutomations = page.getByTestId('tab-automations')
   const tabPeople = page.getByTestId('tab-people')
   const tabInvites = page.getByTestId('tab-invites')
-  const tabActivity = page.getByTestId('tab-activity')
+  const tabTreasury = page.getByTestId('tab-treasury')
   const tabRules = page.getByTestId('tab-rules')
 
   await expect(tabOverview).toBeVisible()
@@ -183,12 +183,32 @@ test('pool page has all tabs for proposals and people accessible, navigable and 
   await expect(tabAutomations).toBeVisible()
   await expect(tabPeople).toBeVisible()
   await expect(tabInvites).toBeVisible()
-  await expect(tabActivity).toBeVisible()
+  await expect(tabTreasury).toBeVisible()
+  await expect(tabInvites).toHaveText('Onboarding')
   await expect(tabRules).toBeVisible()
 
   // Default tab is overview
   await expect(tabOverview).toHaveClass(/tab-active/)
-  await expect(page.getByRole('heading', { name: 'Financial accounting' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Quorum health' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Financial accounting' })).toHaveCount(0)
+  await expect(page.getByText('Voting threshold', { exact: true })).toHaveCount(0)
+  await expect(page.getByTestId('invite-tracking-card')).toHaveCount(0)
+  await expect(page.locator('.pool-header .balance-panel')).toContainText('$100.00')
+  await expect(page.locator('.balance-panel')).toHaveCount(1)
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+  await page.getByRole('button', { name: 'Copy pool address' }).click()
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(poolAddress)
+
+  await tabRules.click()
+  const rules = page.getByRole('region', { name: 'Pool rules' })
+  await expect(rules.locator('.chain-spec').filter({ hasText: 'Voting threshold' })).toContainText('50.01%')
+  await expect(rules.getByText('Member obligation per cycle')).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Quorum health' })).toHaveCount(0)
+  await page.screenshot({ path: test.info().outputPath('pool-rules-desktop.png'), fullPage: true })
+
+  await tabInvites.click()
+  await expect(page.getByRole('heading', { name: 'Onboarding' })).toBeVisible()
+  await expect(page.getByTestId('invite-tracking-card')).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Governance & proposals' })).toHaveCount(0)
 
   // 2. Click Proposals tab and verify Governance view is displayed
@@ -249,31 +269,45 @@ test('pool page has all tabs for proposals and people accessible, navigable and 
   await expect(page.getByText('No members found matching your search.')).toBeVisible()
   await searchInput.fill('')
 
-  // 8. Test Right Rail shortcuts: Explore proposals
-  await tabOverview.click()
-  await expect(tabOverview).toHaveClass(/tab-active/)
-  await page.getByTestId('explore-proposals-rail-btn').click()
+  // Selector shortcuts open the chosen tab directly.
+  const back = page.getByRole('button', { name: '← My pools' })
+  const card = page.getByRole('article', { name: 'Community Pool #0' })
+  await back.click()
+  await card.getByRole('button', { name: 'Copy pool address' }).click()
+  await expect(card.getByRole('button', { name: 'Copy pool address' })).toHaveAttribute('data-copied', 'true')
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(poolAddress)
+  await page.evaluate(() => window.scrollTo(0, 0))
+  await page.screenshot({ path: test.info().outputPath('pool-selector-desktop.png'), fullPage: true })
+  await card.getByRole('button', { name: 'Proposals', exact: true }).click()
   await expect(tabProposals).toHaveClass(/tab-active/)
   await expect(page.getByRole('heading', { name: 'Governance & proposals' })).toBeVisible()
 
-  // 9. Test Right Rail shortcuts: Open member directory
-  await tabOverview.click()
-  await page.getByTestId('open-people-rail-btn').click()
+  await back.click()
+  await card.getByRole('button', { name: 'People', exact: true }).click()
   await expect(tabPeople).toHaveClass(/tab-active/)
   await expect(page.getByRole('heading', { name: 'Community Members' })).toBeVisible()
+
+  await back.click()
+  await page.getByTestId('pool-pool-0').click()
+  await expect(tabOverview).toHaveClass(/tab-active/)
+  await page.screenshot({ path: test.info().outputPath('pool-overview-desktop.png'), fullPage: true })
 
   // 10. Verify mobile viewport responsiveness
   await page.setViewportSize({ width: 390, height: 844 })
   // Allow sidebar responsive transition (200ms) to settle before checking dimensions and capturing artifact
   await page.waitForTimeout(300)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
-  await page.screenshot({ path: '/tmp/comfi-pool-tabs-mobile.png', fullPage: true })
+  await expect(tabInvites).toBeInViewport()
+  await expect(tabRules).toBeInViewport()
+  await page.screenshot({ path: test.info().outputPath('pool-overview-mobile.png'), fullPage: true })
 })
 
 test('treasury shows current authorizations, pending requests and paid member benefits', async ({ page }) => {
   await setupPool(page)
   await page.getByTestId('tab-treasury').click()
   const treasury = page.getByRole('region', { name: 'Spends & treasury' })
+  await expect(treasury.getByRole('heading', { name: 'Financial accounting' })).toBeVisible()
+  await expect(treasury.getByText('Vault balance', { exact: true })).toHaveCount(0)
   const limits = treasury.getByRole('region', { name: 'Cycle 9 spending limits' })
   await expect(limits.getByRole('article')).toHaveCount(1)
   await expect(limits.getByText('$4.25', { exact: true })).toBeVisible()
@@ -298,9 +332,9 @@ test('treasury shows current authorizations, pending requests and paid member be
   await expect(creatorBenefits.getByText('$1.50', { exact: true })).toBeVisible()
   await expect(creatorBenefits.getByText('$2.00', { exact: true })).toBeVisible()
 
-  await page.screenshot({ path: '/tmp/comfi-treasury-desktop.png', fullPage: true })
+  await page.screenshot({ path: test.info().outputPath('treasury-desktop.png'), fullPage: true })
   await page.setViewportSize({ width: 390, height: 844 })
   await expect.poll(() => page.locator('.sidebar').evaluate(sidebar => sidebar.getBoundingClientRect().right)).toBeLessThanOrEqual(0)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
-  await page.screenshot({ path: '/tmp/comfi-treasury-mobile.png', fullPage: true })
+  await page.screenshot({ path: test.info().outputPath('treasury-mobile.png'), fullPage: true })
 })

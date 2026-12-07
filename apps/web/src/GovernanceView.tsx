@@ -1,3 +1,4 @@
+import { CopyAddress, CopyAddressButton } from './CopyAddress'
 import { useEffect, useRef, useState } from 'react'
 import { Connection } from '@solana/web3.js'
 import { AutomationManifestDetails, AutomationProposalDetails, useAutomationManifest } from './AutomationPanel'
@@ -13,10 +14,10 @@ const proposalSections: { origin: ProposalOrigin; heading: string; empty: string
 function actionDetails(a: ProposalAction) {
   switch (a.kind) {
     case 'AttachAutomation': return 'Attach an automation manifest to this pool.'
-    case 'SetSpenderLimit': return `${short(a.member)} · ${formatUsdc(a.cap)} per cycle`
-    case 'ApproveWithdrawal': return `Withdrawal request ${short(a.request)}`
-    case 'EvictMember': return `Remove member ${short(a.member)}; refundable capital is preserved.`
-    case 'AdmitMember': return `Admit ${short(a.candidateWallet)} · vouched by ${short(a.vouchedBy)}`
+    case 'SetSpenderLimit': return <><CopyAddress address={a.member} label="spender account address" short={6} /> · {formatUsdc(a.cap)} per cycle</>
+    case 'ApproveWithdrawal': return <>Withdrawal request <CopyAddress address={a.request} label="withdrawal request address" short={6} /></>
+    case 'EvictMember': return <>Remove member <CopyAddress address={a.member} label="member account address" short={6} />. Refundable capital is preserved.</>
+    case 'AdmitMember': return <>Admit <CopyAddress address={a.candidateWallet} label="candidate wallet address" short={6} /> · vouched by <CopyAddress address={a.vouchedBy} label="voucher address" short={6} /></>
     case 'ClosePool': return 'Close the pool and enable member closure refunds.'
     case 'ConfigurationModification': return `Threshold ${(a.voteThreshold / 100).toFixed(2)}% · ${a.cycleDurationSeconds} second cycles · ${formatUsdc(a.memberObligationAmount)} obligation · deadlines ${a.spenderLimitDeadlineCycles}/${a.withdrawalDeadlineCycles}/${a.configModificationDeadlineCycles} cycles · execution ${a.spenderLimitExecutionMode}/${a.withdrawalExecutionMode}/${a.configModificationExecutionMode}`
   }
@@ -88,7 +89,7 @@ export function GovernanceView({ address }: { address: string }) {
             const voted = snapshot.receipts.some(r => r.proposal === p.address && r.voter === own?.address)
             return <article className="governance-proposal" key={p.address}>
               <div className="section-head compact"><h4>#{p.id.toString()} · {p.action.kind}</h4><span className={`tag proposal-${p.state.toLowerCase()}`}>{eligibility.status}</span></div>
-              <p>{actionDetails(p.action)}</p>{p.action.kind === 'AttachAutomation' && <AutomationProposalDetails address={p.action.manifest} />}<p title={p.address}>Proposal: {p.address}</p>
+              <p>{actionDetails(p.action)}</p>{p.action.kind === 'AttachAutomation' && <AutomationProposalDetails address={p.action.manifest} />}<p>Proposal <CopyAddress address={p.address} label="proposal address" /></p>
               <p>YES {p.yesVotes} · NO {p.noVotes} · {eligibility.required} YES required, with more YES than NO</p>
               <p>Voting cycles {p.votingCycle.toString()}–{p.deadlineCycle.toString()} · Current cycle {snapshot.pool.currentCycle.toString()} · {p.executionMode === 'threshold_met' ? 'Finalize when threshold is met or after deadline' : 'Finalize after deadline cycle'}</p>
               {p.state === 'Executable' && <p>Execution from cycle {p.executableCycle.toString()} and {new Date(Number(p.executableAfter) * 1000).toLocaleString()} · {eligibility.canExecute ? 'Ready' : 'Waiting for delay or pool eligibility'}</p>}
@@ -117,6 +118,8 @@ function CreateProposal({ snapshot, ownAddress, busy, transactionError, close, s
   const pool = snapshot.pool
   const [kind, setKind] = useState<typeof genericProposalKinds[number]>('SetSpenderLimit'), [target, setTarget] = useState(''), [amount, setAmount] = useState('100'), [candidate, setCandidate] = useState(''), [vouch] = useState(ownAddress), [error, setError] = useState('')
   const [config, setConfig] = useState({ voteThreshold: pool.voteThreshold.toString(), cycleDurationSeconds: pool.cycleDurationSeconds.toString(), memberObligationAmount: (pool.memberObligationAmountAtomic / 1_000_000n).toString() + '.' + (pool.memberObligationAmountAtomic % 1_000_000n).toString().padStart(6,'0'), spenderLimitDeadlineCycles: pool.spenderLimitDeadlineCycles.toString(), withdrawalDeadlineCycles: pool.withdrawalDeadlineCycles.toString(), configModificationDeadlineCycles: pool.configModificationDeadlineCycles.toString(), spenderLimitExecutionMode: pool.spenderLimitExecutionMode, withdrawalExecutionMode: pool.withdrawalExecutionMode, configModificationExecutionMode: pool.configModificationExecutionMode })
+  const selectedMember = snapshot.members.find(member => member.address === target)
+  const selectedRequest = snapshot.withdrawals.find(request => request.address === target)
   const action = (): ProposalAction => {
     switch (kind) {
       case 'ClosePool': return { kind }
@@ -131,9 +134,19 @@ function CreateProposal({ snapshot, ownAddress, busy, transactionError, close, s
     <form onSubmit={event => { event.preventDefault(); setError(''); try { submit(action()) } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) } }}>
       <label>Proposal type<select value={kind} onChange={e => { setKind(e.target.value as typeof genericProposalKinds[number]); setTarget('') }}>{genericProposalKinds.map(k => <option key={k}>{k}</option>)}</select></label>
       {(kind === 'SetSpenderLimit' || kind === 'EvictMember') && <label>Target member<select required value={target} onChange={e => setTarget(e.target.value)}><option value="">Select member</option>{snapshot.members.filter(m => m.status === 'Active').map(m => <option key={m.address} value={m.address}>{m.wallet} · {m.role}</option>)}</select></label>}
+      {(kind === 'SetSpenderLimit' || kind === 'EvictMember') && selectedMember &&
+        <p>Target wallet <CopyAddress address={selectedMember.wallet} label="target wallet address" /></p>}
       {kind === 'SetSpenderLimit' && <label>USDC limit per cycle<input required inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></label>}
       {kind === 'ApproveWithdrawal' && <label>Pending request<select required value={target} onChange={e => setTarget(e.target.value)}><option value="">Select request</option>{snapshot.withdrawals.filter(r => r.status === 'Pending' && r.requiresProposal).map(r => <option key={r.address} value={r.address}>{short(r.address)} · {formatUsdc(r.amount)} → {short(r.recipient)}</option>)}</select></label>}
-      {kind === 'AdmitMember' && <><label>Candidate wallet<input required value={candidate} onChange={e => setCandidate(e.target.value)} /></label><label>Inviter wallet<input readOnly value={vouch} /></label></>}
+      {kind === 'ApproveWithdrawal' && selectedRequest && <>
+        <p>Request account <CopyAddress address={selectedRequest.address} label="withdrawal request address" /></p>
+        <p>Recipient account <CopyAddress address={selectedRequest.recipient} label="recipient account address" /></p>
+      </>}
+      {kind === 'AdmitMember' && <>
+        <label>Candidate wallet<input required value={candidate} onChange={e => setCandidate(e.target.value)} /></label>
+        {candidate.trim() && <CopyAddressButton address={candidate.trim()} label="candidate wallet address" />}
+        {vouch && <p>Inviter wallet <CopyAddress address={vouch} label="inviter wallet address" /></p>}
+      </>}
       {kind === 'ConfigurationModification' && Object.entries(config).map(([key,value]) => <label key={key}>{key}{key.endsWith('ExecutionMode') ? <select value={value} onChange={e => setConfig(c => ({ ...c, [key]: e.target.value }))}><option value="on_deadline">On deadline</option><option value="threshold_met">Threshold met</option></select> : <input required value={value} onChange={e => setConfig(c => ({ ...c, [key]: e.target.value }))} />}</label>)}
       {kind === 'ClosePool' && <p>Closure stops new deposits and proposals and enables member refunds. This proposal still requires a vote.</p>}
       <p>New proposals queue for voting starting next cycle. The contract controls approval and execution.</p>

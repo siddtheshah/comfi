@@ -7,9 +7,12 @@ import { toBase58 } from '../src/solana'
 import { creator, poolAddress, poolBytes } from '../test/fixtures/pool'
 
 async function showTestPool(page: Page, options: Parameters<typeof poolBytes>[0] = {}) {
+  const data = poolBytes(options)
+  data.writeUInt32LE(5001, 136)
+  data.writeUInt32LE(6000, 215)
   await page.route('**/__comfi/mock-wallet/pools', route => route.fulfill({ json: { pools: [{
     address: poolAddress,
-    data: poolBytes(options).toString('base64'),
+    data: data.toString('base64'),
     vaultBalanceAtomic: '100000000',
   }] } }))
 }
@@ -67,30 +70,34 @@ test('pool displays live metrics and contains no fabricated activity or actions'
   await expect(poolCard).toContainText('Locked · Cycle 9')
   await expect(poolCard).toContainText('5 proposals created')
   await poolCard.click()
-  await expect(page.getByRole('heading', { name: 'Financial accounting' })).toBeVisible()
-  await expect(page.getByText('2 affirmative votes')).toBeVisible()
-  await expect(page.getByText('$10.00', { exact: true })).toBeVisible()
-  await expect(page.getByText('$9,007,199,254.74', { exact: true })).toBeVisible()
   await expect(page.getByText('1 / 4 (25.00%)', { exact: true })).toBeVisible()
-  await expect(page.getByText('50.01%', { exact: true })).toBeVisible()
-  await expect(page.getByText('InviteVouched', { exact: true })).toBeVisible()
-  await expect(page.getByText('2 funded cycles', { exact: true })).toBeVisible()
   await expect(page.getByText('Auto-close after 1 more consecutive locked cycles.')).toBeVisible()
-  await expect(page.getByText('Activity history is not connected yet.')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Activity', exact: true })).toHaveCount(0)
+  await page.getByTestId('tab-rules').click()
+  const rules = page.getByRole('region', { name: 'Pool rules' })
+  await expect(rules.locator('.chain-spec').filter({ hasText: 'Voting threshold' })).toContainText('50.01%')
+  await expect(rules.getByText('$10.00', { exact: true })).toBeVisible()
+  await expect(rules.getByText('2 cycles funded in a row', { exact: true })).toBeVisible()
+  await page.getByTestId('tab-treasury').click()
+  const accounting = page.getByRole('region', { name: 'Financial accounting' })
+  await expect(accounting.getByText('$9,007,199,254.74', { exact: true })).toBeVisible()
   await expect(page.getByText(/Yasmine|Maya|Jordan|August contribution/)).toHaveCount(0)
   await expect(page.getByRole('button', { name: /View proposals|Request a payment|Add money/ })).toHaveCount(0)
-  await page.screenshot({ path: '/tmp/comfi-metrics-desktop.png', fullPage: true })
+  await page.screenshot({ path: test.info().outputPath('pool-metrics-desktop.png'), fullPage: true })
 })
 
 test('closing pool shows closure accounting and pending admission rules', async ({ page }) => {
-  await showTestPool(page, { closing: true, locked: false, pending: true, open: true })
+  await showTestPool(page, { closing: true, locked: false, pending: true })
   await page.goto('/')
   await page.getByTestId('pool-pool-0').click()
   await expect(page.getByText(/Pool closing. New deposits/)).toBeVisible()
-  await expect(page.getByText('Closure vault basis', { exact: true })).toBeVisible()
-  await expect(page.getByText('Pending voting maturation: 3 cycles')).toBeVisible()
-  await expect(page.getByText('Pending admission mode: Open')).toBeVisible()
   await expect(page.getByText(/Auto-close after/)).toHaveCount(0)
+  await page.getByTestId('tab-treasury').click()
+  await expect(page.getByText('Closure vault basis', { exact: true })).toBeVisible()
+  await page.getByTestId('tab-rules').click()
+  await expect(page.getByText('Pending: Open', { exact: true })).toBeVisible()
+  await expect(page.getByText('Pending: 3 cycles funded in a row')).toBeVisible()
+  await expect(page.getByText('Pending: 60.00%').first()).toBeVisible()
 })
 
 test('legacy pool metrics stay unavailable', async ({ page }) => {
@@ -326,7 +333,8 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
   await page.getByRole('button', { name: 'Connect Phantom', exact: true }).click()
   await page.getByRole('button', { name: 'Done', exact: true }).click()
   await page.getByTestId('pool-pool-0').click()
-  await page.getByTestId('invite-members-hero-btn').click()
+  await page.getByTestId('tab-invites').click()
+  await page.getByTestId('open-invite-modal-btn').click()
   await page.getByTestId('invitee-name-field').fill('Maya S.')
   await page.getByTestId('generate-invite-submit').click()
   const share = page.getByTestId('share-url-input')
@@ -334,7 +342,6 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
   const shareUrl = await share.inputValue()
   await expect(page.getByTestId('email-message-textarea')).toContainText('AdmitMember governance proposal')
   await page.getByTestId('invite-done-btn').click()
-  await page.getByTestId('tab-invites').click()
   const tracking = page.getByTestId('invite-tracking-card')
   await expect(tracking.getByText('Pending recipient')).toBeVisible()
   expect(broadcasts).toEqual([])
@@ -369,7 +376,7 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
   expect(broadcasts).toEqual(['create', 'execute'])
 })
 
-test('automation menu searches all published types and sends a signed proposal for the selection', async ({ page }) => {
+test('left-menu authoring publishes a manifest and the pool tab proposes published attachments', async ({ page }) => {
   test.setTimeout(60_000)
   const signer = Keypair.fromSeed(new Uint8Array(32).fill(7))
   const program = new PublicKey(programId)
@@ -394,6 +401,7 @@ test('automation menu searches all published types and sends a signed proposal f
       tag('account:AutomationManifest'), Buffer.from([1]), signer.publicKey.toBuffer(), ...fields,
     ])) }
   })
+  let publishingTransactions = 0
   let proposed = ''
   let proposalKey = ''
   let hideManifest = false
@@ -455,6 +463,18 @@ test('automation menu searches all published types and sends a signed proposal f
         expect(tx.verifySignatures()).toBe(true)
         expect(tx.instructions).toHaveLength(1)
         const [instruction] = tx.instructions
+        if (instruction.data.subarray(0, 8).equals(tag('global:publish_automation'))) {
+          expect(instruction.data[40]).toBe(1)
+          published.push({
+            pubkey: instruction.keys[1].pubkey.toBase58(),
+            account: account(Buffer.concat([
+              tag('account:AutomationManifest'), Buffer.from([1]), signer.publicKey.toBuffer(), instruction.data.subarray(41),
+            ])),
+          })
+          publishingTransactions++
+          result = toBase58(tx.signature!)
+          break
+        }
         expect(instruction.data.subarray(0, 8)).toEqual(tag('global:create_proposal'))
         expect(instruction.data[8]).toBe(6)
         proposalKey = instruction.keys[3].pubkey.toBase58()
@@ -472,9 +492,8 @@ test('automation menu searches all published types and sends a signed proposal f
   await page.getByRole('button', { name: 'Phantom', exact: true }).click()
   await page.getByRole('button', { name: 'Connect Phantom', exact: true }).click()
   await page.getByRole('button', { name: 'Done', exact: true }).click()
-  await page.getByTestId('pool-pool-0').click()
-  await page.getByTestId('tab-automations').click()
-  await page.getByRole('button', { name: 'Write or attach a draft' }).click()
+  await page.getByRole('navigation').getByRole('button', { name: 'Automations', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Write automations' })).toBeVisible()
   await page.getByLabel('Describe the automation').fill('Book one court every Tuesday.')
   await page.getByRole('button', { name: 'Write with AI' }).click()
   await expect(page.getByLabel('Manifest JSON')).toHaveValue(/AI court booking/)
@@ -482,12 +501,20 @@ test('automation menu searches all published types and sends a signed proposal f
   const sampleFile = { typeId: 'comfi/receipt-reward@1', title: 'Gift receipts', description: 'Review and reward receipts.', config: {
     category: 'Gifts', reviewInstructions: 'Review an itemized receipt.', rewardLamports: 100, minimumReceiptLamports: 1000,
   } }
-  await page.getByLabel('Attach a JSON manifest').setInputFiles({ name: 'manifest.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(sampleFile)) })
+  await page.getByLabel('Import a JSON manifest').setInputFiles({ name: 'manifest.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(sampleFile)) })
   await expect(page.getByLabel('Manifest JSON')).toHaveValue(/Gift receipts/)
   await expect(page.locator('.automation-deployer').getByText('Receipt reward', { exact: true })).toBeVisible()
   await expect(page.getByText(/Configures a fixed reward for approved receipts/)).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Propose draft attachment' })).toBeEnabled()
-  await page.getByRole('button', { name: 'Published automations' }).click()
+  await page.getByRole('button', { name: 'Publish to catalog' }).click()
+  await expect(page.getByText(/Published automation at/)).toBeVisible()
+  expect(publishingTransactions).toBe(1)
+  expect(proposed).toBe('')
+  await page.getByRole('navigation').getByRole('button', { name: 'My pools' }).click()
+  await page.getByTestId('pool-pool-0').click()
+  await page.getByTestId('tab-automations').click()
+  await expect(page.getByLabel('Manifest JSON')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Publish to catalog' })).toHaveCount(0)
+  await expect(page.getByLabel('Choose an automation').getByRole('option', { name: /Gift receipts/ })).toHaveCount(1)
   await page.getByLabel('Choose an automation').selectOption(published[0].pubkey)
   await expect(page.getByRole('heading', { name: 'Deployer details' })).toBeVisible()
   await expect(page.getByText('Weekly booking', { exact: true })).toBeVisible()
@@ -505,7 +532,7 @@ test('automation menu searches all published types and sends a signed proposal f
   await page.getByLabel('Choose an automation').selectOption(published[1].pubkey)
   await expect(page.getByText('Studio access', { exact: true })).toBeVisible()
   await expect(page.getByText('Deployer metadata is unavailable for this type.')).toBeVisible()
-  await page.screenshot({ path: '/tmp/comfi-automation-catalog.png', fullPage: true })
+  await page.screenshot({ path: test.info().outputPath('automation-catalog.png'), fullPage: true })
   await page.getByRole('button', { name: 'Propose attachment' }).click()
   await expect(page.getByText(/Automation attachment proposal submitted/)).toBeVisible()
   expect(proposed).toBe(published[1].pubkey)

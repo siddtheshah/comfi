@@ -293,6 +293,12 @@ export function formatUsdc(atomic: bigint): string {
   return `$${(cents / 100n).toLocaleString('en-US')}.${(cents % 100n).toString().padStart(2, '0')}`
 }
 
+export function formatExactUsdc(atomic: bigint): string {
+  const whole = (atomic / 1_000_000n).toLocaleString('en-US')
+  const fraction = (atomic % 1_000_000n).toString().padStart(6, '0').replace(/0+$/, '').padEnd(2, '0')
+  return `$${whole}.${fraction}`
+}
+
 export async function fetchVaultBalance(rpcUrl: string, vaultPubkey: string): Promise<string> {
   return formatUsdc(await fetchVaultBalanceAtomic(rpcUrl, vaultPubkey))
 }

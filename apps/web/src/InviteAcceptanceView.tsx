@@ -1,3 +1,4 @@
+import { CopyAddress } from './CopyAddress'
 import { FC, FormEvent, useEffect, useState } from 'react'
 import type { InvitationPayload } from './invitation-types'
 import { decodeInvitationPayload, submitRecipientWallet } from './invitation-engine'
@@ -175,7 +176,7 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
                   <div>
                     <h3>You are invited to join {decodedPayload.poolName}</h3>
                     <p>
-                      Invited by <b>{decodedPayload.inviterName ?? `${decodedPayload.inviterAddress.slice(0, 6)}…${decodedPayload.inviterAddress.slice(-6)}`}</b>
+                      Invited by <b>{decodedPayload.inviterName ?? <CopyAddress address={decodedPayload.inviterAddress} label="inviter address" short={6} />}</b>
                     </p>
                   </div>
                 </div>
@@ -183,9 +184,7 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
                 <div className="invite-details-card">
                   <div className="detail-item">
                     <small>Pool Address</small>
-                    <code className="pda-code" title={decodedPayload.poolAddress}>
-                      {decodedPayload.poolAddress.slice(0, 8)}…{decodedPayload.poolAddress.slice(-8)}
-                    </code>
+                    <span className="pda-code"><CopyAddress address={decodedPayload.poolAddress} label="pool address" short={8} /></span>
                   </div>
                   <div className="detail-item">
                     <small>Admission Mode</small>
@@ -222,7 +221,7 @@ export const InviteAcceptanceView: FC<InviteAcceptanceViewProps> = ({
                   {!connectedWalletAddress && <button type="button" className="outline-small" onClick={onConnectWallet}>Connect wallet</button>}
                   {connectedWalletAddress && (
                     <div className="connected-wallet-pill">
-                      <span>Connected Wallet: <b>{connectedWalletAddress.slice(0, 6)}…{connectedWalletAddress.slice(-6)}</b></span>
+                      <span>Connected Wallet: <CopyAddress address={connectedWalletAddress} label="accepting wallet address" short={6} /></span>
                       <button
                         type="button"
                         className="use-wallet-btn"

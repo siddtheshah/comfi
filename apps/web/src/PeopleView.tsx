@@ -1,3 +1,4 @@
+import { CopyAddress } from './CopyAddress'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Connection } from '@solana/web3.js'
 import { useWallet } from './wallet'
@@ -12,7 +13,6 @@ import {
   type VotingMember,
 } from './governance'
 
-const short = (val: string) => (val && val.length > 10 ? `${val.slice(0, 4)}…${val.slice(-4)}` : val)
 
 function FundingForm({ joining, minimum, obligation, disabled, onSubmit }: {
   joining?: boolean
@@ -46,13 +46,11 @@ export function PeopleView({
   poolAddress,
   pool,
   walletAddress,
-  onInvite,
   onRefreshPools,
 }: {
   poolAddress: string
   pool: PoolItem
   walletAddress?: string
-  onInvite?: () => void
   onRefreshPools?: () => void
 }) {
   const wallet = useWallet()
@@ -77,7 +75,6 @@ export function PeopleView({
   const [subTab, setSubTab] = useState<'directory' | 'lineage' | 'actions' | 'audit'>('directory')
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState<string>('all')
-  const [copiedAddress, setCopiedAddress] = useState<string | null>(null)
   const [confirmLeave, setConfirmLeave] = useState(false)
 
   useEffect(() => {
@@ -136,21 +133,6 @@ export function PeopleView({
   const admissionOpen = snapshot?.pool.metrics?.admissionMode === 'Open'
   const metrics = snapshot?.pool.metrics
   const fundingUnavailable = snapshot && fundingPoolBlocker(snapshot, own ? 'deposit' : 'join')
-
-  const copyToClipboard = async (text: string) => {
-    if (typeof navigator === 'undefined' || !navigator.clipboard) {
-      setActionError('Clipboard is not supported in this environment.')
-      return
-    }
-    try {
-      await navigator.clipboard.writeText(text)
-      setCopiedAddress(text)
-      setTimeout(() => setCopiedAddress(null), 2000)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setActionError(`Failed to copy address to clipboard: ${msg}`)
-    }
-  }
 
   const transact = async (
     operation:
@@ -217,19 +199,11 @@ export function PeopleView({
       <div className="section-head">
         <div>
           <h2>Community Members</h2>
-          <p>
-            {members.length} member{members.length === 1 ? '' : 's'} enrolled ·{' '}
-            {pool.cap - pool.slots} of {pool.cap} capacity filled
-          </p>
+          <p>{members.length} member{members.length === 1 ? '' : 's'} enrolled</p>
         </div>
         <div style={{ display: 'flex', gap: '8px' }}>
           {admissionOpen && !fundingUnavailable && canSign && !own && subTab !== 'actions' && (
             <button className="primary" onClick={() => setSubTab('actions')}>Join Pool</button>
-          )}
-          {onInvite && (
-            <button className="primary" data-testid="people-invite-btn" onClick={onInvite}>
-              ＋ Invite Member
-            </button>
           )}
           <button
             className="refresh-btn"
@@ -268,7 +242,6 @@ export function PeopleView({
         <div className="people-stat-card">
           <small>Matured Voters</small>
           <strong>{maturedCount}</strong>
-          <em>Streak meets {pool.chain.metrics?.votingMaturationCycles.toString() ?? '0'} cycles</em>
         </div>
         <div className="people-stat-card">
           <small>Paused Rollovers</small>
@@ -357,21 +330,10 @@ export function PeopleView({
                         </span>
                         <div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            <strong title={m.wallet}>
-                              {short(m.wallet)}
-                              {isYou && <span className="you-pill">You</span>}
-                            </strong>
-                            <button
-                              className="copy-tiny-btn"
-                              onClick={() => { void copyToClipboard(m.wallet) }}
-                              title="Copy wallet address"
-                            >
-                              {copiedAddress === m.wallet ? '✓' : '⧉'}
-                            </button>
+                            <strong><CopyAddress address={m.wallet} label="wallet address" short={4} /></strong>
+                            {isYou && <span className="you-pill">You</span>}
                           </div>
-                          <small className="pda-subtext" title={m.address}>
-                            PDA: {short(m.address)}
-                          </small>
+                          <small className="pda-subtext">PDA: <CopyAddress address={m.address} label="member account address" short={4} /></small>
                         </div>
                       </div>
                       <div className="member-badges">
@@ -431,7 +393,7 @@ export function PeopleView({
                     <div className="member-card-foot">
                       {m.vouchedBy ? (
                         <span>
-                          Vouched by <code title={m.vouchedBy}>{short(m.vouchedBy)}</code> (Depth {m.lineageDepth})
+                          Vouched by <CopyAddress address={m.vouchedBy} label="voucher address" short={4} /> (Depth {m.lineageDepth})
                         </span>
                       ) : (
                         <span>{m.wallet === pool.chain.creator ? 'Founding Member' : 'No voucher'} (Depth {m.lineageDepth})</span>
@@ -472,7 +434,7 @@ export function PeopleView({
                         <div key={root.address} className="lineage-card root-node">
                           <div className="lineage-card-top">
                             <span className="avatar you">{root.wallet.slice(0, 2).toUpperCase()}</span>
-                            <strong>{short(root.wallet)}</strong>
+                            <strong><CopyAddress address={root.wallet} label="founding member wallet address" short={4} /></strong>
                           </div>
                           <span className="role-tag">{root.role}</span>
                           <small>Vouched for {root.vouchedCount} invitee{root.vouchedCount === 1 ? '' : 's'}</small>
@@ -492,11 +454,11 @@ export function PeopleView({
                           <div key={invitee.address} className="lineage-card child-node">
                             <div className="lineage-card-top">
                               <span className="avatar">{invitee.wallet.slice(0, 2).toUpperCase()}</span>
-                              <strong>{short(invitee.wallet)}</strong>
+                              <strong><CopyAddress address={invitee.wallet} label="invitee wallet address" short={4} /></strong>
                             </div>
                             <span className="role-tag">{invitee.role}</span>
                             <div className="voucher-link">
-                              ↳ Vouched by <code>{short(invitee.vouchedBy ?? '')}</code>
+                              ↳ Vouched by {invitee.vouchedBy && <CopyAddress address={invitee.vouchedBy} label="voucher address" short={4} />}
                             </div>
                             <small>Depth: {invitee.lineageDepth} · Streak: {invitee.fundedCycleStreak.toString()} cycles</small>
                           </div>
@@ -716,7 +678,7 @@ export function PeopleView({
                     <span className={`tag proposal-${p.state.toLowerCase()}`}>{p.state}</span>
                   </div>
                   <p>
-                    Submitted by {proposerMember ? short(proposerMember.wallet) : short(p.proposer)} ·{' '}
+                    Submitted by <CopyAddress address={proposerMember?.wallet ?? p.proposer} label="proposer address" short={4} /> ·{' '}
                     {votesOnProposal.length} member vote{votesOnProposal.length === 1 ? '' : 's'} recorded
                   </p>
                   {votesOnProposal.length > 0 && (
@@ -724,8 +686,8 @@ export function PeopleView({
                       <small>Participating voters:</small>
                       <div className="voter-pills-row">
                         {votesOnProposal.map((v, i) => (
-                          <span key={i} className="voter-pill" title={v.voter}>
-                            ✓ {short(v.voter)}
+                          <span key={i} className="voter-pill">
+                            <CopyAddress address={v.voter} label="voter account address" short={4} />
                           </span>
                         ))}
                       </div>

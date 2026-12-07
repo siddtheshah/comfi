@@ -1,3 +1,4 @@
+import { CopyAddress, CopyAddressButton } from './CopyAddress'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Connection, PublicKey } from '@solana/web3.js'
 import { useWallet } from './wallet'
@@ -84,7 +85,8 @@ export function PoolAccountSetup({ onClose, onAccount, onCreated }: { onClose: (
         <fieldset disabled={busy || Boolean(pending)}>
           <label className="field-label">UserAccount<select aria-label="UserAccount" required value={user} onChange={event => setUser(event.target.value)}><option value="">Select an account</option>{users.map(address => <option key={address} value={address}>{address}</option>)}</select></label>
           <p className="field-hint">Your selected wallet signs, pays SOL fees and account rent, and funds the USDC deposit.</p>
-          <code className="pool-setup-address" data-testid="pool-setup-wallet">{wallet.publicKey}</code>
+          {user && <CopyAddressButton address={user} label="selected UserAccount address" />}
+          {wallet.publicKey && <p><code className="pool-setup-address" data-testid="pool-setup-wallet">{wallet.publicKey}</code> <CopyAddressButton address={wallet.publicKey} label="setup wallet address" /></p>}
           <div className="form-grid-2">
             {([['minimumDeposit', 'Minimum deposit (USDC)'], ['obligation', 'Contribution per cycle (USDC)'], ['initialDeposit', 'Your initial deposit (USDC)']] as const).map(([key, label]) => <label key={key} className="field-label">{label}<input required inputMode="decimal" value={params[key]} onChange={event => setParams({ ...params, [key]: event.target.value })} /></label>)}
             <label className="field-label">Member capacity<input required type="number" min="2" max="500" value={params.memberCap} onChange={event => setParams({ ...params, memberCap: Number(event.target.value) })} /></label>
@@ -94,7 +96,7 @@ export function PoolAccountSetup({ onClose, onAccount, onCreated }: { onClose: (
         </fieldset>
         <div className="form-note">Payment: <strong>{params.initialDeposit} USDC</strong> to the pool vault, plus a <strong>1 USDC</strong> enrollment fee to the deployment treasury. SOL fees and rent are additional.</div>
         <p className="field-hint">New pools use invite-vouched admission, a minimum quorum of 1 member, and no automatic closure. Pool permissions stay with this wallet; switching wallets requires an existing Member account for that wallet.</p>
-        {pending && <p className="field-hint">Expected pool: <code className="pool-setup-address">{pending.pool.toBase58()}</code>Check its state before starting another deployment.</p>}
+        {pending && <p className="field-hint">Expected pool: <CopyAddress address={pending.pool.toBase58()} label="expected pool address" />. Check its state before starting another deployment.</p>}
         {signature && <p className="pool-setup-address">Transaction: {signature}</p>}
         <div className="modal-actions-footer"><button type="button" className="ghost" disabled={busy} onClick={onClose}>Close</button><button className="primary" disabled={busy || !user} type="submit">{busy ? 'Verifying pool…' : pending ? 'Check deployment' : 'Approve and deploy pool'}</button></div>
       </form>}

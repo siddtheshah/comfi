@@ -1,3 +1,4 @@
+import { CopyAddress } from './CopyAddress'
 import { FC, FormEvent, useEffect, useMemo, useState } from 'react'
 import type { PoolItem } from './data'
 import { formatUsdc, quorumHealth } from './solana'
@@ -606,7 +607,7 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
                   <div className="copilot-insight-card">
                     <small>Active Pool</small>
                     <strong>{poolSnapshot.name}</strong>
-                    <span>Address: {poolSnapshot.address?.slice(0, 6)}…{poolSnapshot.address?.slice(-6)}</span>
+                    {poolSnapshot.address && <span>Address <CopyAddress address={poolSnapshot.address} label="pool address" short={6} /></span>}
                   </div>
 
                   <div className="copilot-insight-card">

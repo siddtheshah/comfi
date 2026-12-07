@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { CopyAddress, CopyAddressButton } from './CopyAddress'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { PoolItem } from './data'
 import { fetchOnChainPools, onChainPoolToPoolItem, poolFromAccount, formatUsdc, quorumHealth } from './solana'
 import { useWallet } from './wallet'
@@ -11,9 +12,10 @@ import { NetworkSwitcher } from './NetworkSwitcher'
 import { NETWORK_LABELS } from './network'
 import { CopilotPanel } from './CopilotPanel'
 import { GovernanceView } from './GovernanceView'
-import { AutomationPanel } from './AutomationPanel'
+import { AutomationAuthoring, AutomationPanel } from './AutomationPanel'
 import { PeopleView } from './PeopleView'
 import { TreasuryView } from './TreasuryView'
+import { PoolRules } from './PoolRules'
 import { CreatePoolModal } from './CreatePoolModal'
 import { InviteMembersModal } from './InviteMembersModal'
 import { InviteAcceptanceView } from './InviteAcceptanceView'
@@ -21,12 +23,19 @@ import { InviteTrackingCard } from './InviteTrackingCard'
 import { useInvitations } from './useInvitations'
 import type { CreatePoolModalParams, InvitationPayload } from './invitation-types'
 
-type View = 'overview' | 'pool' | 'account'
+type View = 'overview' | 'pool' | 'account' | 'automations'
+const viewLabels = { overview: 'Community pools', account: 'User account', automations: 'Automations' }
+const poolTabs = [
+  ['overview', 'Overview'], ['proposals', 'Proposals'], ['automations', 'Automations'],
+  ['people', 'People'], ['treasury', 'Treasury'], ['invites', 'Onboarding'], ['rules', 'Rules'],
+] as const
+type PoolTab = typeof poolTabs[number][0]
 const Icon = ({ children }: { children: string }) => <span className="icon" aria-hidden="true">{children}</span>
 
 export function App() {
   const wallet = useWallet()
   const [view, setView] = useState<View>('overview')
+  const [poolTab, setPoolTab] = useState<PoolTab>('overview')
   const poolSource = `${wallet.network}:${wallet.endpoint}:${wallet.programId}:${wallet.publicKey}`
   const activeSource = useRef(poolSource)
   activeSource.current = poolSource
@@ -37,7 +46,7 @@ export function App() {
   const [loadingPools, setLoadingPools] = useState(false)
   const [selected, setSelected] = useState<PoolItem | null>(null)
   const [menu, setMenu] = useState(false)
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState<ReactNode>('')
   const onboarding = useInvitations(setNotice)
   const [openInvitePool, setOpenInvitePool] = useState<InvitationPayload>()
   const [creatingPool, setCreatingPool] = useState(false)
@@ -157,7 +166,11 @@ export function App() {
       if (openInvitePool.genesisHash !== await new Connection(wallet.endpoint, 'confirmed').getGenesisHash()) {
         throw new Error('Connect to the invitation’s original Solana cluster to open the pool.')
       }
-      if (!disposed) { setSelected(match); setView('pool') }
+      if (!disposed) {
+        setSelected(match)
+        setPoolTab('overview')
+        setView('pool')
+      }
     }
     void open().catch(error => {
       if (!disposed) setNotice(error instanceof Error ? error.message : String(error))
@@ -168,7 +181,13 @@ export function App() {
   }, [openInvitePool, wallet.network, wallet.programId, wallet.endpoint, loadingPools, poolSnapshot.source, poolSource, onChainPools])
 
 
-  const goPool = (pool: PoolItem) => { setSelected(pool); setView('pool'); setMenu(false) }
+  const goPool = (pool: PoolItem, tab: PoolTab = 'overview') => {
+    setSelected(pool)
+    setPoolTab(tab)
+    setView('pool')
+    setMenu(false)
+    window.scrollTo(0, 0)
+  }
 
   const closeNotice = () => setNotice('')
 
@@ -197,7 +216,7 @@ export function App() {
       })
       const result = await response.json() as { pool?: string; error?: string }
       if (!response.ok || result.error || !result.pool) throw new Error(result.error ?? 'Localnet pool creation failed.')
-      setNotice(`Pool deployed on localnet: ${result.pool.slice(0, 4)}…${result.pool.slice(-4)}.`)
+      setNotice(<>Pool deployed on localnet: <CopyAddress address={result.pool} label="pool address" short={4} />.</>)
       setCreatePoolModalOpen(false)
       // Refresh on-chain pools and select the newly deployed pool
       await loadOnChainPools(result.pool)
@@ -216,7 +235,7 @@ export function App() {
       const response = await fetch('/__comfi/mock-wallet/initialize', { method: 'POST' })
       const result = await response.json() as { global?: string; error?: string }
       if (!response.ok || result.error || !result.global) throw new Error(result.error ?? 'Localnet initialization failed.')
-      setNotice(`Localnet deployer initialized: ${result.global.slice(0, 4)}…${result.global.slice(-4)}.`)
+      setNotice(<>Localnet deployer initialized: <CopyAddress address={result.global} label="deployer address" short={4} />.</>)
       await loadOnChainPools()
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Localnet initialization failed.')
@@ -238,6 +257,7 @@ export function App() {
       <nav>
         <button className={view === 'overview' ? 'nav-active' : ''} onClick={() => { setView('overview'); setMenu(false) }}><Icon>⌂</Icon>My pools</button>
         <button className={view === 'account' ? 'nav-active' : ''} onClick={() => { setView('account'); setMenu(false) }}><Icon>◎</Icon>User account</button>
+        <button className={view === 'automations' ? 'nav-active' : ''} onClick={() => { setView('automations'); setMenu(false) }}><Icon>⚙</Icon>Automations</button>
         <button data-testid="start-pool" disabled={creatingPool || initializing} onClick={() => { onStartPool(); setMenu(false) }}><Icon>＋</Icon>Start a pool</button>
         <button data-testid="side-copilot-btn" onClick={() => { setCopilotOpen(true); setMenu(false) }}><Icon>🤖</Icon>ComFi Copilot</button>
       </nav>
@@ -253,7 +273,7 @@ export function App() {
           </button>
         ))}
       </div>
-      <div className="sidebar-bottom"><span>{wallet.publicKey ? `${wallet.publicKey.slice(0, 4)}…${wallet.publicKey.slice(-4)}` : 'Wallet disconnected'}</span></div>
+      <div className="sidebar-bottom">{wallet.publicKey ? <CopyAddress address={wallet.publicKey} label="connected wallet address" short={4} /> : <span>Wallet disconnected</span>}</div>
     </aside>
     <main>
       <header className="topbar">
@@ -261,7 +281,7 @@ export function App() {
         <div className="crumb">
           {view !== 'pool' ? (
             <>
-              <span>{view === 'account' ? 'User account' : 'Community pools'}</span>
+              <span>{viewLabels[view]}</span>
               <strong>{NETWORK_LABELS[wallet.network]}</strong>
             </>
           ) : (
@@ -297,14 +317,17 @@ export function App() {
             ⚡ ComFi Wallet
           </button>
           {wallet.connected ? (
-            <button
-              className="wallet-status"
-              data-testid="wallet-status"
-              title={`Click to open ComFi Wallet Manager (${wallet.publicKey})`}
-              onClick={() => setWalletModalOpen(true)}
-            >
-              {wallet.walletLabel} · {wallet.publicKey?.slice(0, 4)}…{wallet.publicKey?.slice(-4)}
-            </button>
+            <div className="wallet-status-group">
+              <button
+                className="wallet-status"
+                data-testid="wallet-status"
+                title="Open ComFi Wallet Manager"
+                onClick={() => setWalletModalOpen(true)}
+              >
+                {wallet.walletLabel}{wallet.publicKey && ` · ${wallet.publicKey.slice(0, 4)}…${wallet.publicKey.slice(-4)}`}
+              </button>
+              {wallet.publicKey && <CopyAddressButton address={wallet.publicKey} label="active wallet address" />}
+            </div>
           ) : (
             <button
               className="primary"
@@ -335,7 +358,7 @@ export function App() {
               ? 'Phantom wallet connected'
               : wallet.walletMode === 'backpack'
                 ? 'Backpack wallet connected'
-                : 'ComFi In-Browser wallet connected'} · {wallet.endpoint}
+                : 'ComFi In-Browser wallet connected'} · <CopyAddress address={wallet.endpoint} label="RPC URL" />
         </div>
       )}
       <WalletModal isOpen={walletModalOpen} onClose={() => setWalletModalOpen(false)} />
@@ -352,7 +375,7 @@ export function App() {
       {accountPoolOpen && <PoolAccountSetup key={`${poolSource}:${wallet.walletMode}`} onClose={() => setAccountPoolOpen(false)} onAccount={() => { setAccountPoolOpen(false); setView('account') }} onCreated={address => {
         setAccountPoolOpen(false)
         setView('overview')
-        setNotice(`Pool deployed and membership verified: ${address.slice(0, 4)}…${address.slice(-4)}.`)
+        setNotice(<>Pool deployed and membership verified: <CopyAddress address={address} label="pool address" short={4} />.</>)
         void loadOnChainPools(address).catch(error => setPoolError(error instanceof Error ? error.message : String(error)))
       }} />}
       <CreatePoolModal
@@ -388,8 +411,9 @@ export function App() {
         }}
       />
       {poolError && <div className="pool-error" role="alert">Could not load pools on {NETWORK_LABELS[wallet.network]}: {poolError}</div>}
-      {notice && <div className="toast" role="status">{notice}<button onClick={closeNotice}>×</button></div>}
+      {notice && <div className="toast" role="status"><span>{notice}</span><button aria-label="Dismiss notice" onClick={closeNotice}>×</button></div>}
       {view === 'account' && <UserAccountPanel key={`${wallet.network}:${wallet.endpoint}:${wallet.walletMode}:${wallet.publicKey}`} />}
+      {view === 'automations' && <AutomationAuthoring key={`${poolSource}:${wallet.walletMode}`} />}
       {view === 'overview' && (
         <Overview
           networkName={NETWORK_LABELS[wallet.network]}
@@ -407,6 +431,9 @@ export function App() {
       )}
       {view === 'pool' && selected && (
         <Pool
+          key={selected.chain.address}
+          activeTab={poolTab}
+          setActiveTab={setPoolTab}
           networkName={NETWORK_LABELS[wallet.network]}
           pool={selected}
           walletAddress={wallet.publicKey}
@@ -439,7 +466,7 @@ function Overview({
   onChainCount: number
   onRefresh: () => void
   loadingPools: boolean
-  onSelect: (pool: PoolItem) => void
+  onSelect: (pool: PoolItem, tab?: PoolTab) => void
   onInitialize: () => void
   onStart: () => void
   onOpenCreateModal?: () => void
@@ -512,35 +539,43 @@ function Overview({
     {pools.length === 0 && <p data-testid="pool-empty-state">{loadingPools ? 'Loading pools…' : `No pools found on ${networkName}. Start a pool or switch networks to find one.`}</p>}
     <div className="pool-grid">
       {pools.map(pool => (
-        <button className="pool-card" data-testid={`pool-${pool.id}`} key={pool.id} onClick={() => onSelect(pool)}>
-          <div className="pool-card-top">
-            <b className={`pool-glyph large ${pool.accent}`}>{pool.icon}</b>
-            <div style={{ display: 'flex', gap: '6px' }}>
-              {pool.onChain && <span className="tag onchain">On-chain</span>}
-              <span className={`tag ${pool.status === 'Contribution due' ? 'warning' : ''}`}>{pool.status}</span>
+        <article className="pool-card" key={pool.id} aria-label={pool.name}>
+          <button className="pool-card-main" data-testid={`pool-${pool.id}`} onClick={() => onSelect(pool)}>
+            <div className="pool-card-top">
+              <b className={`pool-glyph large ${pool.accent}`}>{pool.icon}</b>
+              <div style={{ display: 'flex', gap: '6px' }}>
+                {pool.onChain && <span className="tag onchain">On-chain</span>}
+                <span className={`tag ${pool.status === 'Contribution due' ? 'warning' : ''}`}>{pool.status}</span>
+              </div>
             </div>
-          </div>
-          <h3>{pool.name}</h3>
-          <p>{pool.role} · {pool.funds} members</p>
-          {pool.address && <span className="pda-pill" title={pool.address}>PDA: {pool.address.slice(0, 4)}…{pool.address.slice(-4)}</span>}
-          <div className="money">
-            <div>
-              <small>Pool balance</small>
-              <strong>{pool.balance}</strong>
+            <h3>{pool.name}</h3>
+            <p>{pool.role} · {pool.funds} members</p>
+            <div className="money">
+              <div>
+                <small>Pool balance</small>
+                <strong>{pool.balance}</strong>
+              </div>
+              <span>→</span>
             </div>
-            <span>→</span>
+            <div className="card-foot">
+              <span>Cycle renewal <b>{pool.nextDate}</b></span>
+              <span>{pool.proposals} proposals created</span>
+            </div>
+          </button>
+          {pool.address && <div className="pool-card-address"><span className="pda-pill">PDA: <CopyAddress address={pool.address} label="pool address" short={4} /></span></div>}
+          <div className="pool-card-shortcuts">
+            <button className="text-button" onClick={() => onSelect(pool, 'proposals')}>Proposals <span aria-hidden="true">→</span></button>
+            <button className="text-button" onClick={() => onSelect(pool, 'people')}>People <span aria-hidden="true">→</span></button>
           </div>
-          <div className="card-foot">
-            <span>Cycle renewal <b>{pool.nextDate}</b></span>
-            <span>{pool.proposals} proposals created</span>
-          </div>
-        </button>
+        </article>
       ))}
     </div>
   </section>
 }
 
 function Pool({
+  activeTab,
+  setActiveTab,
   networkName,
   pool,
   walletAddress,
@@ -548,6 +583,8 @@ function Pool({
   onboarding,
   onRefreshPools,
 }: {
+  activeTab: PoolTab
+  setActiveTab: (tab: PoolTab) => void
   networkName: string
   pool: PoolItem
   walletAddress?: string
@@ -555,234 +592,92 @@ function Pool({
   onboarding: ReturnType<typeof useInvitations>
   onRefreshPools?: () => void
 }) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'proposals' | 'automations' | 'people' | 'treasury' | 'invites' | 'activity' | 'rules'>('overview')
   const wallet = useWallet()
 
   return <section className="page pool-page">
-    <div className="pool-title">
-      <b className={`pool-glyph hero-glyph ${pool.accent}`}>{pool.icon}</b>
-      <div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <span className="eyebrow">YOUR POOL</span>
+    <header className="pool-header">
+      <div className="pool-title">
+        <b className={`pool-glyph hero-glyph ${pool.accent}`}>{pool.icon}</b>
+        <div>
           {pool.onChain && <span className="tag onchain">On-chain ({networkName})</span>}
+          <h1>{pool.name}</h1>
+          <p>Cycle {pool.chain.currentCycle.toString()} · {pool.funds} members</p>
+          {pool.address && <span className="pda-pill">PDA: <CopyAddress address={pool.address} label="pool address" short={6} /></span>}
         </div>
-        <h1>{pool.name}</h1>
-        <p>Cycle {pool.chain.currentCycle.toString()} · {pool.funds} members</p>
-        {pool.address && <span className="pda-pill" title={pool.address}>PDA: {pool.address}</span>}
       </div>
-    </div>
-
-    <div className="balance-panel">
-      <div>
+      <div className="balance-panel">
         <p>Vault balance (USDC)</p>
         <strong>{pool.balance}</strong>
-        {pool.vault ? <span className="vault-note">Vault: {pool.vault.slice(0, 6)}…{pool.vault.slice(-6)}</span> : <span>Updated a few moments ago</span>}
       </div>
-      <div className="balance-actions">
-        {onInvite && <button className="outline" data-testid="invite-members-hero-btn" onClick={onInvite}>＋ Invite Members</button>}
-      </div>
-    </div>
+    </header>
 
-    <div className="tabs">
-      <button className={activeTab === 'overview' ? 'tab-active' : ''} data-testid="tab-overview" onClick={() => setActiveTab('overview')}>Overview</button>
-      <button className={activeTab === 'proposals' ? 'tab-active' : ''} data-testid="tab-proposals" onClick={() => setActiveTab('proposals')}>Proposals <i>{pool.proposals}</i></button>
-      <button className={activeTab === 'automations' ? 'tab-active' : ''} data-testid="tab-automations" onClick={() => setActiveTab('automations')}>Automations</button>
-      <button className={activeTab === 'people' ? 'tab-active' : ''} data-testid="tab-people" onClick={() => setActiveTab('people')}>People <i>{pool.funds.split(' ')[0]}</i></button>
-      <button className={activeTab === 'treasury' ? 'tab-active' : ''} data-testid="tab-treasury" onClick={() => setActiveTab('treasury')}>Treasury</button>
-      <button className={activeTab === 'invites' ? 'tab-active' : ''} data-testid="tab-invites" onClick={() => setActiveTab('invites')}>Invitations & Onboarding</button>
-      <button className={activeTab === 'activity' ? 'tab-active' : ''} data-testid="tab-activity" onClick={() => setActiveTab('activity')}>Activity</button>
-      <button className={activeTab === 'rules' ? 'tab-active' : ''} data-testid="tab-rules" onClick={() => setActiveTab('rules')}>Rules</button>
+    <div className="tabs" role="group" aria-label="Pool sections">
+      {poolTabs.map(([tab, label]) => (
+        <button
+          key={tab}
+          className={activeTab === tab ? 'tab-active' : ''}
+          aria-pressed={activeTab === tab}
+          data-testid={`tab-${tab}`}
+          onClick={() => setActiveTab(tab)}
+        >{label}</button>
+      ))}
     </div>
 
     <div className="pool-content">
-      <div>
-        {activeTab === 'overview' && (
-          <>
-            {pool.onChain && (
-              <div style={{ marginBottom: '24px' }}>
-                <div className="section-head compact">
-                  <div>
-                    <h2>On-chain parameters</h2>
-                    <p>Enforced autonomously by Anchor smart contract</p>
-                  </div>
-                </div>
-                <div className="pool-chain-grid">
-                  <div className="chain-spec">
-                    <small>Minimum Deposit</small>
-                    <strong>{pool.minimumDeposit ?? 'Unavailable'}</strong>
-                  </div>
-                  <div className="chain-spec">
-                    <small>Voting Threshold</small>
-                    <strong>{pool.voteThreshold} affirmative votes</strong>
-                  </div>
-                  <div className="chain-spec">
-                    <small>Admission Mode</small>
-                    <strong>{pool.admissionMode === 'InviteVouched' ? 'Invite & Vouched' : 'Open'}</strong>
-                  </div>
-                  <div className="chain-spec">
-                    <small>Cycle Duration</small>
-                    <strong>{pool.cycleDurationSeconds ? `${Math.round(pool.cycleDurationSeconds / 86400)} days` : '30 days'}</strong>
-                  </div>
-                  <div className="chain-spec">
-                    <small>Creator & Admin</small>
-                    <strong title={pool.creator}>{pool.creator ? `${pool.creator.slice(0, 6)}…${pool.creator.slice(-6)}` : 'Deployer'}</strong>
-                  </div>
-                  <div className="chain-spec">
-                    <small>Capacity Limit</small>
-                    <strong>{pool.cap} members ({pool.slots} slots open)</strong>
-                  </div>
-                </div>
-              </div>
-            )}
+      {activeTab === 'overview' && <PoolHealth pool={pool} />}
 
-            <PoolMetricsView pool={pool} />
+      {activeTab === 'proposals' && <GovernanceView key={pool.address} address={pool.chain.address} />}
 
-            <InviteTrackingCard
-              poolAddress={pool.address ?? ''}
-              onboarding={onboarding}
-              onOpenInviteModal={onInvite}
-            />
+      {activeTab === 'automations' && (
+        <AutomationPanel
+          key={JSON.stringify([wallet.endpoint, wallet.programId, wallet.walletMode, wallet.publicKey, pool.chain.address])}
+          pool={pool.chain.address}
+          canPropose={Boolean(pool.chain.metrics)}
+          onViewProposals={() => setActiveTab('proposals')}
+        />
+      )}
 
-            <div className="section-head compact"><h2>Activity</h2></div>
-            <p>Activity history is not connected yet.</p>
-          </>
-        )}
+      {activeTab === 'people' && (
+        <PeopleView
+          poolAddress={pool.chain.address}
+          pool={pool}
+          walletAddress={walletAddress}
+          onRefreshPools={onRefreshPools}
+        />
+      )}
 
-        {activeTab === 'proposals' && (
-          pool.chain?.address ? (
-            <GovernanceView key={pool.address} address={pool.chain.address} />
-          ) : (
-            <p>Governance is unavailable for this pool layout.</p>
-          )
-        )}
+      {activeTab === 'treasury' && <TreasuryView pool={pool.chain} />}
 
-        {activeTab === 'automations' && (
-          <AutomationPanel
-            key={JSON.stringify([wallet.endpoint, wallet.programId, wallet.walletMode, wallet.publicKey, pool.chain.address])}
-            pool={pool.chain.address}
-            canPropose={Boolean(pool.chain.metrics)}
-            onViewProposals={() => setActiveTab('proposals')}
-          />
-        )}
+      {activeTab === 'invites' && (
+        <InviteTrackingCard
+          poolAddress={pool.chain.address}
+          onboarding={onboarding}
+          onOpenInviteModal={onInvite}
+        />
+      )}
 
-        {activeTab === 'people' && (
-          <PeopleView
-            poolAddress={pool.address ?? ''}
-            pool={pool}
-            walletAddress={walletAddress}
-            onInvite={onInvite}
-            onRefreshPools={onRefreshPools}
-          />
-        )}
-
-        {activeTab === 'treasury' && <TreasuryView address={pool.chain.address} />}
-
-        {activeTab === 'invites' && (
-          <InviteTrackingCard
-            poolAddress={pool.address ?? ''}
-            onboarding={onboarding}
-            onOpenInviteModal={onInvite}
-          />
-        )}
-
-        {activeTab === 'activity' && (
-          <div>
-            <div className="section-head compact">
-              <div>
-                <h2>Activity</h2>
-                <p>On-chain event logs and pool timeline</p>
-              </div>
-            </div>
-            <p>Activity history is not connected yet.</p>
-          </div>
-        )}
-
-        {activeTab === 'rules' && (
-          <div>
-            <div className="section-head compact">
-              <div>
-                <h2>Rules & Contract Architecture</h2>
-                <p>Anchor parameters and mathematical enforcement guarantees</p>
-              </div>
-            </div>
-            <PoolMetricsView pool={pool} />
-          </div>
-        )}
-      </div>
-
-      <div className="right-rail">
-        <div className="action-card">
-          <span className="eyebrow">COMMUNITY DECISIONS</span>
-          <h3>Have a say in<br />what’s next.</h3>
-          <p>{pool.proposals} proposals have been created. Review lifecycle status, vote, and execute proposals in the governance view.</p>
-          <button className="dark-button" data-testid="explore-proposals-rail-btn" onClick={() => setActiveTab('proposals')}>
-            Explore proposals →
-          </button>
-        </div>
-        <div className="members-card">
-          <div className="section-head compact">
-            <h3>People</h3>
-          </div>
-          <p>{pool.cap - pool.slots} of {pool.cap} places filled · <b>{pool.slots} open places left</b></p>
-          <button className="dark-button" data-testid="open-people-rail-btn" style={{ marginTop: '12px' }} onClick={() => setActiveTab('people')}>
-            Open member directory →
-          </button>
-        </div>
-      </div>
+      {activeTab === 'rules' && <PoolRules pool={pool.chain} />}
     </div>
   </section>
 }
 
-function PoolMetricsView({ pool }: { pool: PoolItem }) {
-  const metrics = pool.chain.metrics
-  if (!metrics) return <p role="status">This pool uses a legacy account layout. Accounting, quorum, and admission metrics are unavailable.</p>
-  const health = quorumHealth(metrics, pool.chain.memberCount)
-  const spec = (label: string, value: string) => <div className="chain-spec" key={label}><small>{label}</small><strong>{value}</strong></div>
-  return <div className="pool-metrics">
+function PoolHealth({ pool }: { pool: PoolItem }) {
+  const { metrics, memberCount } = pool.chain
+  if (!metrics) return <p role="status">This pool uses a legacy account layout. Pool health is unavailable.</p>
+  const health = quorumHealth(metrics, memberCount)
+
+  return <section className="pool-metrics" aria-labelledby="pool-health-heading">
+    <div className="section-head compact"><h2 id="pool-health-heading">Quorum health</h2></div>
     {metrics.isClosing && <p className="pool-warning" role="status">Pool closing. New deposits and proposals are disabled by the contract.</p>}
-    {metrics.isLocked && <p className="pool-warning" role="status">Pool locked: quorum was not met at cycle evaluation. Spending and governance actions are restricted.</p>}
-    {!metrics.isClosing && !metrics.isLocked && !health.satisfied && <p className="pool-warning" role="status">Funded participation is below the configured quorum. The next cycle evaluation may lock the pool.</p>}
+    {!metrics.isClosing && metrics.isLocked && <p className="pool-warning" role="status">Pool locked. Quorum was missed at cycle evaluation, so spending and governance actions are restricted.</p>}
+    {!metrics.isClosing && !metrics.isLocked && !health.satisfied && <p className="pool-warning" role="status">Funded participation is below quorum. The next cycle evaluation may lock the pool.</p>}
     {!metrics.isClosing && metrics.isLocked && health.cyclesUntilAutoClose !== null && <p className="pool-warning" role="status">Auto-close after {health.cyclesUntilAutoClose.toString()} more consecutive locked cycles.</p>}
-    {metrics.rolloverCursor && <p role="status">Cycle rollover is in progress. Member counts may change as rollover completes.</p>}
-    <h2>Financial accounting</h2>
+    {metrics.rolloverCursor && <p role="status">Cycle rollover is in progress.</p>}
     <div className="pool-chain-grid">
-      {spec('Vault balance', pool.balance)}
-      {spec('Total conferred capital', formatUsdc(metrics.totalConferredCapital))}
-      {spec('Non-conferred capital / surplus', formatUsdc(metrics.totalNonConferredCapital))}
-      {spec('Escrowed surplus', formatUsdc(metrics.totalEscrowedSurplus))}
-      {spec('Settled capital', formatUsdc(metrics.totalSettledCapital))}
-      {spec('Member obligation per cycle', formatUsdc(pool.chain.memberObligationAmountAtomic))}
+      <div className="chain-spec"><small>Funded participation</small><strong>{metrics.fundedMemberCount} / {memberCount} ({(health.participationBps / 100).toFixed(2)}%)</strong></div>
+      <div className="chain-spec"><small>Current quorum</small><strong>{health.satisfied ? 'Satisfied' : 'Below minimum'}</strong></div>
+      <div className="chain-spec"><small>Lock status</small><strong>{metrics.isLocked ? 'Locked' : 'Unlocked'}</strong></div>
+      <div className="chain-spec"><small>Consecutive locked cycles</small><strong>{metrics.lockedConsecutiveCycles.toString()}</strong></div>
     </div>
-    <p>Non-conferred capital includes refundable surplus and unfunded deposits. Conferred capital tracks pool-owned funds. The vault also holds refundable member capital.</p>
-    {metrics.hasSnapshottedClosure && <div className="pool-chain-grid">
-      {spec('Closure vault basis', formatUsdc(metrics.closingVaultBasis))}
-      {spec('Closure non-conferred basis', formatUsdc(metrics.closingNonConferredBasis))}
-      {spec('Closure conferred capital', formatUsdc(metrics.closingConferredPoolCapital))}
-    </div>}
-    <h2>Quorum health</h2>
-    <div className="pool-chain-grid">
-      {spec('Funded participation', `${metrics.fundedMemberCount} / ${pool.chain.memberCount} (${(health.participationBps / 100).toFixed(2)}%)`)}
-      {spec('Matured voting members', metrics.votingMemberCount.toString())}
-      {spec('Minimum funded members', metrics.minQuorumMembers.toString())}
-      {spec('Minimum participation', `${(metrics.minQuorumBps / 100).toFixed(2)}%`)}
-      {spec('Current quorum', health.satisfied ? 'Satisfied' : 'Below minimum')}
-      {spec('Lock status', metrics.isLocked ? 'Locked' : 'Unlocked')}
-      {spec('Consecutive locked cycles', metrics.lockedConsecutiveCycles.toString())}
-      {spec('Auto-close threshold', metrics.autoCloseCyclesThreshold === 0n ? 'Disabled' : `${metrics.autoCloseCyclesThreshold} cycles`)}
-    </div>
-    <h2>Admission & voting rules</h2>
-    <div className="pool-chain-grid">
-      {spec('Admission mode', metrics.admissionMode)}
-      {spec('Voting maturation', `${metrics.votingMaturationCycles} funded cycles`)}
-      {spec('Proposal execution delay', `${metrics.proposalExecutionDelayCycles} cycles`)}
-      {spec('Cycle duration', `${pool.chain.cycleDurationSeconds} seconds`)}
-      {spec('Voting period', `${pool.chain.votingPeriodSeconds} seconds`)}
-      {spec('Execution timelock', `${pool.chain.timelockSeconds} seconds`)}
-    </div>
-    <p>{metrics.admissionMode === 'InviteVouched' ? 'Admission requires a vouched invitation and governance approval.' : 'Members can join through open admission.'} Voting maturation uses consecutive funded cycles.</p>
-    {pool.chain.hasPendingConfig && <p role="status">Configuration changes are pending. The values above are the active rules.</p>}
-    {metrics.pendingAdmissionMode !== null && <p>Pending admission mode: {metrics.pendingAdmissionMode}</p>}
-    {metrics.pendingVotingMaturationCycles !== null && <p>Pending voting maturation: {metrics.pendingVotingMaturationCycles.toString()} cycles</p>}
-    {metrics.pendingProposalExecutionDelayCycles !== null && <p>Pending execution delay: {metrics.pendingProposalExecutionDelayCycles.toString()} cycles</p>}
-  </div>
+  </section>
 }

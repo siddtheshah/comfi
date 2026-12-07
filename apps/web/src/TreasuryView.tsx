@@ -1,21 +1,18 @@
+import { CopyAddress } from './CopyAddress'
 import { useEffect, useState } from 'react'
 import { Connection } from '@solana/web3.js'
 import { fetchTreasury, type TreasurySnapshot, type VotingMember, type Withdrawal } from './governance'
+import { formatExactUsdc as usdc, formatUsdc, type OnChainPool } from './solana'
 import { useWallet } from './wallet'
 import './treasury.css'
 
 // The program keeps one trillion index units per atomic USDC unit.
 const BENEFIT_SCALE = 1_000_000_000_000n
 
-function usdc(amount: bigint) {
-  const whole = (amount / 1_000_000n).toLocaleString('en-US')
-  const fraction = (amount % 1_000_000n).toString().padStart(6, '0').replace(/0+$/, '').padEnd(2, '0')
-  return `$${whole}.${fraction}`
-}
-
 type TreasuryLoad = { source: string } & ({ snapshot: TreasurySnapshot } | { error: string })
 
-export function TreasuryView({ address }: { address: string }) {
+export function TreasuryView({ pool }: { pool: OnChainPool }) {
+  const { address } = pool
   const { endpoint, programId, network } = useWallet()
   const source = `${network}:${endpoint}:${programId}:${address}`
   const [loaded, setLoaded] = useState<TreasuryLoad>()
@@ -48,17 +45,43 @@ export function TreasuryView({ address }: { address: string }) {
   }, [address, attempt, endpoint, programId, source])
 
   const current = loaded?.source === source ? loaded : undefined
+  const snapshot = current && 'snapshot' in current ? current.snapshot : undefined
 
   return <section className="treasury-view" aria-labelledby="treasury-heading">
     <div className="section-head compact">
       <div><h2 id="treasury-heading">Spends & treasury</h2><p>Confirmed on-chain amounts in USDC</p></div>
     </div>
+    <FinancialAccounting pool={snapshot?.pool ?? pool} />
     {!current && <p role="status">Loading treasury…</p>}
     {current && 'error' in current && <div className="pool-error" role="alert">
       <p>Unable to load treasury. {current.error}</p>
       <button className="dark-button" onClick={() => { setLoaded(undefined); setAttempt(value => value + 1) }}>Retry</button>
     </div>}
-    {current && 'snapshot' in current && <TreasuryDetails snapshot={current.snapshot} />}
+    {snapshot && <TreasuryDetails snapshot={snapshot} />}
+  </section>
+}
+
+function FinancialAccounting({ pool }: { pool: Pick<OnChainPool, 'metrics' | 'vault'> }) {
+  const { metrics } = pool
+  const spec = (label: string, value: bigint) => <div className="chain-spec"><small>{label}</small><strong>{formatUsdc(value)}</strong></div>
+
+  return <section aria-labelledby="treasury-accounting">
+    <h3 id="treasury-accounting">Financial accounting</h3>
+    <p className="vault-address">Vault account <CopyAddress address={pool.vault} label="vault address" /></p>
+    {!metrics ? <p role="status">Accounting details are unavailable in this legacy pool layout.</p> : <>
+      <div className="pool-chain-grid">
+        {spec('Total conferred capital', metrics.totalConferredCapital)}
+        {spec('Non-conferred capital / surplus', metrics.totalNonConferredCapital)}
+        {spec('Escrowed surplus', metrics.totalEscrowedSurplus)}
+        {spec('Settled capital', metrics.totalSettledCapital)}
+      </div>
+      <p className="accounting-note">Conferred capital tracks pool-owned funds. Non-conferred capital includes refundable surplus and unfunded deposits.</p>
+      {metrics.hasSnapshottedClosure && <div className="pool-chain-grid">
+        {spec('Closure vault basis', metrics.closingVaultBasis)}
+        {spec('Closure non-conferred basis', metrics.closingNonConferredBasis)}
+        {spec('Closure conferred capital', metrics.closingConferredPoolCapital)}
+      </div>}
+    </>}
   </section>
 }
 
@@ -97,7 +120,7 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
             {member && <span className={`tag${isFunded(member) ? '' : ' warning'}`}>{isFunded(member) ? 'Funded' : 'Unfunded'}</span>}
           </div>
           <dl className="treasury-record-details">
-            <div className="treasury-address"><dt>{member ? 'Member wallet' : 'Member account'}</dt><dd>{member?.wallet ?? limit.member}</dd></div>
+            <div className="treasury-address"><dt>{member ? 'Member wallet' : 'Member account'}</dt><dd><CopyAddress address={member?.wallet ?? limit.member} label="spender address" /></dd></div>
             <div><dt>Authorized cap</dt><dd>{usdc(limit.cap)}</dd></div>
             <div><dt>Spent under cap</dt><dd>{usdc(limit.spent)}</dd></div>
             <div><dt>Remaining under cap</dt><dd>{usdc(remaining)}</dd></div>
@@ -130,7 +153,7 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
           ? metrics.cumulativeBenefitPerMember - member.lastBenefitIndex : 0n
         return <article className="treasury-record" key={member.address}>
           <dl className="treasury-record-details">
-            <div className="treasury-address"><dt>Member wallet</dt><dd>{member.wallet}</dd></div>
+            <div className="treasury-address"><dt>Member wallet</dt><dd><CopyAddress address={member.wallet} label="member wallet address" /></dd></div>
             <div><dt>Direct capped withdrawals</dt><dd>{usdc(directByMember.get(member.address) ?? 0n)}</dd></div>
             <div><dt>Settled accounting benefit</dt><dd>{usdc(member.cumulativeBenefitReceived)}</dd></div>
             <div><dt>Unsettled group benefit</dt><dd>{metrics && !metrics.rolloverCursor ? usdc(delta / BENEFIT_SCALE) : 'Unavailable'}</dd></div>
@@ -151,8 +174,8 @@ function RequestCard({ request, requester }: { request: Withdrawal; requester?: 
     </div>
     <dl className="treasury-record-details">
       <div><dt>Authorization</dt><dd>{authorization}</dd></div>
-      <div className="treasury-address"><dt>{requester ? 'Requester wallet' : 'Requester member account'}</dt><dd>{requester?.wallet ?? request.requester}</dd></div>
-      <div className="treasury-address"><dt>Recipient USDC account</dt><dd>{request.recipient}</dd></div>
+      <div className="treasury-address"><dt>{requester ? 'Requester wallet' : 'Requester member account'}</dt><dd><CopyAddress address={requester?.wallet ?? request.requester} label="requester address" /></dd></div>
+      <div className="treasury-address"><dt>Recipient USDC account</dt><dd><CopyAddress address={request.recipient} label="recipient account address" /></dd></div>
       {!spent && <div className="treasury-address"><dt>Justification hash</dt><dd>{request.justificationHash}</dd></div>}
       {spent && !request.requiresProposal && <div><dt>Direct member benefit</dt><dd>{usdc(request.amount)} paid to requester</dd></div>}
     </dl>

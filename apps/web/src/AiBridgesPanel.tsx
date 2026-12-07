@@ -1,3 +1,4 @@
+import { CopyAddressButton } from './CopyAddress'
 import { FC, useMemo, useState } from 'react'
 import {
   EXTENSIONS_MANIFEST,
@@ -119,6 +120,7 @@ export const AiBridgesPanel: FC<AiBridgesPanelProps> = ({ rpcUrl, programId }) =
           <label className="bridges-field">
             <span>ComFi Program ID</span>
             <input type="text" value={programId} readOnly />
+            {programId && <CopyAddressButton address={programId} label="program address" />}
           </label>
         </div>
 

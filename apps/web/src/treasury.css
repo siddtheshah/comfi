@@ -18,6 +18,10 @@
   margin: 0 0 12px;
 }
 
+.treasury-view > section > .accounting-note {
+  margin-top: 12px;
+}
+
 .treasury-record {
   background: #fffefa;
   border: 1px solid #d9ded8;

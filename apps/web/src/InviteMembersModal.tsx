@@ -1,3 +1,4 @@
+import { CopyAddress } from './CopyAddress'
 import { FC, FormEvent, useState } from 'react'
 import type { AdmissionMode, InvitationRecord } from './invitation-types'
 import { Connection } from '@solana/web3.js'
@@ -147,7 +148,7 @@ export const InviteMembersModal: FC<InviteMembersModalProps> = ({
               </div>
               <div className="context-item">
                 <small>Invited By</small>
-                <strong>{inviterName ?? `${inviterAddress.slice(0, 4)}…${inviterAddress.slice(-4)}`}</strong>
+                <strong>{inviterName ?? <CopyAddress address={inviterAddress} label="inviter address" short={4} />}</strong>
               </div>
             </div>
 
