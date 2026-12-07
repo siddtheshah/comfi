@@ -117,3 +117,7 @@
 - [x] [Completed: Subagent-Balance] COMFI-AUD-13: Filter displayed balances by the deployment USDC mint.
 - [ ] [UA-AUD-01](ISSUES.md#ua-aud-01--bootstrap-identifiers-are-not-bound-to-their-intended-initial-authority): Bind UserAccount bootstrap identity to an immutable creation authority.
 - [ ] [UA-AUD-02](ISSUES.md#ua-aud-02--recovery-verifies-mutable-live-state-as-though-it-were-the-original-creation-receipt): Verify the confirmed creation transaction during pool setup recovery.
+
+## Pool Automations
+
+- [ ] [Claimed: Codex-Automations | Deadline: 2026-12-07T08:05:00Z] Implement ADR 0007 automation publishing, AI authoring, provider deployers, sample verification, and pool attachment proposals.
