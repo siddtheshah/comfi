@@ -1,6 +1,7 @@
 import { CopyAddress } from './CopyAddress'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Connection, PublicKey, Transaction } from '@solana/web3.js'
+import automationSkillUrl from '../../../skills/comfi-automation/SKILL.md?url&no-inline'
 import { automationDeployers, sampleAutomations, type AutomationDraft } from './automation-deployers'
 import {
   authorAutomation, fetchAutomationAttachments, fetchAutomationManifest, fetchPublishedAutomations,
@@ -231,10 +232,13 @@ export function AutomationAuthoring() {
   }
 
   return <section className="page automation-panel" aria-labelledby="automation-authoring">
-    <div className="section-head"><div>
-      <h1 id="automation-authoring">Write automations</h1>
-      <p>Draft, validate, and publish an automation to the catalog.</p>
-    </div></div>
+    <div className="section-head">
+      <div>
+        <h1 id="automation-authoring">Write automations</h1>
+        <p>Check your pool’s Automations tab for an existing match before writing a new one.</p>
+      </div>
+      <a className="text-button" href={automationSkillUrl} download="SKILL.md">Download the skill for your AI app</a>
+    </div>
     <div className="automation-form">
       <form onSubmit={event => { event.preventDefault(); generate() }}>
         <label>Automation type<select value={typeId} disabled={working} onChange={event => setTypeId(event.target.value)}>

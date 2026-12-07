@@ -38,9 +38,11 @@ For complete, step-by-step setup instructions—including toolchain prerequisite
 
 ## Pool automations
 
-Open a pool’s **Proposals** tab and select **Published automations** to search the selected network’s catalog. Choose a manifest and select **Propose attachment** to sign a pool governance proposal. After approval and execution, the pool records the attachment on-chain.
+Open a pool’s **Automations** tab to search the selected network’s catalog. Choose a manifest and select **Propose attachment** to sign a pool governance proposal. After approval and execution, the pool records the attachment on-chain.
 
-**Write or attach a draft** accepts a JSON manifest, provides tennis booking and charity receipt reward samples, and can draft a manifest with AI. To enable AI in Vite dev or preview, set `COMFI_OPENAI_API_KEY` in the server environment or local `.env` and restart. A static deployment can mount the authoring middleware at `/api/automations/draft` behind its existing authentication and rate limiting. Review the draft before publishing it or proposing it as an unlisted attachment. Both record its contents on-chain.
+The app’s main **Automations** page accepts JSON manifests, provides tennis booking and charity receipt reward samples, and can draft a manifest with AI. To use an external AI app, download the [ComFi automation skill](skills/comfi-automation/SKILL.md) from that page and give it to your AI app with a description of your rules. Import the resulting JSON, review the validated draft, and approve **Publish to catalog** in your wallet. Publication records the manifest publicly on-chain.
+
+To enable the built-in AI in Vite dev or preview, set `COMFI_OPENAI_API_KEY` in the server environment or local `.env` and restart. A static deployment can mount the authoring middleware at `/api/automations/draft` behind its existing authentication and rate limiting.
 
 Each provider can register an `AutomationDeployer` with a versioned type ID and a configuration validator in the application factory. This release records governance-approved attachments and includes reference booking and reward rules. Runtime activation and SOL spending are later steps in ADR 0007. [Factory and samples](apps/web/src/automation-deployers.ts) · [ADR 0007](programs/comfi/adrs/0007-pool-service-automations.md)
 
