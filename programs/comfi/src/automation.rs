@@ -337,7 +337,6 @@ pub struct RegisteredAutomationDeployer {
     pub type_id: String,
     pub title: String,
     pub description: String,
-    pub default_config: Vec<u8>,
     pub bump: u8,
 }
 
@@ -350,7 +349,6 @@ impl RegisteredAutomationDeployer {
         + (4 + MAX_AUTOMATION_TYPE_ID_LEN)
         + (4 + MAX_AUTOMATION_TITLE_LEN)
         + (4 + MAX_AUTOMATION_DESCRIPTION_LEN)
-        + (4 + MAX_AUTOMATION_CONFIG_LEN)
         + 1;
 }
 
@@ -1158,12 +1156,7 @@ pub struct FinalizeAutomationVaultClosure<'info> {
 pub fn publish_deployer(
     ctx: Context<PublishAutomationDeployer>,
     listed: bool,
-    default_config: Vec<u8>,
 ) -> Result<()> {
-    require!(
-        default_config.len() <= MAX_AUTOMATION_CONFIG_LEN,
-        ComfiError::InvalidAutomationSpec
-    );
     let header = AutomationDeployerHeader::read_from_account(
         &ctx.accounts.deployer.to_account_info(),
         &ctx.accounts.deployer_program.to_account_info(),
@@ -1191,7 +1184,6 @@ pub fn publish_deployer(
             type_id: header.type_id,
             title: header.title,
             description: header.description,
-            default_config,
             bump: ctx.bumps.catalog_entry,
         });
     Ok(())

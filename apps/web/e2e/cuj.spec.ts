@@ -376,7 +376,7 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
   expect(broadcasts).toEqual(['create', 'execute'])
 })
 
-test('left-menu authoring publishes a manifest and the pool tab proposes published attachments', async ({ page }) => {
+test('provider deploys and publishes an AutomationDeployer and pool tab proposes a configured installation', async ({ page }) => {
   test.setTimeout(60_000)
   const signer = Keypair.fromSeed(new Uint8Array(32).fill(7))
   const program = new PublicKey(programId)
@@ -390,15 +390,12 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
   })
   const providerProgram = new PublicKey('H9vsDaGhtaWae7F1TvnQ8R8frNbeTdRUg3XYEvtqN1BK')
   const bpfLoaderV2 = 'BPFLoader2111111111111111111111111111111111'
-  const encodeCatalogEntry = (deployer: PublicKey, typeId: string, title: string, configJson: string) => {
+  const encodeCatalogEntry = (deployer: PublicKey, typeId: string, title: string) => {
     const strings = [typeId, title, 'A published automation deployer.'].flatMap(value => {
       const length = Buffer.alloc(4)
       length.writeUInt32LE(Buffer.byteLength(value))
       return [length, Buffer.from(value)]
     })
-    const cfgBytes = Buffer.from(configJson, 'utf8')
-    const cfgLen = Buffer.alloc(4)
-    cfgLen.writeUInt32LE(cfgBytes.length)
     const verAndSlot = Buffer.alloc(10)
     verAndSlot.writeUInt16LE(1, 0)
     verAndSlot.writeBigUInt64LE(42n, 2)
@@ -411,8 +408,6 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
       signer.publicKey.toBuffer(),
       verAndSlot,
       ...strings,
-      cfgLen,
-      cfgBytes,
       Buffer.from([254]),
     ])
   }
@@ -422,19 +417,17 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
       deployer: Keypair.generate().publicKey,
       title: 'Court booking',
       typeId: 'comfi/weekly-booking@1',
-      configJson: JSON.stringify({ venue: 'Riverside Tennis', weekday: 'Tuesday', startUtc: '23:00', durationMinutes: 60, priceLamports: 20_000_000 }),
     },
     {
       catalog: Keypair.generate().publicKey,
       deployer: Keypair.generate().publicKey,
       title: 'Studio access',
       typeId: 'venue/access@2',
-      configJson: '{"limit":4}',
     },
   ].map(item => ({
     pubkey: item.catalog.toBase58(),
     deployer: item.deployer.toBase58(),
-    account: account(encodeCatalogEntry(item.deployer, item.typeId, item.title, item.configJson)),
+    account: account(encodeCatalogEntry(item.deployer, item.typeId, item.title)),
   }))
   const installations = new Map<string, ReturnType<typeof account>>()
   const specs = new Map<string, ReturnType<typeof account>>()
@@ -468,13 +461,6 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
     })
   }, { address: signer.publicKey.toBase58(), secret: [...signer.secretKey] })
   await showTestPool(page, { locked: false })
-  await page.route('**/api/automations/draft', async route => {
-    expect(route.request().postDataJSON()).toEqual({ typeId: 'comfi/weekly-booking@1', prompt: 'Book one court every Tuesday.' })
-    await route.fulfill({ json: { draft: {
-      typeId: 'comfi/weekly-booking@1', title: 'AI court booking', description: 'A weekly court reservation.',
-      config: { venue: 'Riverside', weekday: 'Tuesday', startUtc: '22:00', durationMinutes: 60, priceLamports: 10_000_000 },
-    } } })
-  })
   await page.route('http://127.0.0.1:8899/', route => {
     const { method, params, id } = route.request().postDataJSON()
     const context = { slot: 1 }
@@ -512,6 +498,8 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
         expect(tx.verifySignatures()).toBe(true)
         const publishIx = tx.instructions.find(ix => ix.data.subarray(0, 8).equals(tag('global:publish_automation_deployer')))
         if (publishIx) {
+          expect(publishIx.data.length).toBe(9)
+          expect(publishIx.data[8]).toBe(1)
           const createDeployerIx = tx.instructions[0]
           expect(createDeployerIx.programId.toBase58()).toBe(providerProgram.toBase58())
           expect(createDeployerIx.data.subarray(0, 8)).toEqual(tag('global:create_deployer'))
@@ -524,8 +512,6 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
             return val
           }
           const dType = readStr(), dTitle = readStr(), dDesc = readStr()
-          const cfgLen = publishIx.data.readUInt32LE(9)
-          const cfgBytes = publishIx.data.subarray(13, 13 + cfgLen)
           const verAndSlot = Buffer.alloc(10)
           verAndSlot.writeUInt16LE(1, 0)
           published.push({
@@ -540,11 +526,9 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
               signer.publicKey.toBuffer(),
               verAndSlot,
               ...[dType, dTitle, dDesc].flatMap(s => { const l = Buffer.alloc(4); l.writeUInt32LE(Buffer.byteLength(s)); return [l, Buffer.from(s)] }),
-              publishIx.data.subarray(9, 13 + cfgLen),
               Buffer.from([254]),
             ])),
           })
-          expect(cfgBytes.length).toBeGreaterThan(0)
           publishingTransactions++
           result = toBase58(tx.signature!)
           break
@@ -604,33 +588,27 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
   await page.getByRole('button', { name: 'Connect Phantom', exact: true }).click()
   await page.getByRole('button', { name: 'Done', exact: true }).click()
   await page.getByRole('navigation').getByRole('button', { name: 'Automations', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Write automations' })).toBeVisible()
-  await page.getByLabel('Describe the automation').fill('Book one court every Tuesday.')
-  await page.getByRole('button', { name: 'Write with AI' }).click()
-  await expect(page.getByLabel('Manifest JSON')).toHaveValue(/AI court booking/)
-  expect(proposedInstallation).toBe('')
-  const sampleFile = { typeId: 'comfi/receipt-reward@1', title: 'Gift receipts', description: 'Review and reward receipts.', config: {
-    category: 'Gifts', reviewInstructions: 'Review an itemized receipt.', rewardLamports: 100, minimumReceiptLamports: 1000,
-  } }
-  await page.getByLabel('Import a JSON manifest').setInputFiles({ name: 'manifest.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(sampleFile)) })
-  await expect(page.getByLabel('Manifest JSON')).toHaveValue(/Gift receipts/)
+  await expect(page.getByRole('heading', { name: 'Automation deployers' })).toBeVisible()
+  await page.getByRole('button', { name: /Use sample · Charity Receipt Rewards Deployer/ }).click()
+  await page.getByLabel('Deployer title').fill('Gift receipts deployer')
+  await page.getByLabel('Deployer description').fill('Deploys verified charity gift receipt reward automations.')
+  await page.getByRole('button', { name: 'Validate deployer' }).click()
   await expect(page.locator('.automation-deployer').getByText('Receipt reward', { exact: true })).toBeVisible()
-  await expect(page.getByText(/Deploys a per-pool charity receipt reward automation instance/)).toBeVisible()
-  await page.getByRole('button', { name: 'Publish to catalog' }).click()
+  await expect(page.getByText(/Deploys per-pool charity receipt reward automation instances/)).toBeVisible()
+  await page.getByRole('button', { name: 'Deploy & publish to catalog' }).click()
   await expect(page.getByText(/Published automation deployer/)).toBeVisible()
   expect(publishingTransactions).toBe(1)
   expect(proposedInstallation).toBe('')
   await page.getByRole('navigation').getByRole('button', { name: 'My pools' }).click()
   await page.getByTestId('pool-pool-0').click()
   await page.getByTestId('tab-automations').click()
-  await expect(page.getByLabel('Manifest JSON')).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Publish to catalog' })).toHaveCount(0)
-  await expect(page.getByLabel('Choose an automation').getByRole('option', { name: /Gift receipts/ })).toHaveCount(1)
+  await expect(page.getByRole('button', { name: 'Deploy & publish to catalog' })).toHaveCount(0)
+  await expect(page.getByLabel('Choose an automation').getByRole('option', { name: /Gift receipts deployer/ })).toHaveCount(1)
   await page.getByLabel('Choose an automation').selectOption(published[0].pubkey)
   await expect(page.getByRole('heading', { name: 'Deployer details' })).toBeVisible()
   await expect(page.getByText('Weekly booking', { exact: true })).toBeVisible()
   await expect(page.locator('.automation-deployer').getByText('ComFi Reference Venue Provider', { exact: true })).toBeVisible()
-  await expect(page.getByText('Draft validated.', { exact: false })).toHaveCount(0)
+  await expect(page.getByLabel('Instance configuration (JSON)')).toHaveValue(/Riverside Tennis/)
   await page.evaluate(() => window.scrollTo(0, 0))
   await page.screenshot({ path: test.info().outputPath('automation-deployer.png'), fullPage: true })
   await page.setViewportSize({ width: 390, height: 844 })
@@ -643,6 +621,7 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
   await page.getByLabel('Choose an automation').selectOption(published[1].pubkey)
   await expect(page.getByText('Studio access', { exact: true })).toBeVisible()
   await expect(page.getByText(/Deployer adapter metadata is unavailable in this app build/)).toBeVisible()
+  await page.getByLabel('Instance configuration (JSON)').fill('{"limit":4}')
   await page.screenshot({ path: test.info().outputPath('automation-catalog.png'), fullPage: true })
   await page.getByRole('button', { name: 'Propose installation' }).click()
   await expect(page.getByText(/Automation installation proposal submitted/)).toBeVisible()

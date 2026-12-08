@@ -122,4 +122,4 @@
 
 - [x] [Completed: Codex-Automations] Implement ADR 0007 automation publishing, AI authoring, provider deployers, sample verification, and pool attachment proposals.
 - [x] [Completed: Subagent-Automations-Architecture] Replace manifest-only automation stubs with ADR 0007 on-chain `AutomationDeployer`, `Automation` instance, `AutomationInstallation`, SOL vault/pull settlement, CPI lifecycle hooks with parent-deployer interaction, reference provider program, and downstream client/UI revisions.
-- [ ] [Claimed: Subagent-Automations-Cleanup | Deadline: 2026-12-08T02:30:00Z] Remove remaining manifest-authoring middleware, `default_config` deployer coupling, and legacy manifest UI/skill/test artifacts so `AutomationDeployer` is a pure provider factory and configuration is authored per pool at installation time.
+- [x] [Completed: Subagent-Automations-Cleanup] Remove remaining manifest-authoring middleware, `default_config` deployer coupling, and legacy manifest UI/skill/test artifacts so `AutomationDeployer` is a pure provider factory and configuration is authored per pool at installation time.

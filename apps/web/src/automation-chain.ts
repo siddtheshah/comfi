@@ -1,6 +1,6 @@
 import { Buffer } from 'buffer'
 import { Connection, PublicKey, SystemProgram, TransactionInstruction, type AccountMeta } from '@solana/web3.js'
-import { automationDeployers, type AutomationDraft } from './automation-deployers.ts'
+import { prepareDeployerSpec, type AutomationDeployerSpec } from './automation-deployers.ts'
 import { toBase58, type ExecutionMode } from './solana.ts'
 
 export const BPF_LOADER_UPGRADEABLE_PROGRAM_ID = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111')
@@ -70,8 +70,6 @@ export type RegisteredAutomationDeployer = {
   typeId: string
   title: string
   description: string
-  defaultConfigBytes: Uint8Array
-  defaultConfigJson: string
 }
 
 export type AutomationInstallationStatus = 'Prepared' | 'Active' | 'Uninstalled'
@@ -398,7 +396,6 @@ export function decodeRegisteredDeployer(address: string, data: Uint8Array): Reg
   const typeId = r.string(64)
   const title = r.string(80)
   const description = r.string(160)
-  const defaultConfigBytes = r.vec(384)
   r.u8() // bump
   return {
     address,
@@ -412,8 +409,6 @@ export function decodeRegisteredDeployer(address: string, data: Uint8Array): Reg
     typeId,
     title,
     description,
-    defaultConfigBytes,
-    defaultConfigJson: formatConfigBytes(defaultConfigBytes),
   }
 }
 
@@ -693,22 +688,20 @@ export async function prepareDeployerPublication(
   comfiProgram: PublicKey,
   providerProgram: PublicKey,
   authority: PublicKey,
-  draft: AutomationDraft,
+  spec: AutomationDeployerSpec,
   options: {
     listed: boolean
     serviceAuthority?: PublicKey
     implementationProgramData?: PublicKey | null
   },
 ) {
-  const prepared = automationDeployers.prepare(draft)
-  const defaultConfig = automationDeployers.encodeConfig(prepared.typeId, prepared.config)
+  const prepared = prepareDeployerSpec(spec)
   const serviceAuthority = options.serviceAuthority ?? authority
   const seedPayload = Buffer.concat([
     encodeString(prepared.typeId, 64, 'Automation type'),
     encodeString(prepared.title, 80, 'Title'),
     encodeString(prepared.description, 160, 'Description'),
     serviceAuthority.toBuffer(),
-    encodeVec(defaultConfig, 384, 'Automation configuration'),
   ])
   const deployerSeed = Buffer.from(await crypto.subtle.digest('SHA-256', Uint8Array.from(seedPayload)))
   const deployerAddress = deriveProviderDeployerPda(providerProgram, authority, deployerSeed)
@@ -745,7 +738,6 @@ export async function prepareDeployerPublication(
     data: Buffer.concat([
       AUTOMATION_INSTRUCTIONS.publish_automation_deployer,
       Buffer.from([options.listed ? 1 : 0]),
-      encodeVec(defaultConfig, 384, 'Automation configuration'),
     ]),
   })
 
@@ -753,7 +745,6 @@ export async function prepareDeployerPublication(
     deployerAddress,
     catalogAddress,
     deployerSeed,
-    defaultConfig,
     createDeployerInstruction: createDeployerIx,
     publishCatalogInstruction: publishCatalogIx,
     matches(entry: RegisteredAutomationDeployer) {
@@ -766,8 +757,7 @@ export async function prepareDeployerPublication(
         entry.listed === options.listed &&
         entry.typeId === prepared.typeId &&
         entry.title === prepared.title &&
-        entry.description === prepared.description &&
-        entry.defaultConfigJson === formatConfigBytes(defaultConfig)
+        entry.description === prepared.description
       )
     },
   }
@@ -959,17 +949,4 @@ export async function fetchPoolAutomationVault(connection: Connection, comfiProg
   if (!account) return null
   if (!account.owner.equals(comfiProgram)) throw new Error('Automation vault belongs to another program.')
   return decodePoolAutomationVault(vaultAddress.toBase58(), BigInt(account.lamports), account.data)
-}
-
-export async function authorAutomation(typeId: string, prompt: string, signal?: AbortSignal): Promise<unknown> {
-  const response = await fetch('/api/automations/draft', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ typeId, prompt }),
-    signal,
-  })
-  if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('AI authoring service is unavailable.')
-  const result = await response.json()
-  if (!response.ok) throw new Error(result.error ?? 'AI authoring failed.')
-  return result.draft
 }

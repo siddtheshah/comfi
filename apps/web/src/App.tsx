@@ -12,7 +12,7 @@ import { NetworkSwitcher } from './NetworkSwitcher'
 import { NETWORK_LABELS } from './network'
 import { CopilotPanel } from './CopilotPanel'
 import { GovernanceView } from './GovernanceView'
-import { AutomationAuthoring, AutomationPanel } from './AutomationPanel'
+import { AutomationDeployerRegistry, AutomationPanel } from './AutomationPanel'
 import { PeopleView } from './PeopleView'
 import { TreasuryView } from './TreasuryView'
 import { PoolRules } from './PoolRules'
@@ -413,7 +413,7 @@ export function App() {
       {poolError && <div className="pool-error" role="alert">Could not load pools on {NETWORK_LABELS[wallet.network]}: {poolError}</div>}
       {notice && <div className="toast" role="status"><span>{notice}</span><button aria-label="Dismiss notice" onClick={closeNotice}>×</button></div>}
       {view === 'account' && <UserAccountPanel key={`${wallet.network}:${wallet.endpoint}:${wallet.walletMode}:${wallet.publicKey}`} />}
-      {view === 'automations' && <AutomationAuthoring key={`${poolSource}:${wallet.walletMode}`} />}
+      {view === 'automations' && <AutomationDeployerRegistry key={`${poolSource}:${wallet.walletMode}`} />}
       {view === 'overview' && (
         <Overview
           networkName={NETWORK_LABELS[wallet.network]}

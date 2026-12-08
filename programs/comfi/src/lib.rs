@@ -141,9 +141,8 @@ pub mod comfi {
     pub fn publish_automation_deployer(
         ctx: Context<PublishAutomationDeployer>,
         listed: bool,
-        default_config: Vec<u8>,
     ) -> Result<()> {
-        automation::publish_deployer(ctx, listed, default_config)
+        automation::publish_deployer(ctx, listed)
     }
 
     pub fn prepare_automation_installation(

@@ -4,7 +4,6 @@ import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
 import { defineConfig, loadEnv, type HtmlTagDescriptor, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
-import { automationDraftPath, createAutomationAuthoringMiddleware } from './server/automation-authoring.mjs'
 import { createInvitationRelay, invitationPath } from './server/invitation-relay.mjs'
 import { Connection, PublicKey } from '@solana/web3.js'
 
@@ -236,19 +235,6 @@ function invitationRelay(filename: string): Plugin {
   }
 }
 
-function automationAuthoring(apiKey: string | undefined, model: string | undefined): Plugin {
-  const setup: NonNullable<Plugin['configureServer']> = server => {
-    server.middlewares.use(automationDraftPath, createAutomationAuthoringMiddleware({ apiKey, model }))
-  }
-  return {
-    name: 'comfi-automation-authoring',
-    configureServer: setup,
-    configurePreviewServer: server => {
-      server.middlewares.use(automationDraftPath, createAutomationAuthoringMiddleware({ apiKey, model }))
-    },
-  }
-}
-
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, workspaceRoot, '')
   const rpcUrl = env.VITE_SOLANA_RPC || env.COMFI_LOCALNET_RPC
@@ -269,6 +255,6 @@ export default defineConfig(({ mode }) => {
     define: {
       global: 'globalThis',
     },
-    plugins: [react(), automationAuthoring(env.COMFI_OPENAI_API_KEY, env.COMFI_OPENAI_MODEL || undefined), invitationRelay(env.COMFI_INVITATION_DB || resolve(workspaceRoot, '.localnet/comfi-invitations.sqlite')), comfiVerificationMetadataPlugin(), mockWalletPoolApi(rpcUrl, programId)],
+    plugins: [react(), invitationRelay(env.COMFI_INVITATION_DB || resolve(workspaceRoot, '.localnet/comfi-invitations.sqlite')), comfiVerificationMetadataPlugin(), mockWalletPoolApi(rpcUrl, programId)],
   }
 })

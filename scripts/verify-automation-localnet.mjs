@@ -24,7 +24,8 @@ import {
 import {
   REFERENCE_AUTOMATIONS_PROGRAM_ID,
   automationDeployers,
-  sampleAutomations,
+  prepareDeployerSpec,
+  sampleDeployers,
 } from '../apps/web/src/automation-deployers.ts'
 import { deriveAta, buildGovernanceTransaction, encodeAction, fetchGovernance } from '../apps/web/src/governance.ts'
 
@@ -66,17 +67,25 @@ const venueOperator = Keypair.generate()
 const receiptReviewer = Keypair.generate()
 const externalClaimant = Keypair.generate()
 
-const [bookingDraft, rewardDraft] = sampleAutomations.map(sample =>
-  automationDeployers.prepare({ ...sample, title: `${sample.title} · Pool ${initial.pool.id}` }),
+const [bookingSpec, rewardSpec] = sampleDeployers.map(sample =>
+  prepareDeployerSpec({ ...sample, title: `${sample.title} · Pool ${initial.pool.id}` }),
+)
+const bookingPoolConfigBytes = automationDeployers.encodeConfig(
+  bookingSpec.typeId,
+  automationDeployers.get(bookingSpec.typeId).defaultConfig(),
+)
+const rewardPoolConfigBytes = automationDeployers.encodeConfig(
+  rewardSpec.typeId,
+  automationDeployers.get(rewardSpec.typeId).defaultConfig(),
 )
 
-// 1. Deploy two provider AutomationDeployer accounts (listed booking, unlisted receipt rewards)
-const bookingPub = await prepareDeployerPublication(comfiKey, providerKey, creator.publicKey, bookingDraft, {
+// 1. Deploy two provider AutomationDeployer factory accounts (listed booking, unlisted receipt rewards)
+const bookingPub = await prepareDeployerPublication(comfiKey, providerKey, creator.publicKey, bookingSpec, {
   listed: true,
   serviceAuthority: venueOperator.publicKey,
   implementationProgramData: deployment.programData,
 })
-const rewardPub = await prepareDeployerPublication(comfiKey, providerKey, creator.publicKey, rewardDraft, {
+const rewardPub = await prepareDeployerPublication(comfiKey, providerKey, creator.publicKey, rewardSpec, {
   listed: false,
   serviceAuthority: receiptReviewer.publicKey,
   implementationProgramData: deployment.programData,
@@ -167,7 +176,7 @@ await send(
 )
 
 state = await snapshot()
-const bookingSpec = await buildStageAutomationSpecInstruction(comfiKey, creator.publicKey, pool, {
+const bookingInstallSpec = await buildStageAutomationSpecInstruction(comfiKey, creator.publicKey, pool, {
   kind: 'Install',
   installation: bookingPrep.installation.toBase58(),
   expectedGeneration: 0n,
@@ -175,7 +184,7 @@ const bookingSpec = await buildStageAutomationSpecInstruction(comfiKey, creator.
   approvedDeploymentSlot: deployment.deployedSlot,
   expiresAt: 0n,
   updateConfig: true,
-  configBytes: bookingPub.defaultConfig,
+  configBytes: bookingPoolConfigBytes,
   policy: {
     recipient: bookingDeployInst.instanceAuthority.toBase58(),
     startTs: state.now - 60n,
@@ -198,16 +207,16 @@ const bookingSpec = await buildStageAutomationSpecInstruction(comfiKey, creator.
 })
 await send(
   new Transaction().add(
-    bookingSpec.instruction,
+    bookingInstallSpec.instruction,
     ...build(state, {
       kind: 'create',
-      action: { kind: 'InstallAutomation', installation: bookingPrep.installation.toBase58(), specHashHex: bookingSpec.specHashHex },
+      action: { kind: 'InstallAutomation', installation: bookingPrep.installation.toBase58(), specHashHex: bookingInstallSpec.specHashHex },
     }).instructions,
   ),
 )
 
 state = await snapshot()
-const rewardSpec = await buildStageAutomationSpecInstruction(comfiKey, creator.publicKey, pool, {
+const rewardInstallSpec = await buildStageAutomationSpecInstruction(comfiKey, creator.publicKey, pool, {
   kind: 'Install',
   installation: rewardPrep.installation.toBase58(),
   expectedGeneration: 0n,
@@ -215,7 +224,7 @@ const rewardSpec = await buildStageAutomationSpecInstruction(comfiKey, creator.p
   approvedDeploymentSlot: deployment.deployedSlot,
   expiresAt: 0n,
   updateConfig: true,
-  configBytes: rewardPub.defaultConfig,
+  configBytes: rewardPoolConfigBytes,
   policy: {
     recipient: rewardDeployInst.instanceAuthority.toBase58(),
     startTs: state.now - 60n,
@@ -238,10 +247,10 @@ const rewardSpec = await buildStageAutomationSpecInstruction(comfiKey, creator.p
 })
 await send(
   new Transaction().add(
-    rewardSpec.instruction,
+    rewardInstallSpec.instruction,
     ...build(state, {
       kind: 'create',
-      action: { kind: 'InstallAutomation', installation: rewardPrep.installation.toBase58(), specHashHex: rewardSpec.specHashHex },
+      action: { kind: 'InstallAutomation', installation: rewardPrep.installation.toBase58(), specHashHex: rewardInstallSpec.specHashHex },
     }).instructions,
   ),
 )
@@ -252,7 +261,7 @@ await assert.rejects(
   send(
     build(state, {
       kind: 'create',
-      action: { kind: 'InstallAutomation', installation: Keypair.generate().publicKey.toBase58(), specHashHex: bookingSpec.specHashHex },
+      action: { kind: 'InstallAutomation', installation: Keypair.generate().publicKey.toBase58(), specHashHex: bookingInstallSpec.specHashHex },
     }),
   ),
   /InvalidAutomationInstallation/,

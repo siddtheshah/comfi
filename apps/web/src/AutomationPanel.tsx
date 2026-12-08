@@ -3,9 +3,14 @@ import { CopyAddress } from './CopyAddress'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Connection, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
 import automationSkillUrl from '../../../skills/comfi-automation/SKILL.md?url&no-inline'
-import { automationDeployers, sampleAutomations, type AutomationDraft } from './automation-deployers'
 import {
-  authorAutomation,
+  automationDeployers,
+  prepareDeployerSpec,
+  sampleDeployers,
+  validateAutomationText,
+  type AutomationDeployerSpec,
+} from './automation-deployers'
+import {
   buildDeployProviderInstanceInstruction,
   buildFundAutomationVaultInstruction,
   buildPrepareInstallationInstruction,
@@ -42,6 +47,12 @@ function formatLamports(lamports: bigint) {
   return `${whole}${frac ? `.${frac}` : ''} SOL (${lamports.toString()} lamports)`
 }
 
+function parsePositiveBigInt(raw: string, label: string): bigint {
+  const trimmed = raw.trim()
+  if (!/^[1-9][0-9]*$/.test(trimmed)) throw new Error(`${label} must be a positive integer.`)
+  return BigInt(trimmed)
+}
+
 function DeployerDetails({ typeId }: { typeId: string }) {
   const metadata = automationDeployers.getMetadata(typeId)
   return metadata ? <div className="automation-deployer">
@@ -57,7 +68,7 @@ function DeployerDetails({ typeId }: { typeId: string }) {
 }
 
 function DeployerCatalogContents({ entry }: { entry: RegisteredAutomationDeployer }) {
-  return <div className="automation-manifest">
+  return <div className="automation-card">
     <strong>{entry.title}</strong>
     <p>{entry.description}</p>
     <dl>
@@ -71,7 +82,6 @@ function DeployerCatalogContents({ entry }: { entry: RegisteredAutomationDeploye
       <dt>Catalog entry</dt><dd><CopyAddress address={entry.address} label="catalog entry address" /></dd>
     </dl>
     <DeployerDetails typeId={entry.typeId} />
-    <pre>{entry.defaultConfigJson}</pre>
   </div>
 }
 
@@ -137,7 +147,7 @@ export function AutomationProposalContextDetails({ context }: { context: Proposa
   if (context.loading) return <p role="status">Loading automation installation and specification…</p>
   if (context.error) return <p role="alert">{context.error}</p>
   const { installation, spec } = context
-  return <div className="automation-manifest">
+  return <div className="automation-card">
     {installation && <dl>
       <dt>Installation</dt><dd><CopyAddress address={installation.address} label="installation address" /> ({installation.status} · gen {installation.generation.toString()})</dd>
       <dt>Parent deployer</dt><dd><CopyAddress address={installation.parentDeployer} label="parent deployer address" /></dd>
@@ -202,6 +212,24 @@ function useAutomationAction() {
   return { working, error, setError, status, setStatus, alive, run }
 }
 
+function initialInstallDefaults(typeId: string) {
+  const adapter = automationDeployers.find(typeId)
+  if (!adapter) {
+    return {
+      configSource: '{}',
+      lifetimeCapLamports: '100000000',
+      perDrawCapLamports: '20000000',
+    }
+  }
+  const cfg = adapter.defaultConfig()
+  const pol = adapter.defaultPolicy(cfg)
+  return {
+    configSource: JSON.stringify(cfg, null, 2),
+    lifetimeCapLamports: pol.lifetimeCapLamports.toString(),
+    perDrawCapLamports: pol.perDrawCapLamports.toString(),
+  }
+}
+
 export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: string; canPropose: boolean; onViewProposals: () => void }) {
   const wallet = useWallet()
   const [catalog, setCatalog] = useState<RegisteredAutomationDeployer[]>([])
@@ -209,6 +237,9 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
   const [vault, setVault] = useState<PoolAutomationVault | null>(null)
   const [query, setQuery] = useState('')
   const [selectedAddress, setSelectedAddress] = useState('')
+  const [configSource, setConfigSource] = useState('{}')
+  const [lifetimeCapInput, setLifetimeCapInput] = useState('100000000')
+  const [perDrawCapInput, setPerDrawCapInput] = useState('20000000')
   const [fundSolAmount, setFundSolAmount] = useState('0.05')
   const [refresh, setRefresh] = useState(0)
   const [loading, setLoading] = useState(true)
@@ -246,6 +277,17 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
     return () => { current = false }
   }, [wallet.endpoint, wallet.programId, pool, refresh])
 
+  function selectDeployer(address: string) {
+    setSelectedAddress(address)
+    const entry = results.find(item => item.address === address)
+    if (entry) {
+      const defaults = initialInstallDefaults(entry.typeId)
+      setConfigSource(defaults.configSource)
+      setLifetimeCapInput(defaults.lifetimeCapLamports)
+      setPerDrawCapInput(defaults.perDrawCapLamports)
+    }
+  }
+
   function installationForDeployer(entry: RegisteredAutomationDeployer) {
     const instance = deriveProviderAutomationPda(
       new PublicKey(entry.implementationProgram),
@@ -258,6 +300,16 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
   async function proposeInstallation(choice: RegisteredAutomationDeployer) {
     if (!wallet.publicKey || !canSign) throw new Error('Connect a signing wallet first.')
     if (!canPropose) throw new Error('Automation proposals are unavailable for this pool layout.')
+    const parsedConfig = JSON.parse(configSource)
+    if (!parsedConfig || typeof parsedConfig !== 'object' || Array.isArray(parsedConfig)) {
+      throw new Error('Instance configuration must be a JSON object.')
+    }
+    const lifetimeCapLamports = parsePositiveBigInt(lifetimeCapInput, 'SOL lifetime cap')
+    const perDrawCapLamports = parsePositiveBigInt(perDrawCapInput, 'Per-draw cap')
+    if (perDrawCapLamports > lifetimeCapLamports) {
+      throw new Error('Per-draw cap cannot exceed the SOL lifetime cap.')
+    }
+
     const connection = new Connection(wallet.endpoint, 'confirmed')
     const comfiProgram = new PublicKey(wallet.programId)
     const poolKey = new PublicKey(pool)
@@ -284,18 +336,20 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
     }
 
     const adapter = automationDeployers.find(entry.typeId)
-    let configBytes = entry.defaultConfigBytes
-    let policyDefaults = {
-      lifetimeCapLamports: 100_000_000n,
-      perDrawCapLamports: 20_000_000n,
-      windowSeconds: 0n,
-      windowCapLamports: 0n,
-      durationSeconds: 86_400n * 30n,
-    }
-    if (adapter && configBytes.length > 0) {
-      const parsed = adapter.decodeConfig(configBytes)
-      configBytes = adapter.encodeConfig(parsed)
-      policyDefaults = adapter.defaultPolicy(parsed)
+    let configBytes: Uint8Array
+    let windowSeconds = 0n
+    let windowCapLamports = 0n
+    let durationSeconds = 86_400n * 30n
+    if (adapter) {
+      const normalized = adapter.prepare(parsedConfig as Record<string, unknown>)
+      configBytes = adapter.encodeConfig(normalized)
+      const defaults = adapter.defaultPolicy(normalized)
+      windowSeconds = defaults.windowSeconds
+      windowCapLamports = defaults.windowSeconds > 0n ? perDrawCapLamports : 0n
+      durationSeconds = defaults.durationSeconds
+    } else {
+      const serialized = validateAutomationText(JSON.stringify(parsedConfig), 'Instance configuration', 384)
+      configBytes = new TextEncoder().encode(serialized)
     }
 
     const tx = new Transaction()
@@ -330,11 +384,11 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
       policy: {
         recipient: instanceAuthority.toBase58(),
         startTs: snapshot.now,
-        expiryTs: snapshot.now + policyDefaults.durationSeconds,
-        lifetimeCapLamports: policyDefaults.lifetimeCapLamports,
-        perDrawCapLamports: policyDefaults.perDrawCapLamports,
-        windowSeconds: policyDefaults.windowSeconds,
-        windowCapLamports: policyDefaults.windowCapLamports,
+        expiryTs: snapshot.now + durationSeconds,
+        lifetimeCapLamports,
+        perDrawCapLamports,
+        windowSeconds,
+        windowCapLamports,
       },
       governance: {
         voteThreshold: Math.max(snapshot.pool.voteThreshold, 6667),
@@ -444,7 +498,7 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
       {loading && <p role="status">Loading published automations…</p>}
       {loadError && <p role="alert">{loadError} <button type="button" className="outline" onClick={() => setRefresh(value => value + 1)}>Retry</button></p>}
       {!loading && !loadError && <>
-        {results.length ? <label>Choose an automation<select value={selected?.address ?? ''} disabled={working} onChange={event => setSelectedAddress(event.target.value)}>
+        {results.length ? <label>Choose an automation<select value={selected?.address ?? ''} disabled={working} onChange={event => selectDeployer(event.target.value)}>
           <option value="">Select an automation</option>
           {results.map(item => {
             const linked = installationForDeployer(item)
@@ -457,12 +511,17 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
             <DeployerCatalogContents entry={selected} />
             {linked?.status === 'Active'
               ? <p>Installed on this pool (generation {linked.generation.toString()})</p>
-              : <button type="button" className="primary" disabled={!canSign || !canPropose || working} onClick={() => void run(() => proposeInstallation(selected))}>Propose installation</button>}
+              : <>
+                <label>Instance configuration (JSON)<textarea rows={6} spellCheck={false} disabled={working} value={configSource} onChange={e => setConfigSource(e.target.value)} /></label>
+                <label>SOL lifetime cap (lamports)<input inputMode="numeric" disabled={working} value={lifetimeCapInput} onChange={e => setLifetimeCapInput(e.target.value)} /></label>
+                <label>Per-draw cap (lamports)<input inputMode="numeric" disabled={working} value={perDrawCapInput} onChange={e => setPerDrawCapInput(e.target.value)} /></label>
+                <button type="button" className="primary" disabled={!canSign || !canPropose || working} onClick={() => void run(() => proposeInstallation(selected))}>Propose installation</button>
+              </>}
           </>
         })()}
       </>}
     </div>
-    {!loading && !loadError && <div className="automation-manifest">
+    {!loading && !loadError && <div className="automation-card">
       <strong>Automation SOL vault</strong>
       {vault?.recipientsConfigured ? <>
         <dl>
@@ -479,7 +538,7 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
         <button type="button" className="outline" disabled={!canSign || !canPropose || working} onClick={() => void run(proposeVaultRecipients)}>Propose SOL vault setup</button>
       </>}
     </div>}
-    {installations.length > 0 && <div className="automation-manifest">
+    {installations.length > 0 && <div className="automation-card">
       <strong>Pool installations</strong>
       {installations.map(inst => <article key={inst.address}>
         <dl>
@@ -502,54 +561,44 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
   </section>
 }
 
-export function AutomationAuthoring() {
+export function AutomationDeployerRegistry() {
   const wallet = useWallet()
-  const [typeId, setTypeId] = useState(sampleAutomations[0].typeId)
-  const [prompt, setPrompt] = useState('')
-  const [draftSource, setDraftSource] = useState('')
-  const [draft, setDraft] = useState<AutomationDraft | null>(null)
-  const draftRequest = useRef<AbortController | null>(null)
+  const [typeId, setTypeId] = useState(sampleDeployers[0].typeId)
+  const [title, setTitle] = useState(sampleDeployers[0].title)
+  const [description, setDescription] = useState(sampleDeployers[0].description)
+  const [serviceAuthorityInput, setServiceAuthorityInput] = useState('')
+  const [reviewed, setReviewed] = useState<AutomationDeployerSpec | null>(null)
   const { working, error, setError, status, setStatus, alive, run } = useAutomationAction()
   const canSign = wallet.connected && wallet.walletMode !== 'mock'
 
-  useEffect(() => () => draftRequest.current?.abort(), [])
-
-  function setReviewed(input: unknown) {
-    const prepared = automationDeployers.prepare(input)
-    setDraft(prepared)
-    setDraftSource(JSON.stringify(prepared, null, 2))
-    setTypeId(prepared.typeId)
-    setStatus('Draft validated. Review the deployer program and configuration before signing.')
+  function applySpec(input: unknown) {
+    const spec = prepareDeployerSpec(input)
+    if (!automationDeployers.find(spec.typeId)) {
+      throw new Error(`No registered deployer adapter for ${spec.typeId}.`)
+    }
+    setTypeId(spec.typeId)
+    setTitle(spec.title)
+    setDescription(spec.description)
+    setReviewed(spec)
+    setStatus('Deployer specification validated. Review the provider program bindings before signing.')
   }
 
-  function generate() {
-    void run(async () => {
-      setDraft(null)
-      const controller = new AbortController()
-      draftRequest.current = controller
-      try {
-        const result = await authorAutomation(typeId, prompt, controller.signal)
-        if (alive.current) setReviewed(result)
-      } finally {
-        draftRequest.current = null
-      }
-    })
-  }
-
-  async function publish(draft: AutomationDraft) {
+  async function publish(spec: AutomationDeployerSpec) {
     if (!wallet.publicKey || !canSign) throw new Error('Connect a signing wallet first.')
     const connection = new Connection(wallet.endpoint, 'confirmed')
     const comfiProgram = new PublicKey(wallet.programId)
-    const meta = automationDeployers.getMetadata(draft.typeId)
-    if (!meta) throw new Error(`No registered deployer adapter for ${draft.typeId}.`)
+    const meta = automationDeployers.getMetadata(spec.typeId)
+    if (!meta) throw new Error(`No registered deployer adapter for ${spec.typeId}.`)
     const providerProgram = new PublicKey(meta.deployerProgramId)
+    const authorityKey = new PublicKey(wallet.publicKey)
+    const serviceAuthority = serviceAuthorityInput.trim() ? new PublicKey(serviceAuthorityInput.trim()) : authorityKey
     const deployment = await inspectProgramDeployment(connection, providerProgram)
     const publication = await prepareDeployerPublication(
       comfiProgram,
       providerProgram,
-      new PublicKey(wallet.publicKey),
-      draft,
-      { listed: true, implementationProgramData: deployment.programData },
+      authorityKey,
+      spec,
+      { listed: true, serviceAuthority, implementationProgramData: deployment.programData },
     )
     const [existingDeployer, existingCatalog] = await Promise.all([
       connection.getAccountInfo(publication.deployerAddress, 'confirmed'),
@@ -568,46 +617,33 @@ export function AutomationAuthoring() {
     if (alive.current) setStatus(<>Published automation deployer <CopyAddress address={publication.deployerAddress.toBase58()} label="deployer address" /> (catalog <CopyAddress address={publication.catalogAddress.toBase58()} label="catalog address" />). Confirmed transaction {signature}</>)
   }
 
-  return <section className="page automation-panel" aria-labelledby="automation-authoring">
+  return <section className="page automation-panel" aria-labelledby="automation-deployers-heading">
     <div className="section-head">
       <div>
-        <h1 id="automation-authoring">Write automations</h1>
-        <p>Check your pool’s Automations tab for an existing deployer match before deploying a new one.</p>
+        <h1 id="automation-deployers-heading">Automation deployers</h1>
+        <p>Service providers deploy an on-chain AutomationDeployer factory once; pools configure and install their own Automation instances from that parent deployer.</p>
       </div>
       <a className="text-button" href={automationSkillUrl} download="SKILL.md">Download the skill for your AI app</a>
     </div>
     <div className="automation-form">
-      <form onSubmit={event => { event.preventDefault(); generate() }}>
-        <label>Automation type<select value={typeId} disabled={working} onChange={event => setTypeId(event.target.value)}>
-          {automationDeployers.types().map(type => <option key={type.typeId} value={type.typeId}>{type.getMetadata().label}</option>)}
-        </select></label>
-        <label>Describe the automation<textarea required maxLength={2000} value={prompt} disabled={working} onChange={event => setPrompt(event.target.value)} /></label>
-        <button className="outline" disabled={working}>Write with AI</button>
-      </form>
       <div className="governance-actions">
-        {sampleAutomations.map(sample => <button type="button" className="outline" key={sample.typeId} disabled={working} onClick={() => void run(async () => setReviewed(sample))}>Use sample · {sample.title}</button>)}
+        {sampleDeployers.map(sample => <button type="button" className="outline" key={sample.typeId} disabled={working} onClick={() => void run(async () => applySpec(sample))}>Use sample · {sample.title}</button>)}
       </div>
-      <label>Import a JSON manifest<input type="file" accept=".json,application/json" disabled={working} onChange={event => {
-        const file = event.currentTarget.files?.[0]
-        event.currentTarget.value = ''
-        if (file) void run(async () => {
-          setDraft(null)
-          setDraftSource('')
-          if (file.size > 16_384) throw new Error('Automation JSON file is too large.')
-          const contents = JSON.parse(await file.text())
-          if (alive.current) setReviewed(contents)
-        })
-      }} /></label>
-      <label>Manifest JSON<textarea rows={9} spellCheck={false} disabled={working} value={draftSource} onChange={event => { setDraftSource(event.target.value); setDraft(null); setStatus(''); setError('') }} /></label>
-      <button type="button" className="outline" disabled={working || !draftSource.trim()} onClick={() => void run(async () => setReviewed(JSON.parse(draftSource)))}>Validate draft</button>
-      {draft && <>
-        <DeployerDetails typeId={draft.typeId} />
-        <p>Publishing deploys the provider AutomationDeployer on-chain and registers it in the ComFi catalog so pools can deploy and install per-pool instances.</p>
-        <button type="button" className="primary" disabled={!canSign || working} onClick={() => void run(() => publish(draft))}>Publish to catalog</button>
+      <label>Automation deployer type<select value={typeId} disabled={working} onChange={event => { setTypeId(event.target.value); setReviewed(null); setStatus(''); setError('') }}>
+        {automationDeployers.types().map(type => <option key={type.typeId} value={type.typeId}>{type.getMetadata().label} · {type.typeId}</option>)}
+      </select></label>
+      <label>Deployer title<input maxLength={80} disabled={working} value={title} onChange={event => { setTitle(event.target.value); setReviewed(null); setStatus(''); setError('') }} /></label>
+      <label>Deployer description<textarea rows={3} maxLength={160} disabled={working} value={description} onChange={event => { setDescription(event.target.value); setReviewed(null); setStatus(''); setError('') }} /></label>
+      <label>Service or reviewer authority wallet (optional; defaults to signer)<input placeholder={wallet.publicKey ?? 'Solana public key'} disabled={working} value={serviceAuthorityInput} onChange={event => { setServiceAuthorityInput(event.target.value); setStatus(''); setError('') }} /></label>
+      <button type="button" className="outline" disabled={working || !title.trim() || !description.trim()} onClick={() => void run(async () => applySpec({ typeId, title, description }))}>Validate deployer</button>
+      {reviewed && <>
+        <DeployerDetails typeId={reviewed.typeId} />
+        <p>Publishing initializes the provider AutomationDeployer factory on-chain and registers it in the ComFi catalog without any pool-specific configuration.</p>
+        <button type="button" className="primary" disabled={!canSign || working} onClick={() => void run(() => publish(reviewed))}>Deploy & publish to catalog</button>
       </>}
     </div>
-    {!canSign && <p>Connect ComFi Wallet, Phantom, or Backpack to publish.</p>}
-    {working && <p role="status">Working on your automation request…</p>}
+    {!canSign && <p>Connect ComFi Wallet, Phantom, or Backpack to deploy and publish.</p>}
+    {working && <p role="status">Submitting deployer transaction…</p>}
     {status && <p role="status" className="transaction-result">{status}</p>}
     {error && <p role="alert" className="pool-error">{error}</p>}
   </section>

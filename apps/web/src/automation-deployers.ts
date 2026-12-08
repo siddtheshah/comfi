@@ -1,10 +1,9 @@
 export const REFERENCE_AUTOMATIONS_PROGRAM_ID = 'H9vsDaGhtaWae7F1TvnQ8R8frNbeTdRUg3XYEvtqN1BK'
 
-export type AutomationDraft = {
+export type AutomationDeployerSpec = {
   typeId: string
   title: string
   description: string
-  config: Record<string, unknown>
 }
 
 export type AutomationDeployerMetadata = {
@@ -25,8 +24,8 @@ export type AutomationDefaultPolicy = {
 
 export interface AutomationDeployer {
   readonly typeId: string
-  readonly authoringInstructions: string
   getMetadata(): AutomationDeployerMetadata
+  defaultConfig(): Record<string, unknown>
   prepare(config: Record<string, unknown>): Record<string, unknown>
   encodeConfig(config: Record<string, unknown>): Uint8Array
   decodeConfig(bytes: Uint8Array): Record<string, unknown>
@@ -37,7 +36,7 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const typePattern = /^[a-z](?:[a-z0-9-]*[a-z0-9])?\/[a-z](?:[a-z0-9-]*[a-z0-9])?@[1-9][0-9]*$/
 
-function text(value: unknown, label: string, max: number): string {
+export function validateAutomationText(value: unknown, label: string, max: number): string {
   if (typeof value !== 'string' || !value.trim() || /[\p{Cc}\p{Cs}]/u.test(value) || encoder.encode(value).length > max) {
     throw new Error(`${label} must contain 1–${max} UTF-8 bytes of valid text and no control characters.`)
   }
@@ -49,20 +48,29 @@ function record(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>
 }
 
-function typeId(value: unknown): string {
-  const id = text(value, 'Automation type', 64)
+export function validateAutomationTypeId(value: unknown): string {
+  const id = validateAutomationText(value, 'Automation type', 64)
   if (!typePattern.test(id)) throw new Error('Use a versioned automation type in provider/name@version format.')
   return id
+}
+
+export function prepareDeployerSpec(input: unknown): AutomationDeployerSpec {
+  const spec = record(input, 'Automation deployer specification')
+  return {
+    typeId: validateAutomationTypeId(spec.typeId),
+    title: validateAutomationText(spec.title, 'Title', 80),
+    description: validateAutomationText(spec.description, 'Description', 160),
+  }
 }
 
 export class AutomationDeployerFactory {
   private readonly deployers = new Map<string, AutomationDeployer>()
 
   register(deployer: AutomationDeployer): void {
-    const id = typeId(deployer.typeId)
+    const id = validateAutomationTypeId(deployer.typeId)
     const meta = deployer.getMetadata()
-    text(meta.deployerProgramId, 'Deployer program ID', 64)
-    text(meta.implementationProgramId, 'Implementation program ID', 64)
+    validateAutomationText(meta.deployerProgramId, 'Deployer program ID', 64)
+    validateAutomationText(meta.implementationProgramId, 'Implementation program ID', 64)
     if (this.deployers.has(id)) throw new Error(`Automation deployer already registered for ${id}.`)
     this.deployers.set(id, deployer)
   }
@@ -85,25 +93,18 @@ export class AutomationDeployerFactory {
     return this.deployers.get(id)?.getMetadata()
   }
 
-  prepare(input: unknown): AutomationDraft {
-    const draft = record(input, 'Automation draft')
-    const id = typeId(draft.typeId)
-    const deployer = this.get(id)
-    const config = deployer.prepare(record(draft.config, 'Automation configuration'))
+  prepareConfig(id: string, input: unknown): Record<string, unknown> {
+    const deployer = this.get(validateAutomationTypeId(id))
+    const config = deployer.prepare(record(input, 'Automation configuration'))
     const encoded = deployer.encodeConfig(config)
     if (!encoded.length || encoded.length > 384) {
       throw new Error('Automation configuration must encode to 1–384 bytes.')
     }
-    return {
-      typeId: id,
-      title: text(draft.title, 'Title', 80),
-      description: text(draft.description, 'Description', 160),
-      config,
-    }
+    return config
   }
 
-  encodeConfig(id: string, config: Record<string, unknown>): Uint8Array {
-    const deployer = this.get(typeId(id))
+  encodeConfig(id: string, config: unknown): Uint8Array {
+    const deployer = this.get(validateAutomationTypeId(id))
     const prepared = deployer.prepare(record(config, 'Automation configuration'))
     const encoded = deployer.encodeConfig(prepared)
     if (!encoded.length || encoded.length > 384) {
@@ -113,7 +114,7 @@ export class AutomationDeployerFactory {
   }
 
   decodeConfig(id: string, bytes: Uint8Array): Record<string, unknown> {
-    const deployer = this.get(typeId(id))
+    const deployer = this.get(validateAutomationTypeId(id))
     return deployer.decodeConfig(bytes)
   }
 }
@@ -131,7 +132,7 @@ function integer(value: unknown, label: string, min: number, max: number): numbe
 
 function encodeJsonConfig(prepareFn: (config: Record<string, unknown>) => Record<string, unknown>, config: Record<string, unknown>): Uint8Array {
   const normalized = prepareFn(config)
-  const serialized = text(JSON.stringify(normalized), 'Automation configuration', 384)
+  const serialized = validateAutomationText(JSON.stringify(normalized), 'Automation configuration', 384)
   return encoder.encode(serialized)
 }
 
@@ -150,7 +151,7 @@ export function prepareBooking(config: Record<string, unknown>) {
   const startUtc = config.startUtc
   if (typeof startUtc !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(startUtc)) throw new Error('Use a UTC start time in HH:MM format.')
   return {
-    venue: text(config.venue, 'Venue', 80),
+    venue: validateAutomationText(config.venue, 'Venue', 80),
     weekday,
     startUtc,
     durationMinutes: integer(config.durationMinutes, 'Duration in minutes', 1, 1440),
@@ -172,8 +173,8 @@ export function nextBooking(config: Record<string, unknown>, now: Date) {
 export function prepareReceiptReward(config: Record<string, unknown>) {
   onlyFields(config, ['category', 'reviewInstructions', 'rewardLamports', 'minimumReceiptLamports'])
   return {
-    category: text(config.category, 'Receipt category', 48),
-    reviewInstructions: text(config.reviewInstructions, 'Review instructions', 120),
+    category: validateAutomationText(config.category, 'Receipt category', 48),
+    reviewInstructions: validateAutomationText(config.reviewInstructions, 'Review instructions', 120),
     rewardLamports: integer(config.rewardLamports, 'Reward in lamports', 1, Number.MAX_SAFE_INTEGER),
     minimumReceiptLamports: integer(config.minimumReceiptLamports, 'Minimum receipt in lamports', 1, Number.MAX_SAFE_INTEGER),
   }
@@ -189,13 +190,19 @@ export function previewReceiptReward(config: Record<string, unknown>, receipt: {
 
 const booking: AutomationDeployer = {
   typeId: 'comfi/weekly-booking@1',
-  authoringInstructions: 'Configuration fields: venue (string), weekday (full English weekday), startUtc (HH:MM UTC), durationMinutes (integer 1–1440), priceLamports (positive integer).',
   getMetadata: () => ({
     label: 'Weekly booking',
     provider: 'ComFi Reference Venue Provider',
-    description: 'Deploys a per-pool court booking automation instance linked to a parent venue deployer that enforces shared slot reservations.',
+    description: 'Deploys per-pool court booking automation instances linked to a parent venue deployer that enforces shared slot reservations.',
     deployerProgramId: REFERENCE_AUTOMATIONS_PROGRAM_ID,
     implementationProgramId: REFERENCE_AUTOMATIONS_PROGRAM_ID,
+  }),
+  defaultConfig: () => ({
+    venue: 'Riverside Tennis',
+    weekday: 'Tuesday',
+    startUtc: '23:00',
+    durationMinutes: 60,
+    priceLamports: 20_000_000,
   }),
   prepare: prepareBooking,
   encodeConfig: config => encodeJsonConfig(prepareBooking, config),
@@ -215,13 +222,18 @@ const booking: AutomationDeployer = {
 
 const receiptReward: AutomationDeployer = {
   typeId: 'comfi/receipt-reward@1',
-  authoringInstructions: 'Configuration fields: category (string, 48 UTF-8 bytes), reviewInstructions (string, 120 UTF-8 bytes), rewardLamports and minimumReceiptLamports (positive integers).',
   getMetadata: () => ({
     label: 'Receipt reward',
     provider: 'ComFi Reference Rewards Provider',
-    description: 'Deploys a per-pool charity receipt reward automation instance that verifies reviewer authority on its parent deployer and pays claimants atomically.',
+    description: 'Deploys per-pool charity receipt reward automation instances that verify reviewer authority on their parent deployer and pay claimants atomically.',
     deployerProgramId: REFERENCE_AUTOMATIONS_PROGRAM_ID,
     implementationProgramId: REFERENCE_AUTOMATIONS_PROGRAM_ID,
+  }),
+  defaultConfig: () => ({
+    category: 'Food pantry supplies',
+    reviewInstructions: 'Confirm an itemized receipt and that the claimant made the purchase.',
+    rewardLamports: 10_000_000,
+    minimumReceiptLamports: 25_000_000,
   }),
   prepare: prepareReceiptReward,
   encodeConfig: config => encodeJsonConfig(prepareReceiptReward, config),
@@ -243,17 +255,15 @@ export const automationDeployers = new AutomationDeployerFactory()
 automationDeployers.register(booking)
 automationDeployers.register(receiptReward)
 
-export const sampleAutomations: readonly AutomationDraft[] = [
+export const sampleDeployers: readonly AutomationDeployerSpec[] = [
   {
     typeId: booking.typeId,
-    title: 'Weekly tennis court rental',
-    description: 'Reserve a court at Riverside Tennis every Tuesday evening.',
-    config: { venue: 'Riverside Tennis', weekday: 'Tuesday', startUtc: '23:00', durationMinutes: 60, priceLamports: 20_000_000 },
+    title: 'Riverside Tennis Venue Deployer',
+    description: 'Deploys court reservation automations for pools sharing Riverside Tennis venue slot inventory.',
   },
   {
     typeId: receiptReward.typeId,
-    title: 'Charity receipt rewards',
-    description: 'Reward reviewed receipts for food pantry supplies.',
-    config: { category: 'Food pantry supplies', reviewInstructions: 'Confirm an itemized receipt and that the claimant made the purchase.', rewardLamports: 10_000_000, minimumReceiptLamports: 25_000_000 },
+    title: 'Charity Receipt Rewards Deployer',
+    description: 'Deploys donor-governed receipt reward automations verified by accredited charity reviewers.',
   },
 ]
