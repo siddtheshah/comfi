@@ -38,7 +38,7 @@ trap 'exit 143' TERM
 build_dir="$test_dir/source"
 mkdir -p "$build_dir/programs" "$build_dir/target/deploy"
 cp "$WORKSPACE_DIR"/{Anchor.toml,Cargo.toml,Cargo.lock} "$build_dir/"
-cp -R "$WORKSPACE_DIR"/programs/{comfi,user-account} "$build_dir/programs/"
+cp -R "$WORKSPACE_DIR"/programs/{comfi,user-account,reference-automations} "$build_dir/programs/"
 cp -R "$build_dir/programs" "$test_dir/original-programs"
 install -m 0600 "$build_dir/programs/comfi/localnet-keypair.json" "$build_dir/target/deploy/comfi-keypair.json"
 install -m 0600 "$build_dir/programs/user-account/localnet-keypair.json" "$build_dir/target/deploy/user_account-keypair.json"

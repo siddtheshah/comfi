@@ -1,85 +1,561 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { AnchorProvider, BN, Program, Wallet } from '@coral-xyz/anchor'
-import { Connection, Keypair, PublicKey, Transaction } from '@solana/web3.js'
-import { fetchAutomationAttachments, fetchPublishedAutomations, prepareAutomationPublication } from '../apps/web/src/automation-chain.ts'
-import { automationDeployers, sampleAutomations } from '../apps/web/src/automation-deployers.ts'
-import { buildGovernanceTransaction, fetchGovernance } from '../apps/web/src/governance.ts'
+import anchor from '@coral-xyz/anchor'
+import BN from 'bn.js'
+const { AnchorProvider, Program, Wallet } = anchor
+import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
+import {
+  buildDeployProviderInstanceInstruction,
+  buildFundAutomationVaultInstruction,
+  buildPrepareInstallationInstruction,
+  buildStageAutomationSpecInstruction,
+  deriveAutomationSettlementPda,
+  deriveAutomationVaultPda,
+  deriveInstallationPda,
+  deriveProposalSpecPda,
+  fetchPoolAutomationVault,
+  fetchPoolInstallations,
+  fetchPublishedDeployers,
+  inspectProgramDeployment,
+  prepareDeployerPublication,
+} from '../apps/web/src/automation-chain.ts'
+import {
+  REFERENCE_AUTOMATIONS_PROGRAM_ID,
+  automationDeployers,
+  sampleAutomations,
+} from '../apps/web/src/automation-deployers.ts'
+import { deriveAta, buildGovernanceTransaction, encodeAction, fetchGovernance } from '../apps/web/src/governance.ts'
 
 const rpc = new URL(process.env.COMFI_LOCALNET_RPC ?? 'http://127.0.0.1:8899')
 assert.ok(['127.0.0.1', 'localhost'].includes(rpc.hostname), 'Automation verification requires localnet.')
 const fixture = resolve(process.env.COMFI_LOCALNET_STATE_DIR ?? '.localnet')
 const readJson = async path => JSON.parse(await readFile(path, 'utf8'))
-const { pool: poolAddress, programId } = await readJson(process.env.COMFI_LOCALNET_STATE_DIR ? resolve(fixture, 'localnet.json') : 'localnet.json')
+const { pool: poolAddress, programId, mint: mintAddress } = await readJson(
+  process.env.COMFI_LOCALNET_STATE_DIR ? resolve(fixture, 'localnet.json') : 'localnet.json',
+)
 const creator = Keypair.fromSecretKey(Uint8Array.from(await readJson(resolve(fixture, 'creator.json'))))
 const connection = new Connection(rpc.toString(), 'confirmed')
 const pool = new PublicKey(poolAddress)
-const programKey = new PublicKey(programId)
+const comfiKey = new PublicKey(programId)
+const providerKey = new PublicKey(REFERENCE_AUTOMATIONS_PROGRAM_ID)
 const provider = new AnchorProvider(connection, new Wallet(creator), { commitment: 'confirmed' })
-const program = new Program(await readJson('target/idl/comfi.json'), provider)
-assert.ok(program.programId.equals(programKey), 'Localnet fixture and IDL must select the same program.')
-const [member] = PublicKey.findProgramAddressSync([Buffer.from('member'), pool.toBuffer(), creator.publicKey.toBuffer()], programKey)
+const comfi = new Program(await readJson('target/idl/comfi.json'), provider)
+const refProvider = new Program(await readJson('target/idl/reference_automations.json'), provider)
+assert.ok(comfi.programId.equals(comfiKey), 'Localnet fixture and ComFi IDL must select the same program.')
+assert.ok(refProvider.programId.equals(providerKey), 'Reference automations IDL must select the provider program.')
+
+const [member] = PublicKey.findProgramAddressSync(
+  [Buffer.from('member'), pool.toBuffer(), creator.publicKey.toBuffer()],
+  comfiKey,
+)
 const snapshot = () => fetchGovernance(connection, programId, poolAddress)
 const build = (state, action) => buildGovernanceTransaction(programId, creator.publicKey.toBase58(), state, action)
-const send = tx => provider.sendAndConfirm(tx)
+const send = (tx, signers = []) => provider.sendAndConfirm(tx, signers)
+const sha256 = text => createHash('sha256').update(text).digest()
 
 const initial = await snapshot()
-assert.ok(initial.pool.testingEnabled && initial.pool.currentCycle === 0n && initial.proposals.length === 0, 'Bootstrap a fresh cycle-zero testing pool.')
-const [booking, receipt] = sampleAutomations.map(sample => automationDeployers.prepare({
-  ...sample, title: `${sample.title} · Pool ${initial.pool.id}`,
-}))
-const published = await prepareAutomationPublication(programKey, creator.publicKey, booking, true)
-const draft = await prepareAutomationPublication(programKey, creator.publicKey, receipt, false)
-const malformed = await prepareAutomationPublication(programKey, creator.publicKey, {
-  ...sampleAutomations[0], config: [],
-}, true)
-await assert.rejects(send(new Transaction().add(malformed.instruction)), /InvalidAutomationManifest/)
-const create = (state, manifest) => build(state, { kind: 'create', action: { kind: 'AttachAutomation', manifest: manifest.toBase58() } })
-const missing = Keypair.generate().publicKey
-await assert.rejects(send(create(initial, missing)), /InvalidAutomationManifest|AccountDiscriminatorNotFound/)
-const mismatched = await prepareAutomationPublication(programKey, creator.publicKey, automationDeployers.prepare({
-  ...sampleAutomations[0], title: 'Changed booking',
-}), true)
-mismatched.instruction.data.set(published.instruction.data.subarray(8, 40), 8)
-mismatched.instruction.keys[1].pubkey = published.address
-await assert.rejects(send(new Transaction().add(mismatched.instruction)), /InvalidAutomationManifestSeed/)
-await send(new Transaction().add(published.instruction))
-await send(create(await snapshot(), published.address))
-await send(create(await snapshot(), published.address))
-await send(new Transaction().add(draft.instruction, ...create(await snapshot(), draft.address).instructions))
+assert.ok(
+  initial.pool.testingEnabled && initial.pool.currentCycle === 0n && initial.proposals.length === 0,
+  'Bootstrap a fresh cycle-zero testing pool.',
+)
 
-const catalog = await fetchPublishedAutomations(connection, programKey)
-assert.ok(catalog.some(item => published.matches(item)))
-assert.ok(!catalog.some(item => draft.matches(item)))
-const attached = () => fetchAutomationAttachments(connection, programKey, pool)
-assert.deepEqual(await attached(), [])
+const deployment = await inspectProgramDeployment(connection, providerKey)
+const venueOperator = Keypair.generate()
+const receiptReviewer = Keypair.generate()
+const externalClaimant = Keypair.generate()
 
-await program.methods.testRollCycle().accounts({ pool }).remainingAccounts([{ pubkey: member, isWritable: true, isSigner: false }]).rpc()
-let current = await snapshot()
-assert.equal(current.proposals.length, 3)
-for (const proposal of current.proposals) {
-  assert.equal(proposal.action.kind, 'AttachAutomation')
-  await send(build(current, { kind: 'vote', proposal, approve: true }))
-  await program.methods.testFinalizeProposal().accounts({ pool, proposal: new PublicKey(proposal.address) }).rpc()
+const [bookingDraft, rewardDraft] = sampleAutomations.map(sample =>
+  automationDeployers.prepare({ ...sample, title: `${sample.title} · Pool ${initial.pool.id}` }),
+)
+
+// 1. Deploy two provider AutomationDeployer accounts (listed booking, unlisted receipt rewards)
+const bookingPub = await prepareDeployerPublication(comfiKey, providerKey, creator.publicKey, bookingDraft, {
+  listed: true,
+  serviceAuthority: venueOperator.publicKey,
+  implementationProgramData: deployment.programData,
+})
+const rewardPub = await prepareDeployerPublication(comfiKey, providerKey, creator.publicKey, rewardDraft, {
+  listed: false,
+  serviceAuthority: receiptReviewer.publicKey,
+  implementationProgramData: deployment.programData,
+})
+
+// Negative check: publishing catalog entry before creating the on-chain AutomationDeployer fails
+await assert.rejects(
+  send(new Transaction().add(bookingPub.publishCatalogInstruction)),
+  /InvalidAutomationDeployer/,
+)
+
+await send(new Transaction().add(bookingPub.createDeployerInstruction, bookingPub.publishCatalogInstruction))
+await send(new Transaction().add(rewardPub.createDeployerInstruction, rewardPub.publishCatalogInstruction))
+
+const catalog = await fetchPublishedDeployers(connection, comfiKey)
+assert.ok(catalog.some(entry => bookingPub.matches(entry)))
+assert.ok(!catalog.some(entry => rewardPub.matches(entry)))
+
+// 2. Deploy per-pool Automation instances via parent AutomationDeployer & prepare ComFi links
+const bookingDeployInst = buildDeployProviderInstanceInstruction(
+  providerKey,
+  comfiKey,
+  creator.publicKey,
+  bookingPub.deployerAddress,
+  pool,
+)
+const rewardDeployInst = buildDeployProviderInstanceInstruction(
+  providerKey,
+  comfiKey,
+  creator.publicKey,
+  rewardPub.deployerAddress,
+  pool,
+)
+const bookingPrep = buildPrepareInstallationInstruction(
+  comfiKey,
+  creator.publicKey,
+  pool,
+  bookingPub.deployerAddress,
+  providerKey,
+  providerKey,
+  deployment.programData,
+  bookingDeployInst.instance,
+)
+const rewardPrep = buildPrepareInstallationInstruction(
+  comfiKey,
+  creator.publicKey,
+  pool,
+  rewardPub.deployerAddress,
+  providerKey,
+  providerKey,
+  deployment.programData,
+  rewardDeployInst.instance,
+)
+
+await send(new Transaction().add(bookingDeployInst.instruction, bookingPrep.instruction))
+await send(new Transaction().add(rewardDeployInst.instruction, rewardPrep.instruction))
+
+// Verify parent deployer tracked deployed_instances = 1, active_installations = 0 (zero treasury access!)
+let onChainBookingDeployer = await refProvider.account.automationDeployer.fetch(bookingPub.deployerAddress)
+assert.equal(onChainBookingDeployer.deployedInstances.toNumber(), 1)
+assert.equal(onChainBookingDeployer.activeInstallations.toNumber(), 0)
+
+// 3. Stage & propose SOL vault configuration + both InstallAutomation proposals in cycle 0
+let state = await snapshot()
+const vaultSpec = await buildStageAutomationSpecInstruction(comfiKey, creator.publicKey, pool, {
+  kind: 'ConfigureVault',
+  installation: SystemProgram.programId.toBase58(),
+  expectedGeneration: 0n,
+  expectedConfigRevision: 0n,
+  approvedDeploymentSlot: 0n,
+  expiresAt: 0n,
+  updateConfig: false,
+  configBytes: new Uint8Array(),
+  policy: null,
+  governance: null,
+  calls: [],
+  vaultRecipients: {
+    creditedClosureRecipient: creator.publicKey.toBase58(),
+    rentClosureRecipient: creator.publicKey.toBase58(),
+    unsolicitedClosureRecipient: creator.publicKey.toBase58(),
+  },
+})
+await send(
+  new Transaction().add(
+    vaultSpec.instruction,
+    ...build(state, { kind: 'create', action: { kind: 'ConfigureAutomationVault', specHashHex: vaultSpec.specHashHex } }).instructions,
+  ),
+)
+
+state = await snapshot()
+const bookingSpec = await buildStageAutomationSpecInstruction(comfiKey, creator.publicKey, pool, {
+  kind: 'Install',
+  installation: bookingPrep.installation.toBase58(),
+  expectedGeneration: 0n,
+  expectedConfigRevision: 0n,
+  approvedDeploymentSlot: deployment.deployedSlot,
+  expiresAt: 0n,
+  updateConfig: true,
+  configBytes: bookingPub.defaultConfig,
+  policy: {
+    recipient: bookingDeployInst.instanceAuthority.toBase58(),
+    startTs: state.now - 60n,
+    expiryTs: state.now + 86_400n * 30n,
+    lifetimeCapLamports: 60_000_000n,
+    perDrawCapLamports: 20_000_000n,
+    windowSeconds: 604_800n,
+    windowCapLamports: 20_000_000n,
+  },
+  governance: {
+    voteThreshold: 6667,
+    timelockSeconds: 0n,
+    deadlineCycles: 1n,
+    executionMode: 'threshold_met',
+    maxPendingProposals: 1,
+    proposalRentPayer: creator.publicKey.toBase58(),
+  },
+  calls: [],
+  vaultRecipients: null,
+})
+await send(
+  new Transaction().add(
+    bookingSpec.instruction,
+    ...build(state, {
+      kind: 'create',
+      action: { kind: 'InstallAutomation', installation: bookingPrep.installation.toBase58(), specHashHex: bookingSpec.specHashHex },
+    }).instructions,
+  ),
+)
+
+state = await snapshot()
+const rewardSpec = await buildStageAutomationSpecInstruction(comfiKey, creator.publicKey, pool, {
+  kind: 'Install',
+  installation: rewardPrep.installation.toBase58(),
+  expectedGeneration: 0n,
+  expectedConfigRevision: 0n,
+  approvedDeploymentSlot: deployment.deployedSlot,
+  expiresAt: 0n,
+  updateConfig: true,
+  configBytes: rewardPub.defaultConfig,
+  policy: {
+    recipient: rewardDeployInst.instanceAuthority.toBase58(),
+    startTs: state.now - 60n,
+    expiryTs: state.now + 86_400n * 30n,
+    lifetimeCapLamports: 30_000_000n,
+    perDrawCapLamports: 10_000_000n,
+    windowSeconds: 0n,
+    windowCapLamports: 0n,
+  },
+  governance: {
+    voteThreshold: 6667,
+    timelockSeconds: 0n,
+    deadlineCycles: 1n,
+    executionMode: 'threshold_met',
+    maxPendingProposals: 1,
+    proposalRentPayer: creator.publicKey.toBase58(),
+  },
+  calls: [],
+  vaultRecipients: null,
+})
+await send(
+  new Transaction().add(
+    rewardSpec.instruction,
+    ...build(state, {
+      kind: 'create',
+      action: { kind: 'InstallAutomation', installation: rewardPrep.installation.toBase58(), specHashHex: rewardSpec.specHashHex },
+    }).instructions,
+  ),
+)
+
+// Negative check: referencing a missing installation or wrong spec hash in create_proposal fails
+state = await snapshot()
+await assert.rejects(
+  send(
+    build(state, {
+      kind: 'create',
+      action: { kind: 'InstallAutomation', installation: Keypair.generate().publicKey.toBase58(), specHashHex: bookingSpec.specHashHex },
+    }),
+  ),
+  /InvalidAutomationInstallation/,
+)
+
+const [globalPda] = PublicKey.findProgramAddressSync([Buffer.from('global')], comfiKey)
+const tokenProgramId = new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA')
+const creatorUsdc = deriveAta(creator.publicKey, new PublicKey(mintAddress))
+const rollCycle = () =>
+  comfi.methods
+    .testRollCycle()
+    .accounts({ pool })
+    .remainingAccounts([{ pubkey: member, isWritable: true, isSigner: false }])
+    .rpc()
+const topUpCreator = amount =>
+  comfi.methods
+    .deposit(new BN(amount))
+    .accounts({
+      memberWallet: creator.publicKey,
+      global: globalPda,
+      pool,
+      member,
+      sourceUsdc: creatorUsdc,
+      vault: new PublicKey(initial.pool.vault),
+      tokenProgram: tokenProgramId,
+    })
+    .rpc()
+
+// 4. Advance to cycle 1, vote & finalize all 3 proposals, advance to cycle 2 & execute
+await rollCycle()
+
+state = await snapshot()
+assert.equal(state.proposals.length, 3)
+for (const p of state.proposals) {
+  await send(build(state, { kind: 'vote', proposal: p, approve: true }))
+  await comfi.methods.testFinalizeProposal().accounts({ pool, proposal: new PublicKey(p.address) }).rpc()
 }
-current = await snapshot()
-for (const proposal of current.proposals) {
-  assert.equal(proposal.state, 'Executable')
-  assert.throws(() => build(current, { kind: 'execute', proposal }), /timelock\/cycle delay/)
-  const optimistic = { ...current, pool: { ...current.pool, currentCycle: proposal.executableCycle } }
-  await assert.rejects(send(build(optimistic, { kind: 'execute', proposal })), /ExecutionCycleNotReached/)
+
+await topUpCreator(10_000_000)
+await rollCycle()
+state = await snapshot()
+for (const p of [...state.proposals].reverse()) {
+  await send(build(state, { kind: 'execute', proposal: p }))
 }
-assert.deepEqual(await attached(), [])
-await program.methods.testSetCycle(new BN(2)).accounts({ pool }).rpc()
-current = await snapshot()
-const ascending = [...current.proposals].reverse()
-for (const proposal of ascending) await send(build(current, { kind: 'execute', proposal }))
-const [link] = PublicKey.findProgramAddressSync([
-  Buffer.from('automation_attachment'), pool.toBuffer(), published.address.toBuffer(),
-], programKey)
-const attachedBooking = await program.account.automationAttachment.fetch(link)
-assert.equal(attachedBooking.proposal.toBase58(), ascending[0].address)
-assert.deepEqual((await attached()).sort(), [published.address.toBase58(), draft.address.toBase58()].sort())
-assert.ok((await snapshot()).proposals.every(proposal => proposal.state === 'Executed'))
-console.log('Verified published booking and unlisted receipt reward through localnet attachment governance.')
+
+// Verify CPI install hook mutated parent deployer active_installations = 1 on both deployers
+onChainBookingDeployer = await refProvider.account.automationDeployer.fetch(bookingPub.deployerAddress)
+let onChainRewardDeployer = await refProvider.account.automationDeployer.fetch(rewardPub.deployerAddress)
+assert.equal(onChainBookingDeployer.activeInstallations.toNumber(), 1)
+assert.equal(onChainRewardDeployer.activeInstallations.toNumber(), 1)
+
+const activeInstallations = await fetchPoolInstallations(connection, comfiKey, pool)
+assert.equal(activeInstallations.length, 2)
+assert.ok(activeInstallations.every(inst => inst.status === 'Active' && inst.generation === 1n))
+
+// 5. Fund PoolAutomationVault with 100M credited lamports + 5M unsolicited lamports
+const vaultPda = deriveAutomationVaultPda(comfiKey, pool)
+await send(
+  new Transaction().add(
+    buildFundAutomationVaultInstruction(comfiKey, creator.publicKey, pool, 100_000_000n),
+    SystemProgram.transfer({ fromPubkey: creator.publicKey, toPubkey: vaultPda, lamports: 5_000_000 }),
+  ),
+)
+let vaultState = await fetchPoolAutomationVault(connection, comfiKey, pool)
+assert.equal(vaultState.creditedLamports, 100_000_000n)
+assert.equal(vaultState.spendableLamports, 100_000_000n)
+assert.equal(vaultState.unsolicitedLamports, 5_000_000n)
+
+// 6. Execute weekly court booking -> interacts with parent deployer, pulls 20M SOL, pays venueOperator
+const bookingReq1 = sha256('booking-slot-2026-w50')
+const bookingSettlement1 = deriveAutomationSettlementPda(comfiKey, bookingPrep.installation, 1n, bookingReq1)
+await refProvider.methods
+  .bookWeeklySlot(new BN(202650), [...bookingReq1])
+  .accounts({
+    payer: creator.publicKey,
+    serviceAuthority: venueOperator.publicKey,
+    automation: bookingDeployInst.instance,
+    parentDeployer: bookingPub.deployerAddress,
+    instanceAuthority: bookingDeployInst.instanceAuthority,
+    comfiProgram: comfiKey,
+    pool,
+    installation: bookingPrep.installation,
+    automationVault: vaultPda,
+    policyRecipient: bookingDeployInst.instanceAuthority,
+    venuePayout: venueOperator.publicKey,
+    implementationProgram: providerKey,
+    implementationProgramData: deployment.programData,
+    settlement: bookingSettlement1,
+    systemProgram: SystemProgram.programId,
+  })
+  .signers([venueOperator])
+  .rpc()
+
+assert.equal(await connection.getBalance(venueOperator.publicKey, 'confirmed'), 20_000_000)
+onChainBookingDeployer = await refProvider.account.automationDeployer.fetch(bookingPub.deployerAddress)
+assert.equal(onChainBookingDeployer.reservedSlotKey.toNumber(), 202650)
+assert.equal(onChainBookingDeployer.totalSettledLamports.toNumber(), 20_000_000)
+
+// Negative checks: parent deployer prevents double-booking same slot; weekly window cap blocks second slot in same window
+const bookingReq2 = sha256('booking-slot-2026-w50-dup')
+await assert.rejects(
+  refProvider.methods
+    .bookWeeklySlot(new BN(202650), [...bookingReq2])
+    .accounts({
+      payer: creator.publicKey,
+      serviceAuthority: venueOperator.publicKey,
+      automation: bookingDeployInst.instance,
+      parentDeployer: bookingPub.deployerAddress,
+      instanceAuthority: bookingDeployInst.instanceAuthority,
+      comfiProgram: comfiKey,
+      pool,
+      installation: bookingPrep.installation,
+      automationVault: vaultPda,
+      policyRecipient: bookingDeployInst.instanceAuthority,
+      venuePayout: venueOperator.publicKey,
+      implementationProgram: providerKey,
+      implementationProgramData: deployment.programData,
+      settlement: deriveAutomationSettlementPda(comfiKey, bookingPrep.installation, 1n, bookingReq2),
+      systemProgram: SystemProgram.programId,
+    })
+    .signers([venueOperator])
+    .rpc(),
+  /SlotAlreadyBookedOnDeployer/,
+)
+
+const bookingReq3 = sha256('booking-slot-2026-w51-early')
+await assert.rejects(
+  refProvider.methods
+    .bookWeeklySlot(new BN(202651), [...bookingReq3])
+    .accounts({
+      payer: creator.publicKey,
+      serviceAuthority: venueOperator.publicKey,
+      automation: bookingDeployInst.instance,
+      parentDeployer: bookingPub.deployerAddress,
+      instanceAuthority: bookingDeployInst.instanceAuthority,
+      comfiProgram: comfiKey,
+      pool,
+      installation: bookingPrep.installation,
+      automationVault: vaultPda,
+      policyRecipient: bookingDeployInst.instanceAuthority,
+      venuePayout: venueOperator.publicKey,
+      implementationProgram: providerKey,
+      implementationProgramData: deployment.programData,
+      settlement: deriveAutomationSettlementPda(comfiKey, bookingPrep.installation, 1n, bookingReq3),
+      systemProgram: SystemProgram.programId,
+    })
+    .signers([venueOperator])
+    .rpc(),
+  /AutomationAllowanceInsufficient/,
+)
+
+// 7. Execute charity receipt reward -> verifies reviewer on parent deployer & pays external non-member claimant
+const receiptHash = sha256('receipt-food-pantry-001')
+const rewardReq1 = sha256('claim-req-001')
+const [claimRecord] = PublicKey.findProgramAddressSync(
+  [Buffer.from('receipt_claim'), rewardDeployInst.instance.toBuffer(), receiptHash],
+  providerKey,
+)
+await refProvider.methods
+  .claimReceiptReward([...receiptHash], 'Food pantry supplies', new BN(30_000_000), [...rewardReq1])
+  .accounts({
+    payer: creator.publicKey,
+    reviewer: receiptReviewer.publicKey,
+    automation: rewardDeployInst.instance,
+    parentDeployer: rewardPub.deployerAddress,
+    claimRecord,
+    instanceAuthority: rewardDeployInst.instanceAuthority,
+    claimant: externalClaimant.publicKey,
+    comfiProgram: comfiKey,
+    pool,
+    installation: rewardPrep.installation,
+    automationVault: vaultPda,
+    policyRecipient: rewardDeployInst.instanceAuthority,
+    implementationProgram: providerKey,
+    implementationProgramData: deployment.programData,
+    settlement: deriveAutomationSettlementPda(comfiKey, rewardPrep.installation, 1n, rewardReq1),
+    systemProgram: SystemProgram.programId,
+  })
+  .signers([receiptReviewer])
+  .rpc()
+
+assert.equal(await connection.getBalance(externalClaimant.publicKey, 'confirmed'), 10_000_000)
+onChainRewardDeployer = await refProvider.account.automationDeployer.fetch(rewardPub.deployerAddress)
+assert.equal(onChainRewardDeployer.totalSettledOperations.toNumber(), 1)
+assert.equal(onChainRewardDeployer.totalSettledLamports.toNumber(), 10_000_000)
+
+// Duplicate receipt rejected even under a brand-new request_id
+const rewardReqDup = sha256('claim-req-002-different-id')
+await assert.rejects(
+  refProvider.methods
+    .claimReceiptReward([...receiptHash], 'Food pantry supplies', new BN(30_000_000), [...rewardReqDup])
+    .accounts({
+      payer: creator.publicKey,
+      reviewer: receiptReviewer.publicKey,
+      automation: rewardDeployInst.instance,
+      parentDeployer: rewardPub.deployerAddress,
+      claimRecord,
+      instanceAuthority: rewardDeployInst.instanceAuthority,
+      claimant: externalClaimant.publicKey,
+      comfiProgram: comfiKey,
+      pool,
+      installation: rewardPrep.installation,
+      automationVault: vaultPda,
+      policyRecipient: rewardDeployInst.instanceAuthority,
+      implementationProgram: providerKey,
+      implementationProgramData: deployment.programData,
+      settlement: deriveAutomationSettlementPda(comfiKey, rewardPrep.installation, 1n, rewardReqDup),
+      systemProgram: SystemProgram.programId,
+    })
+    .signers([receiptReviewer])
+    .rpc(),
+  /already in use/,
+)
+
+// 8. Exercise automation-originated InvokeAutomation proposal + ordered CPI call batch + UninstallAutomation
+state = await snapshot()
+const callTag = sha256('governed-audit-note-1')
+const recordCallDisc = createHash('sha256').update('global:record_governed_call').digest().subarray(0, 8)
+const invokeSpec = await buildStageAutomationSpecInstruction(comfiKey, creator.publicKey, pool, {
+  kind: 'Invoke',
+  installation: bookingPrep.installation.toBase58(),
+  expectedGeneration: 1n,
+  expectedConfigRevision: 1n,
+  approvedDeploymentSlot: deployment.deployedSlot,
+  expiresAt: state.now + 3600n,
+  updateConfig: false,
+  configBytes: new Uint8Array(),
+  policy: null,
+  governance: null,
+  calls: [{
+    instructionData: Buffer.concat([recordCallDisc, callTag]),
+    accounts: [
+      { pubkey: bookingDeployInst.instance.toBase58(), isWritable: true },
+      { pubkey: bookingPub.deployerAddress.toBase58(), isWritable: true },
+    ],
+  }],
+  vaultRecipients: null,
+})
+await send(new Transaction().add(invokeSpec.instruction))
+
+const invokeAction = {
+  kind: 'InvokeAutomation',
+  installation: bookingPrep.installation.toBase58(),
+  specHashHex: invokeSpec.specHashHex,
+}
+const nextPropBuf = Buffer.alloc(8)
+nextPropBuf.writeBigUInt64LE(state.pool.nextProposalId, 0)
+const [autoProposalPda] = PublicKey.findProgramAddressSync(
+  [Buffer.from('proposal'), pool.toBuffer(), nextPropBuf],
+  comfiKey,
+)
+await refProvider.methods
+  .submitAutomationProposal(Buffer.from(encodeAction(invokeAction)))
+  .accounts({
+    providerAuthority: creator.publicKey,
+    proposalRentPayer: creator.publicKey,
+    automation: bookingDeployInst.instance,
+    parentDeployer: bookingPub.deployerAddress,
+    instanceAuthority: bookingDeployInst.instanceAuthority,
+    comfiProgram: comfiKey,
+    pool,
+    installation: bookingPrep.installation,
+    implementationProgram: providerKey,
+    implementationProgramData: deployment.programData,
+    proposalSpec: deriveProposalSpecPda(comfiKey, pool, invokeSpec.specHash),
+    proposal: autoProposalPda,
+    systemProgram: SystemProgram.programId,
+  })
+  .rpc()
+
+state = await snapshot()
+const createdAutoProp = state.proposals.find(p => p.address === autoProposalPda.toBase58())
+assert.ok(createdAutoProp && createdAutoProp.origin === 'automation')
+
+// Also propose UninstallAutomation on reward installation
+await send(build(state, { kind: 'create', action: { kind: 'UninstallAutomation', installation: rewardPrep.installation.toBase58() } }))
+
+await topUpCreator(10_000_000)
+await rollCycle()
+state = await snapshot()
+for (const p of state.proposals.filter(p => p.state !== 'Executed')) {
+  await send(build(state, { kind: 'vote', proposal: p, approve: true }))
+  const afterVote = await snapshot()
+  const updated = afterVote.proposals.find(item => item.address === p.address)
+  await send(build(afterVote, { kind: 'finalize', proposal: updated }))
+  state = await snapshot()
+}
+await topUpCreator(10_000_000)
+await rollCycle()
+state = await snapshot()
+for (const p of state.proposals.filter(p => p.state === 'Executable').reverse()) {
+  await send(build(state, { kind: 'execute', proposal: p }))
+}
+
+onChainBookingDeployer = await refProvider.account.automationDeployer.fetch(bookingPub.deployerAddress)
+onChainRewardDeployer = await refProvider.account.automationDeployer.fetch(rewardPub.deployerAddress)
+assert.equal(onChainBookingDeployer.totalSettledOperations.toNumber(), 2)
+assert.equal(onChainRewardDeployer.activeInstallations.toNumber(), 0)
+
+const finalInstallations = await fetchPoolInstallations(connection, comfiKey, pool)
+assert.equal(finalInstallations.find(i => i.address === rewardPrep.installation.toBase58())?.status, 'Uninstalled')
+vaultState = await fetchPoolAutomationVault(connection, comfiKey, pool)
+assert.equal(vaultState.creditedLamports, 70_000_000n)
+assert.equal(vaultState.unsolicitedLamports, 5_000_000n)
+
+console.log('Verified ADR 0007 AutomationDeployer, per-pool Automation instances, parent-deployer interaction, SOL vault pull settlement, automation-originated InvokeAutomation, and UninstallAutomation on localnet.')

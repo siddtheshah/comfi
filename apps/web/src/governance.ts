@@ -1,9 +1,21 @@
 import { Buffer } from 'buffer'
 import { Connection, PublicKey, SystemProgram, Transaction, TransactionInstruction, type AccountMeta } from '@solana/web3.js'
+import {
+  AUTOMATION_DISCRIMINATORS,
+  BPF_LOADER_UPGRADEABLE_PROGRAM_ID,
+  decodeAutomationInstallation,
+  decodeAutomationProposalSpec,
+  deriveDispatchAuthorityPda,
+  deriveProgramDataAddress,
+  deriveProposalSpecPda,
+  type AutomationInstallation,
+  type AutomationProposalSpec,
+} from './automation-chain.ts'
 import { decodePoolAccountData, fetchVaultBalanceAtomic, formatUsdc, toBase58, type OnChainPool, type ExecutionMode } from './solana.ts'
 
 export const genericProposalKinds = ['SetSpenderLimit', 'ApproveWithdrawal', 'ConfigurationModification', 'ClosePool', 'EvictMember', 'AdmitMember'] as const
-export const proposalKinds = [...genericProposalKinds, 'AttachAutomation'] as const
+export const automationProposalKinds = ['InstallAutomation', 'ConfigureAutomation', 'InvokeAutomation', 'UninstallAutomation', 'ConfigureAutomationVault'] as const
+export const proposalKinds = [...genericProposalKinds, ...automationProposalKinds] as const
 export type ProposalKind = typeof proposalKinds[number]
 export type Configuration = {
   voteThreshold: number; cycleDurationSeconds: bigint; memberObligationAmount: bigint
@@ -17,7 +29,11 @@ export type ProposalAction =
   | { kind: 'ClosePool' }
   | { kind: 'EvictMember'; member: string }
   | { kind: 'AdmitMember'; candidateWallet: string; vouchedBy: string }
-  | { kind: 'AttachAutomation'; manifest: string }
+  | { kind: 'InstallAutomation'; installation: string; specHashHex: string }
+  | { kind: 'ConfigureAutomation'; installation: string; specHashHex: string }
+  | { kind: 'InvokeAutomation'; installation: string; specHashHex: string }
+  | { kind: 'UninstallAutomation'; installation: string }
+  | { kind: 'ConfigureAutomationVault'; specHashHex: string }
 export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected'
 export type ProposalOrigin = 'member' | 'automation'
 export type Proposal = { address: string; pool: string; id: bigint; proposer: string; origin: ProposalOrigin; action: ProposalAction; yesVotes: number; noVotes: number; votingCycle: bigint; deadlineCycle: bigint; executableCycle: bigint; deadline: bigint; executableAfter: bigint; state: ProposalState; executionMode: ExecutionMode; voteThreshold: number; targetIsVoter?: boolean }
@@ -52,7 +68,18 @@ export type Withdrawal = {
   justificationHash: string; requiresProposal: boolean; status: 'Pending' | 'Spent' | 'Cancelled'
 }
 export type SpenderCycle = { address: string; pool: string; member: string; cycle: bigint; cap: bigint; spent: bigint }
-export type GovernanceSnapshot = { pool: OnChainPool; proposals: Proposal[]; members: VotingMember[]; withdrawals: Withdrawal[]; receipts: { proposal: string; voter: string }[]; now: bigint; usdcMint?: string }
+export type GovernanceSnapshot = {
+  pool: OnChainPool
+  proposals: Proposal[]
+  members: VotingMember[]
+  withdrawals: Withdrawal[]
+  receipts: { proposal: string; voter: string }[]
+  now: bigint
+  usdcMint?: string
+  installations?: AutomationInstallation[]
+  automationSpecs?: Record<string, AutomationProposalSpec>
+  programDataByProgram?: Record<string, string | null>
+}
 export type TreasurySnapshot = {
   pool: ReturnType<typeof decodePoolAccountData>
   members: VotingMember[]
@@ -82,13 +109,14 @@ class Reader {
   u128() { const low = this.u64(); return low + (this.u64() << 64n) }
   i64() { return this.view.getBigInt64(this.take(8), true) }
   bytes32() { return this.bytes.subarray(this.take(32), this.offset) }
+  hex32() { return Buffer.from(this.bytes32()).toString('hex') }
   key() { return toBase58(this.bytes32()) }
   enum<T>(values: readonly T[]): T { const value = values[this.u8()]; if (value === undefined) throw new Error('Invalid governance enum tag'); return value }
   bool() { return this.enum([false, true]) }
   mode(): ExecutionMode { return this.enum(['on_deadline', 'threshold_met'] as const) }
   optionKey() { return this.bool() ? this.key() : null }
 }
-export function decodeProposal(address: string, bytes: Uint8Array): Proposal {
+export function decodeProposal(address: string, bytes: Uint8Array, automationProposers?: ReadonlySet<string>): Proposal {
   new PublicKey(address)
   const r = new Reader(bytes, 'Proposal')
   const pool = r.key(), id = r.u64(), proposer = r.key(), kind = r.enum(proposalKinds)
@@ -97,7 +125,17 @@ export function decodeProposal(address: string, bytes: Uint8Array): Proposal {
     case 'SetSpenderLimit': action = { kind, member: r.key(), cap: r.u64() }; break
     case 'ApproveWithdrawal': action = { kind, request: r.key() }; break
     case 'EvictMember': action = { kind, member: r.key() }; break
-    case 'AttachAutomation': action = { kind, manifest: r.key() }; break
+    case 'InstallAutomation':
+    case 'ConfigureAutomation':
+    case 'InvokeAutomation':
+      action = { kind, installation: r.key(), specHashHex: r.hex32() }
+      break
+    case 'UninstallAutomation':
+      action = { kind, installation: r.key() }
+      break
+    case 'ConfigureAutomationVault':
+      action = { kind, specHashHex: r.hex32() }
+      break
     case 'AdmitMember': action = { kind, candidateWallet: r.key(), vouchedBy: r.key() }; break
     case 'ClosePool': action = { kind }; break
     case 'ConfigurationModification': action = { kind, voteThreshold: r.u32(), cycleDurationSeconds: r.i64(), memberObligationAmount: r.u64(), spenderLimitDeadlineCycles: r.u64(), withdrawalDeadlineCycles: r.u64(), configModificationDeadlineCycles: r.u64(), spenderLimitExecutionMode: r.mode(), withdrawalExecutionMode: r.mode(), configModificationExecutionMode: r.mode() }; break
@@ -108,8 +146,8 @@ export function decodeProposal(address: string, bytes: Uint8Array): Proposal {
   const executionMode = r.mode(), voteThreshold = r.u32()
   if (voteThreshold < 100 || voteThreshold > 10_000) throw new Error('Invalid proposal vote threshold')
   const targetIsVoter = r.remaining() > 0 ? r.bool() : false
-  // The current program's only proposal creation instruction requires a Member PDA.
-  return { address, pool, id, proposer, origin: 'member', action, yesVotes, noVotes, votingCycle, deadlineCycle, executableCycle, deadline, executableAfter, state, executionMode, voteThreshold, targetIsVoter }
+  const origin: ProposalOrigin = automationProposers?.has(proposer) ? 'automation' : 'member'
+  return { address, pool, id, proposer, origin, action, yesVotes, noVotes, votingCycle, deadlineCycle, executableCycle, deadline, executableAfter, state, executionMode, voteThreshold, targetIsVoter }
 }
 export function decodeVotingMember(address: string, bytes: Uint8Array): VotingMember {
   new PublicKey(address)
@@ -208,8 +246,34 @@ export async function fetchGovernance(connection: Connection, programId: string,
   if (!info || !info.owner.equals(program)) throw new Error('Pool account missing or owned by another program')
   const decoded = decodePoolAccountData(address, info.data)
   const balance = await fetchVaultBalanceAtomic(connection.rpcEndpoint, decoded.vault, 'confirmed')
-  const lists = await Promise.all((['Proposal', 'Member', 'WithdrawalRequest'] as const).map(name => connection.getProgramAccounts(program, { commitment: 'confirmed', filters: [accountFilter(name), poolFilter(address)] })))
-  const proposals = lists[0].map(a => decodeProposal(a.pubkey.toBase58(), a.account.data)).sort((a,b) => a.id > b.id ? -1 : a.id < b.id ? 1 : 0)
+  const [lists, installationAccounts, specAccounts] = await Promise.all([
+    Promise.all((['Proposal', 'Member', 'WithdrawalRequest'] as const).map(name => connection.getProgramAccounts(program, { commitment: 'confirmed', filters: [accountFilter(name), poolFilter(address)] }))),
+    connection.getProgramAccounts(program, {
+      commitment: 'confirmed',
+      filters: [{ memcmp: { offset: 0, bytes: toBase58(AUTOMATION_DISCRIMINATORS.AutomationInstallation) } }, poolFilter(address)],
+    }),
+    connection.getProgramAccounts(program, {
+      commitment: 'confirmed',
+      filters: [{ memcmp: { offset: 0, bytes: toBase58(AUTOMATION_DISCRIMINATORS.AutomationProposalSpec) } }, poolFilter(address)],
+    }),
+  ])
+  const installations = installationAccounts.map(a => decodeAutomationInstallation(a.pubkey.toBase58(), a.account.data))
+  const installationSet = new Set(installations.map(i => i.address))
+  const automationSpecs: Record<string, AutomationProposalSpec> = {}
+  for (const acc of specAccounts) {
+    const parsedSpec = decodeAutomationProposalSpec(acc.pubkey.toBase58(), acc.account.data)
+    automationSpecs[parsedSpec.specHashHex] = parsedSpec
+  }
+  const uniqueImplPrograms = [...new Set(installations.map(i => i.implementationProgram))]
+  const programDataByProgram: Record<string, string | null> = {}
+  await Promise.all(uniqueImplPrograms.map(async impl => {
+    const implKey = new PublicKey(impl)
+    const progInfo = await connection.getAccountInfo(implKey, 'confirmed')
+    programDataByProgram[impl] = progInfo?.owner.equals(BPF_LOADER_UPGRADEABLE_PROGRAM_ID)
+      ? deriveProgramDataAddress(implKey).toBase58()
+      : null
+  }))
+  const proposals = lists[0].map(a => decodeProposal(a.pubkey.toBase58(), a.account.data, installationSet)).sort((a,b) => a.id > b.id ? -1 : a.id < b.id ? 1 : 0)
   const members = lists[1].map(a => decodeVotingMember(a.pubkey.toBase58(), a.account.data))
   const withdrawals = lists[2].map(a => decodeWithdrawal(a.pubkey.toBase58(), a.account.data))
   const receiptLists = await Promise.all(proposals.map(p => connection.getProgramAccounts(program, { commitment: 'confirmed', filters: [accountFilter('VoteReceipt'), { memcmp: { offset: 8, bytes: p.address } }] })))
@@ -222,7 +286,18 @@ export async function fetchGovernance(connection: Connection, programId: string,
   const time = await connection.getBlockTime(slot)
   if (time === null) throw new Error('RPC did not provide chain time')
   const usdcMint = globalInfo && globalInfo.data.length >= 72 ? toBase58(globalInfo.data.subarray(40, 72)) : undefined
-  return { pool: { ...decoded, vaultBalanceAtomic: balance, balanceUsdc: formatUsdc(balance) }, proposals, members, withdrawals, receipts, now: BigInt(time), usdcMint }
+  return {
+    pool: { ...decoded, vaultBalanceAtomic: balance, balanceUsdc: formatUsdc(balance) },
+    proposals,
+    members,
+    withdrawals,
+    receipts,
+    now: BigInt(time),
+    usdcMint,
+    installations,
+    automationSpecs,
+    programDataByProgram,
+  }
 }
 function metrics(pool: OnChainPool) { if (!pool.metrics) throw new Error('Governance requires the current pool account layout'); return pool.metrics }
 function governanceVoterCount(m: ReturnType<typeof metrics>) {
@@ -230,14 +305,17 @@ function governanceVoterCount(m: ReturnType<typeof metrics>) {
     ? m.fundedMemberCount
     : m.votingMemberCount
 }
+export function isAutomationProposalKind(kind: ProposalKind): boolean {
+  return (automationProposalKinds as readonly string[]).includes(kind)
+}
 export function requiredVotes(pool: OnChainPool, p: Proposal): number {
   const m = metrics(pool)
   if (!Number.isInteger(p.voteThreshold) || p.voteThreshold < 100 || p.voteThreshold > 10_000) throw new Error('Invalid proposal vote threshold')
-  const critical = ['SetSpenderLimit', 'ConfigurationModification', 'EvictMember', 'AttachAutomation'].includes(p.action.kind)
+  const critical = ['SetSpenderLimit', 'ConfigurationModification', 'EvictMember', 'InstallAutomation', 'ConfigureAutomationVault'].includes(p.action.kind)
   const bps = Math.max(p.voteThreshold, critical ? 6667 : 5001)
   const base = governanceVoterCount(m)
   const count = p.action.kind === 'ClosePool' ? (m.fundedMemberCount || pool.memberCount) : (p.action.kind === 'EvictMember' && p.targetIsVoter) ? base - 1 : base
-  if (p.action.kind === 'AttachAutomation') {
+  if (isAutomationProposalKind(p.action.kind)) {
     const duration = p.deadlineCycle < p.votingCycle ? 1n : p.deadlineCycle - p.votingCycle + 1n
     return Number((BigInt(Math.max(1, count)) * duration * BigInt(bps) + 9999n) / 10_000n)
   }
@@ -272,7 +350,7 @@ export function votingPower(pool: OnChainPool, member: VotingMember | undefined,
   if (!member.isFunded || member.fundedCycle !== pool.currentCycle || member.depositedTotal < pool.memberObligationAmountAtomic) return { eligible: false, reason: 'You must be funded for the current cycle.' }
   if (action.kind === 'ClosePool') return { eligible: true, reason: 'Funded members can vote for closure.' }
   if (m.votingMaturationCycles > 0n && !member.isMaturedVoter) return { eligible: false, reason: 'Your funded streak has not matured for voting.' }
-  if (action.kind === 'AttachAutomation') return { eligible: true, reason: 'Eligible to vote on this attachment.' }
+  if (isAutomationProposalKind(action.kind)) return { eligible: true, reason: 'Eligible to vote on this automation governance action.' }
   return { eligible: true, reason: '1 member = 1 vote. Streak establishes eligibility, not extra weight.' }
 }
 function u64(value: bigint, signed = false) {
@@ -280,6 +358,10 @@ function u64(value: bigint, signed = false) {
   const b = Buffer.alloc(8); const view = new DataView(b.buffer, b.byteOffset, b.byteLength); if (signed) view.setBigInt64(0, value, true); else view.setBigUint64(0, value, true); return b
 }
 function keyBytes(value: string) { return new PublicKey(value).toBuffer() }
+function hex32Bytes(value: string) {
+  if (!/^[0-9a-fA-F]{64}$/.test(value)) throw new Error('Expected a 32-byte hex digest')
+  return Buffer.from(value, 'hex')
+}
 export function parseUsdc(value: string): bigint {
   if (!/^\d+(\.\d{1,6})?$/.test(value)) throw new Error('Enter a non-negative USDC amount with at most 6 decimals')
   const [whole, fraction = ''] = value.split('.')
@@ -294,7 +376,17 @@ export function encodeAction(action: ProposalAction): Buffer {
     case 'SetSpenderLimit': payload = [keyBytes(action.member), u64(action.cap)]; break
     case 'ApproveWithdrawal': payload = [keyBytes(action.request)]; break
     case 'EvictMember': payload = [keyBytes(action.member)]; break
-    case 'AttachAutomation': payload = [keyBytes(action.manifest)]; break
+    case 'InstallAutomation':
+    case 'ConfigureAutomation':
+    case 'InvokeAutomation':
+      payload = [keyBytes(action.installation), hex32Bytes(action.specHashHex)]
+      break
+    case 'UninstallAutomation':
+      payload = [keyBytes(action.installation)]
+      break
+    case 'ConfigureAutomationVault':
+      payload = [hex32Bytes(action.specHashHex)]
+      break
     case 'AdmitMember': payload = [keyBytes(action.candidateWallet), keyBytes(action.vouchedBy)]; break
     case 'ConfigurationModification': {
       if (!Number.isInteger(action.voteThreshold) || action.voteThreshold < 5001 || action.voteThreshold > 10_000) throw new Error('Vote threshold must be 5001–10000 basis points')
@@ -307,7 +399,11 @@ export function encodeAction(action: ProposalAction): Buffer {
 }
 const instructions = {
   create_proposal: [132,116,68,174,216,160,198,22], vote: [227,110,155,23,136,126,172,25], finalize_proposal: [23,68,51,167,109,173,187,164],
-  execute_attach_automation: [141,240,21,157,241,124,173,204],
+  execute_configure_automation_vault: [35,183,76,248,243,100,83,243],
+  execute_install_automation: [58,170,252,189,225,158,78,191],
+  execute_configure_automation: [21,160,167,29,169,229,208,184],
+  execute_invoke_automation: [138,28,239,69,106,24,85,21],
+  execute_uninstall_automation: [231,192,222,178,7,245,249,83],
   execute_spender_limit: [22,152,142,129,180,124,223,70], execute_configuration_modification: [66,178,39,67,26,209,95,182],
   execute_close_pool: [132,137,18,177,43,117,143,230], execute_evict_member: [144,68,112,101,164,17,169,56], execute_admit_member: [35,69,67,41,234,236,122,179], spend: [242,205,255,87,101,217,245,57],
   set_paused: [91,60,125,192,176,225,166,218], leave_pool: [249,99,213,170,247,191,36,115],
@@ -322,7 +418,7 @@ export type GovernanceOperation =
   | { kind: 'create'; action: ProposalAction }
   | { kind: 'vote'; proposal: Proposal; approve: boolean }
   | { kind: 'finalize'; proposal: Proposal }
-  | { kind: 'execute'; proposal: Proposal }
+  | { kind: 'execute'; proposal: Proposal; invokeProviderHook?: boolean }
   | { kind: 'set_paused'; paused: boolean }
   | { kind: 'leave_pool' }
   | { kind: 'claim_closure_refund' }
@@ -333,7 +429,7 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
   const member = pda('member', keyBytes(pool.address), signer.toBuffer()), global = pda('global'), sys = SystemProgram.programId.toBase58()
   const own = snapshot.members.find(m => m.address === member)
   const account = (address: string, writable = false, isSigner = false): AccountMeta => ({ pubkey: new PublicKey(address), isWritable: writable, isSigner })
-  const optional = (address: string | null) => account(address ?? programId, address !== null)
+  const optional = (address: string | null, writable = false) => account(address ?? programId, writable && address !== null)
   let name: keyof typeof instructions, keys: AccountMeta[], data: Buffer = Buffer.alloc(0)
   if (operation.kind === 'create') {
     encodeAction(operation.action)
@@ -351,7 +447,15 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
     name = 'create_proposal'; data = encodeAction(operation.action)
     keys = [account(wallet,true,true), account(pool.address,true), account(member), account(pda('proposal',keyBytes(pool.address),u64(pool.nextProposalId)),true), account(sys)]
     if (action.kind === 'EvictMember') keys.push(account(action.member))
-    if (action.kind === 'AttachAutomation') keys.push(account(action.manifest))
+    if (action.kind === 'InstallAutomation' || action.kind === 'ConfigureAutomation' || action.kind === 'InvokeAutomation') {
+      const specAddr = deriveProposalSpecPda(program, new PublicKey(pool.address), hex32Bytes(action.specHashHex)).toBase58()
+      keys.push(account(action.installation), account(specAddr))
+    }
+    if (action.kind === 'UninstallAutomation') keys.push(account(action.installation))
+    if (action.kind === 'ConfigureAutomationVault') {
+      const specAddr = deriveProposalSpecPda(program, new PublicKey(pool.address), hex32Bytes(action.specHashHex)).toBase58()
+      keys.push(account(specAddr))
+    }
   } else if (operation.kind === 'set_paused') {
     if (typeof operation.paused !== 'boolean') throw new Error('Paused flag must be a boolean')
     if (!own) throw new Error('You are not a member of this pool')
@@ -367,7 +471,7 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
     const prev = snapshot.members.find(m => m.nextMember === own.address)
     const mintPubkey = new PublicKey(snapshot.usdcMint ?? pool.vault)
     const userUsdc = deriveAta(signer, mintPubkey)
-    keys = [account(wallet, true, true), account(global), account(pool.address, true), account(own.address, true), optional(prev?.address ?? null), account(userUsdc.toBase58(), true), account(pool.vault, true), account(tokenProgram)]
+    keys = [account(wallet, true, true), account(global), account(pool.address, true), account(own.address, true), optional(prev?.address ?? null, true), account(userUsdc.toBase58(), true), account(pool.vault, true), account(tokenProgram)]
   } else if (operation.kind === 'claim_closure_refund') {
     if (!own) throw new Error('You are not a member of this pool')
     if (!metrics(pool).isClosing) throw new Error('Pool is not closing')
@@ -397,17 +501,101 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
     } else if (operation.kind === 'finalize') {
       if (!eligibility.canFinalize) throw new Error('Proposal cannot be finalized yet')
       name = 'finalize_proposal'; keys = [account(pool.address,true),account(p.address,true)]
+      if (p.action.kind === 'ConfigureAutomation' || p.action.kind === 'InvokeAutomation' || p.action.kind === 'UninstallAutomation') {
+        keys.push(account(p.action.installation, p.proposer === p.action.installation))
+      }
     } else {
       if (!eligibility.canExecute) throw new Error('Proposal is not executable or its timelock/cycle delay has not elapsed')
       const a = p.action
+      const findInst = (addr: string) => {
+        const inst = snapshot.installations?.find(i => i.address === addr)
+        if (!inst) throw new Error('Automation installation missing from snapshot; refresh pool state')
+        return inst
+      }
+      const implProgramData = (impl: string) => {
+        if (snapshot.programDataByProgram && impl in snapshot.programDataByProgram) {
+          return snapshot.programDataByProgram[impl]
+        }
+        return deriveProgramDataAddress(new PublicKey(impl)).toBase58()
+      }
       switch (a.kind) {
         case 'SetSpenderLimit': name = 'execute_spender_limit'; keys = [account(wallet,true,true),account(pool.address,true),account(p.address,true),account(a.member,true),account(pda('cycle',keyBytes(pool.address),keyBytes(a.member),u64(pool.currentCycle)),true),account(sys)]; break
         case 'ConfigurationModification': name = 'execute_configuration_modification'; keys = [account(wallet,true,true),account(pool.address,true),account(p.address,true)]; break
         case 'ClosePool': name = 'execute_close_pool'; keys = [account(wallet,false,true),account(global),account(pool.address,true),account(p.address,true),account(pool.vault,true)]; break
-        case 'AttachAutomation':
-          name = 'execute_attach_automation'
-          keys = [account(wallet,true,true),account(pool.address),account(p.address,true),account(a.manifest),account(pda('automation_attachment',keyBytes(pool.address),keyBytes(a.manifest)),true),account(sys)]
+        case 'ConfigureAutomationVault': {
+          const specAddr = deriveProposalSpecPda(program, new PublicKey(pool.address), hex32Bytes(a.specHashHex)).toBase58()
+          name = 'execute_configure_automation_vault'
+          keys = [account(wallet,true,true),account(pool.address),account(p.address,true),account(specAddr),account(pda('automation_vault',keyBytes(pool.address)),true),account(sys)]
           break
+        }
+        case 'InstallAutomation':
+        case 'ConfigureAutomation': {
+          const inst = findInst(a.installation)
+          const specAddr = deriveProposalSpecPda(program, new PublicKey(pool.address), hex32Bytes(a.specHashHex)).toBase58()
+          const dispatch = deriveDispatchAuthorityPda(program, new PublicKey(inst.address)).toBase58()
+          name = a.kind === 'InstallAutomation' ? 'execute_install_automation' : 'execute_configure_automation'
+          keys = [
+            account(wallet,true,true),
+            account(pool.address),
+            account(p.address,true),
+            account(inst.address,true),
+            account(specAddr),
+            account(inst.parentDeployer,true),
+            account(inst.deployerProgram),
+            account(inst.implementationProgram),
+            optional(implProgramData(inst.implementationProgram)),
+            account(inst.instance,true),
+            account(dispatch),
+          ]
+          break
+        }
+        case 'InvokeAutomation': {
+          const inst = findInst(a.installation)
+          const specAddr = deriveProposalSpecPda(program, new PublicKey(pool.address), hex32Bytes(a.specHashHex)).toBase58()
+          const dispatch = deriveDispatchAuthorityPda(program, new PublicKey(inst.address)).toBase58()
+          const spec = snapshot.automationSpecs?.[a.specHashHex]
+          if (!spec) throw new Error('Automation proposal spec missing from snapshot; refresh pool state')
+          name = 'execute_invoke_automation'
+          keys = [
+            account(wallet,true,true),
+            account(global),
+            account(pool.address),
+            account(p.address,true),
+            account(inst.address,true),
+            account(specAddr),
+            account(inst.implementationProgram),
+            optional(implProgramData(inst.implementationProgram)),
+            account(dispatch),
+          ]
+          const extraRoles = new Map<string, boolean>()
+          for (const call of spec.spec.calls) {
+            for (const role of call.accounts) {
+              extraRoles.set(role.pubkey, Boolean(extraRoles.get(role.pubkey) || role.isWritable))
+            }
+          }
+          for (const [pubkey, writable] of extraRoles) keys.push(account(pubkey, writable))
+          break
+        }
+        case 'UninstallAutomation': {
+          const inst = snapshot.installations?.find(i => i.address === a.installation)
+          const dispatch = deriveDispatchAuthorityPda(program, new PublicKey(a.installation)).toBase58()
+          const invokeHook = operation.invokeProviderHook ?? Boolean(inst)
+          if (invokeHook && !inst) throw new Error('Automation installation missing from snapshot; refresh pool state')
+          name = 'execute_uninstall_automation'
+          data = Buffer.from([invokeHook ? 1 : 0])
+          keys = [
+            account(wallet,true,true),
+            account(pool.address),
+            account(p.address,true),
+            account(a.installation,true),
+            optional(invokeHook && inst ? inst.parentDeployer : null, true),
+            optional(invokeHook && inst ? inst.deployerProgram : null),
+            optional(invokeHook && inst ? inst.implementationProgram : null),
+            optional(invokeHook && inst ? inst.instance : null, true),
+            account(dispatch),
+          ]
+          break
+        }
         case 'AdmitMember': {
           const inviter = snapshot.members.find(m => m.wallet === a.vouchedBy)
           if (!inviter || inviter.status !== 'Active') throw new Error('Inviter is not an active pool member')
@@ -418,7 +606,7 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
           if (!target || target.status !== 'Active') throw new Error('Eviction target is not an active member')
           const prev = snapshot.members.find(m => m.nextMember === a.member)
           if (metrics(pool).headMember !== a.member && !prev) throw new Error('Eviction predecessor missing; refresh pool state')
-          name = 'execute_evict_member'; keys = [account(wallet,false,true),account(global),account(pool.address,true),account(p.address,true),account(a.member,true),optional(prev?.address ?? null),account(pool.vault,true),optional(null),account(tokenProgram)]; break
+          name = 'execute_evict_member'; keys = [account(wallet,false,true),account(global),account(pool.address,true),account(p.address,true),account(a.member,true),optional(prev?.address ?? null, true),account(pool.vault,true),optional(null),account(tokenProgram)]; break
         }
         case 'ApproveWithdrawal': {
           const request = snapshot.withdrawals.find(r => r.address === a.request)

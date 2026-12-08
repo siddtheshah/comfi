@@ -459,7 +459,6 @@ version = "0.1.0"
 dependencies = [
  "anchor-lang",
  "anchor-spl",
- "serde_json",
  "solana-instructions-sysvar",
  "solana-sdk-ids",
  "solana-sha256-hasher",
@@ -1148,6 +1147,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "reference-automations"
+version = "0.1.0"
+dependencies = [
+ "anchor-lang",
+ "serde_json",
+ "solana-sha256-hasher",
 ]
 
 [[package]]

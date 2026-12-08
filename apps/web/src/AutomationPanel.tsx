@@ -1,17 +1,45 @@
+import { Buffer } from 'buffer'
 import { CopyAddress } from './CopyAddress'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Connection, PublicKey, Transaction } from '@solana/web3.js'
+import { Connection, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
 import automationSkillUrl from '../../../skills/comfi-automation/SKILL.md?url&no-inline'
 import { automationDeployers, sampleAutomations, type AutomationDraft } from './automation-deployers'
 import {
-  authorAutomation, fetchAutomationAttachments, fetchAutomationManifest, fetchPublishedAutomations,
-  prepareAutomationPublication, searchAutomations, type AutomationManifest,
+  authorAutomation,
+  buildDeployProviderInstanceInstruction,
+  buildFundAutomationVaultInstruction,
+  buildPrepareInstallationInstruction,
+  buildStageAutomationSpecInstruction,
+  deriveInstallationPda,
+  deriveInstanceAuthorityPda,
+  deriveProposalSpecPda,
+  deriveProviderAutomationPda,
+  fetchAutomationInstallation,
+  fetchAutomationProposalSpec,
+  fetchPoolAutomationVault,
+  fetchPoolInstallations,
+  fetchPublishedDeployers,
+  fetchRegisteredDeployer,
+  formatConfigBytes,
+  inspectProgramDeployment,
+  prepareDeployerPublication,
+  searchPublishedDeployers,
+  type AutomationInstallation,
+  type AutomationProposalSpec,
+  type PoolAutomationVault,
+  type RegisteredAutomationDeployer,
 } from './automation-chain'
-import { buildGovernanceTransaction, fetchGovernance } from './governance'
+import { buildGovernanceTransaction, fetchGovernance, type ProposalAction } from './governance'
 import { useWallet } from './wallet'
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error)
+}
+
+function formatLamports(lamports: bigint) {
+  const whole = lamports / 1_000_000_000n
+  const frac = (lamports % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '')
+  return `${whole}${frac ? `.${frac}` : ''} SOL (${lamports.toString()} lamports)`
 }
 
 function DeployerDetails({ typeId }: { typeId: string }) {
@@ -21,50 +49,126 @@ function DeployerDetails({ typeId }: { typeId: string }) {
     <dl>
       <dt>Deployer</dt><dd>{metadata.label}</dd>
       <dt>Type provider</dt><dd>{metadata.provider}</dd>
+      <dt>Deployer program</dt><dd><CopyAddress address={metadata.deployerProgramId} label="deployer program address" /></dd>
+      <dt>Implementation program</dt><dd><CopyAddress address={metadata.implementationProgramId} label="implementation program address" /></dd>
     </dl>
     <p>{metadata.description}</p>
-  </div> : <p>Deployer metadata is unavailable for this type.</p>
+  </div> : <p>Deployer adapter metadata is unavailable in this app build; on-chain program bindings are shown above.</p>
 }
 
-function ManifestContents({ manifest }: { manifest: AutomationManifest }) {
+function DeployerCatalogContents({ entry }: { entry: RegisteredAutomationDeployer }) {
   return <div className="automation-manifest">
-    <strong>{manifest.title}</strong>
-    <p>{manifest.description}</p>
+    <strong>{entry.title}</strong>
+    <p>{entry.description}</p>
     <dl>
-      <dt>Type</dt><dd>{manifest.typeId}</dd>
-      <dt>Publisher</dt><dd><CopyAddress address={manifest.publisher} label="publisher address" /></dd>
-      <dt>Manifest</dt><dd><CopyAddress address={manifest.address} label="manifest address" /></dd>
+      <dt>Type</dt><dd>{entry.typeId}</dd>
+      <dt>Interface</dt><dd>v{entry.interfaceVersion}</dd>
+      <dt>Authority</dt><dd><CopyAddress address={entry.authority} label="deployer authority address" /></dd>
+      <dt>Parent deployer</dt><dd><CopyAddress address={entry.deployer} label="parent deployer address" /></dd>
+      <dt>Deployer program</dt><dd><CopyAddress address={entry.deployerProgram} label="deployer program address" /></dd>
+      <dt>Implementation</dt><dd><CopyAddress address={entry.implementationProgram} label="implementation program address" /></dd>
+      <dt>Approved slot</dt><dd>{entry.approvedDeploymentSlot.toString()}</dd>
+      <dt>Catalog entry</dt><dd><CopyAddress address={entry.address} label="catalog entry address" /></dd>
     </dl>
-    <DeployerDetails typeId={manifest.typeId} />
-    <pre>{manifest.configJson}</pre>
+    <DeployerDetails typeId={entry.typeId} />
+    <pre>{entry.defaultConfigJson}</pre>
   </div>
 }
 
-export function useAutomationManifest(address?: string) {
+export type ProposalAutomationContext = {
+  loading: boolean
+  error?: string
+  installation?: AutomationInstallation
+  spec?: AutomationProposalSpec
+}
+
+export function useAutomationProposalContext(pool: string, action?: ProposalAction): ProposalAutomationContext | null {
   const { endpoint, programId } = useWallet()
-  const source = address ? `${endpoint}:${programId}:${address}` : null
-  const [result, setResult] = useState<{ source: string; manifest?: AutomationManifest; error?: string } | null>(null)
+  const key = action && (
+    action.kind === 'InstallAutomation' ||
+    action.kind === 'ConfigureAutomation' ||
+    action.kind === 'InvokeAutomation' ||
+    action.kind === 'UninstallAutomation' ||
+    action.kind === 'ConfigureAutomationVault'
+  )
+    ? `${endpoint}:${programId}:${pool}:${JSON.stringify(action)}`
+    : null
+
+  const [state, setState] = useState<{ key: string; installation?: AutomationInstallation; spec?: AutomationProposalSpec; error?: string } | null>(null)
+
   useEffect(() => {
-    if (!source || !address) return
+    if (!key || !action) return
     let current = true
-    void fetchAutomationManifest(new Connection(endpoint, 'confirmed'), new PublicKey(programId), new PublicKey(address))
-      .then(manifest => {
-        if (current) setResult(manifest ? { source, manifest } : { source, error: 'Manifest is missing from the selected network.' })
-      }, error => {
-        if (current) setResult({ source, error: errorMessage(error) })
-      })
+    const connection = new Connection(endpoint, 'confirmed')
+    const comfi = new PublicKey(programId)
+    const poolKey = new PublicKey(pool)
+
+    const load = async () => {
+      let installation: AutomationInstallation | undefined
+      let spec: AutomationProposalSpec | undefined
+      if ('installation' in action) {
+        const fetched = await fetchAutomationInstallation(connection, comfi, new PublicKey(action.installation))
+        if (!fetched) throw new Error('Automation installation account is missing from the selected network.')
+        installation = fetched
+      }
+      if ('specHashHex' in action) {
+        const specPda = deriveProposalSpecPda(comfi, poolKey, Buffer.from(action.specHashHex, 'hex'))
+        const fetchedSpec = await fetchAutomationProposalSpec(connection, comfi, specPda)
+        if (!fetchedSpec) throw new Error('Automation proposal specification is missing from the selected network.')
+        spec = fetchedSpec
+      }
+      return { installation, spec }
+    }
+
+    void load().then(
+      res => { if (current) setState({ key, ...res }) },
+      err => { if (current) setState({ key, error: errorMessage(err) }) },
+    )
     return () => { current = false }
-  }, [address, endpoint, programId, source])
-  return source && result?.source === source ? result : null
+  }, [key, action, endpoint, programId, pool])
+
+  if (!key) return null
+  if (!state || state.key !== key) return { loading: true }
+  return { loading: false, error: state.error, installation: state.installation, spec: state.spec }
 }
 
-export function AutomationManifestDetails({ result }: { result: ReturnType<typeof useAutomationManifest> }) {
-  if (result?.manifest) return <ManifestContents manifest={result.manifest} />
-  return <p role={result?.error ? 'alert' : 'status'}>{result?.error ?? 'Loading automation manifest…'}</p>
+export function AutomationProposalContextDetails({ context }: { context: ProposalAutomationContext | null }) {
+  if (!context) return null
+  if (context.loading) return <p role="status">Loading automation installation and specification…</p>
+  if (context.error) return <p role="alert">{context.error}</p>
+  const { installation, spec } = context
+  return <div className="automation-manifest">
+    {installation && <dl>
+      <dt>Installation</dt><dd><CopyAddress address={installation.address} label="installation address" /> ({installation.status} · gen {installation.generation.toString()})</dd>
+      <dt>Parent deployer</dt><dd><CopyAddress address={installation.parentDeployer} label="parent deployer address" /></dd>
+      <dt>Implementation</dt><dd><CopyAddress address={installation.implementationProgram} label="implementation program address" /> (slot {installation.approvedDeploymentSlot.toString()})</dd>
+      <dt>Upgrade authority</dt><dd>{installation.programUpgradeAuthority ? <CopyAddress address={installation.programUpgradeAuthority} label="program upgrade authority" /> : 'Immutable'}</dd>
+      <dt>Instance</dt><dd><CopyAddress address={installation.instance} label="automation instance address" /></dd>
+      <dt>Instance PDA</dt><dd><CopyAddress address={installation.instanceAuthority} label="instance authority PDA" /></dd>
+    </dl>}
+    {spec && <>
+      <dl>
+        <dt>Spec kind</dt><dd>{spec.spec.kind}</dd>
+        {spec.spec.policy && <>
+          <dt>SOL lifetime cap</dt><dd>{formatLamports(spec.spec.policy.lifetimeCapLamports)}</dd>
+          <dt>Per-draw cap</dt><dd>{spec.spec.policy.perDrawCapLamports > 0n ? formatLamports(spec.spec.policy.perDrawCapLamports) : 'Unbounded per draw'}</dd>
+          <dt>Window cap</dt><dd>{spec.spec.policy.windowSeconds > 0n ? `${formatLamports(spec.spec.policy.windowCapLamports)} per ${spec.spec.policy.windowSeconds.toString()}s` : 'None'}</dd>
+          <dt>Payout recipient</dt><dd><CopyAddress address={spec.spec.policy.recipient} label="SOL policy recipient" /></dd>
+        </>}
+        {spec.spec.vaultRecipients && <>
+          <dt>Credited closure</dt><dd><CopyAddress address={spec.spec.vaultRecipients.creditedClosureRecipient} label="credited SOL closure recipient" /></dd>
+          <dt>Rent closure</dt><dd><CopyAddress address={spec.spec.vaultRecipients.rentClosureRecipient} label="rent reserve closure recipient" /></dd>
+          <dt>Unsolicited closure</dt><dd><CopyAddress address={spec.spec.vaultRecipients.unsolicitedClosureRecipient} label="unsolicited SOL closure recipient" /></dd>
+        </>}
+        {spec.spec.calls.length > 0 && <><dt>Dispatched calls</dt><dd>{spec.spec.calls.length} ordered CPI instruction(s)</dd></>}
+      </dl>
+      {spec.spec.configBytes.length > 0 && <pre>{formatConfigBytes(spec.spec.configBytes)}</pre>}
+    </>}
+  </div>
 }
 
-export function AutomationProposalDetails({ address }: { address: string }) {
-  return <AutomationManifestDetails result={useAutomationManifest(address)} />
+export function AutomationProposalDetails({ pool, action }: { pool: string; action: ProposalAction }) {
+  return <AutomationProposalContextDetails context={useAutomationProposalContext(pool, action)} />
 }
 
 function useAutomationAction() {
@@ -100,16 +204,18 @@ function useAutomationAction() {
 
 export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: string; canPropose: boolean; onViewProposals: () => void }) {
   const wallet = useWallet()
-  const [catalog, setCatalog] = useState<AutomationManifest[]>([])
-  const [attachments, setAttachments] = useState<string[]>([])
+  const [catalog, setCatalog] = useState<RegisteredAutomationDeployer[]>([])
+  const [installations, setInstallations] = useState<AutomationInstallation[]>([])
+  const [vault, setVault] = useState<PoolAutomationVault | null>(null)
   const [query, setQuery] = useState('')
   const [selectedAddress, setSelectedAddress] = useState('')
+  const [fundSolAmount, setFundSolAmount] = useState('0.05')
   const [refresh, setRefresh] = useState(0)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const { working, error, status, setStatus, alive, run } = useAutomationAction()
   const canSign = wallet.connected && wallet.walletMode !== 'mock'
-  const results = searchAutomations(catalog, query)
+  const results = searchPublishedDeployers(catalog, query)
   const selected = results.find(item => item.address === selectedAddress)
 
   useEffect(() => {
@@ -120,37 +226,215 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
     setLoading(true)
     setLoadError('')
     void Promise.all([
-      fetchPublishedAutomations(connection, program),
-      fetchAutomationAttachments(connection, program, poolAddress),
-    ]).then(([items, attached]) => {
-      if (current) { setCatalog(items); setAttachments(attached) }
+      fetchPublishedDeployers(connection, program),
+      fetchPoolInstallations(connection, program, poolAddress),
+      fetchPoolAutomationVault(connection, program, poolAddress),
+    ]).then(([items, installed, solVault]) => {
+      if (current) {
+        setCatalog(items)
+        setInstallations(installed)
+        setVault(solVault)
+      }
     }, failure => {
-      if (current) { setCatalog([]); setAttachments([]); setLoadError(errorMessage(failure)) }
+      if (current) {
+        setCatalog([])
+        setInstallations([])
+        setVault(null)
+        setLoadError(errorMessage(failure))
+      }
     }).finally(() => { if (current) setLoading(false) })
     return () => { current = false }
   }, [wallet.endpoint, wallet.programId, pool, refresh])
 
-  async function proposeAttachment(choice: AutomationManifest) {
+  function installationForDeployer(entry: RegisteredAutomationDeployer) {
+    const instance = deriveProviderAutomationPda(
+      new PublicKey(entry.implementationProgram),
+      new PublicKey(entry.deployer),
+      new PublicKey(pool),
+    ).toBase58()
+    return installations.find(item => item.instance === instance)
+  }
+
+  async function proposeInstallation(choice: RegisteredAutomationDeployer) {
     if (!wallet.publicKey || !canSign) throw new Error('Connect a signing wallet first.')
-    if (!canPropose) throw new Error('Attachment proposals are unavailable for this pool layout.')
+    if (!canPropose) throw new Error('Automation proposals are unavailable for this pool layout.')
     const connection = new Connection(wallet.endpoint, 'confirmed')
-    const program = new PublicKey(wallet.programId)
-    const [manifest, snapshot, attached] = await Promise.all([
-      fetchAutomationManifest(connection, program, new PublicKey(choice.address)),
+    const comfiProgram = new PublicKey(wallet.programId)
+    const poolKey = new PublicKey(pool)
+    const signer = new PublicKey(wallet.publicKey)
+    const deployerKey = new PublicKey(choice.deployer)
+    const deployerProgramKey = new PublicKey(choice.deployerProgram)
+    const implProgramKey = new PublicKey(choice.implementationProgram)
+
+    const [entry, deployment, snapshot, currentInstallations] = await Promise.all([
+      fetchRegisteredDeployer(connection, comfiProgram, new PublicKey(choice.address)),
+      inspectProgramDeployment(connection, implProgramKey),
       fetchGovernance(connection, wallet.programId, pool),
-      fetchAutomationAttachments(connection, program, new PublicKey(pool)),
+      fetchPoolInstallations(connection, comfiProgram, poolKey),
     ])
-    if (!manifest?.listed) throw new Error('The selected automation is unavailable in the published catalog.')
-    if (attached.includes(choice.address)) throw new Error('This automation is already attached to the pool.')
-    if (snapshot.proposals.some(p => p.action.kind === 'AttachAutomation' && p.action.manifest === choice.address && p.state !== 'Rejected')) {
-      throw new Error('This pool already has a proposal for the automation.')
+    if (!entry?.listed) throw new Error('The selected automation deployer is unavailable in the published catalog.')
+
+    const instanceKey = deriveProviderAutomationPda(implProgramKey, deployerKey, poolKey)
+    const [instanceAuthority] = deriveInstanceAuthorityPda(implProgramKey, instanceKey)
+    const installationKey = deriveInstallationPda(comfiProgram, poolKey, instanceKey)
+    const existingInst = currentInstallations.find(i => i.address === installationKey.toBase58())
+    if (existingInst?.status === 'Active') throw new Error('This automation instance is already active on the pool.')
+    if (snapshot.proposals.some(p => p.action.kind === 'InstallAutomation' && p.action.installation === installationKey.toBase58() && p.state !== 'Rejected' && p.state !== 'Executed')) {
+      throw new Error('This pool already has a pending installation proposal for this automation.')
     }
-    const transaction = new Transaction().add(buildGovernanceTransaction(wallet.programId, wallet.publicKey, snapshot, {
-      kind: 'create', action: { kind: 'AttachAutomation', manifest: choice.address },
-    }))
+
+    const adapter = automationDeployers.find(entry.typeId)
+    let configBytes = entry.defaultConfigBytes
+    let policyDefaults = {
+      lifetimeCapLamports: 100_000_000n,
+      perDrawCapLamports: 20_000_000n,
+      windowSeconds: 0n,
+      windowCapLamports: 0n,
+      durationSeconds: 86_400n * 30n,
+    }
+    if (adapter && configBytes.length > 0) {
+      const parsed = adapter.decodeConfig(configBytes)
+      configBytes = adapter.encodeConfig(parsed)
+      policyDefaults = adapter.defaultPolicy(parsed)
+    }
+
+    const tx = new Transaction()
+    const instanceInfo = await connection.getAccountInfo(instanceKey, 'confirmed')
+    if (!instanceInfo) {
+      const deployIx = buildDeployProviderInstanceInstruction(implProgramKey, comfiProgram, signer, deployerKey, poolKey)
+      tx.add(deployIx.instruction)
+    }
+    if (!existingInst || existingInst.approvedDeploymentSlot !== deployment.deployedSlot) {
+      const prep = buildPrepareInstallationInstruction(
+        comfiProgram,
+        signer,
+        poolKey,
+        deployerKey,
+        deployerProgramKey,
+        implProgramKey,
+        deployment.programData,
+        instanceKey,
+      )
+      tx.add(prep.instruction)
+    }
+
+    const staged = await buildStageAutomationSpecInstruction(comfiProgram, signer, poolKey, {
+      kind: 'Install',
+      installation: installationKey.toBase58(),
+      expectedGeneration: existingInst?.generation ?? 0n,
+      expectedConfigRevision: 0n,
+      approvedDeploymentSlot: deployment.deployedSlot,
+      expiresAt: 0n,
+      updateConfig: true,
+      configBytes,
+      policy: {
+        recipient: instanceAuthority.toBase58(),
+        startTs: snapshot.now,
+        expiryTs: snapshot.now + policyDefaults.durationSeconds,
+        lifetimeCapLamports: policyDefaults.lifetimeCapLamports,
+        perDrawCapLamports: policyDefaults.perDrawCapLamports,
+        windowSeconds: policyDefaults.windowSeconds,
+        windowCapLamports: policyDefaults.windowCapLamports,
+      },
+      governance: {
+        voteThreshold: Math.max(snapshot.pool.voteThreshold, 6667),
+        timelockSeconds: snapshot.pool.timelockSeconds,
+        deadlineCycles: snapshot.pool.spenderLimitDeadlineCycles,
+        executionMode: snapshot.pool.spenderLimitExecutionMode,
+        maxPendingProposals: 2,
+        proposalRentPayer: entry.authority,
+      },
+      calls: [],
+      vaultRecipients: null,
+    })
+    tx.add(staged.instruction)
+
+    const createTx = buildGovernanceTransaction(wallet.programId, wallet.publicKey, snapshot, {
+      kind: 'create',
+      action: { kind: 'InstallAutomation', installation: installationKey.toBase58(), specHashHex: staged.specHashHex },
+    })
+    tx.add(...createTx.instructions)
+
     if (!alive.current) throw new Error('Wallet, network, or pool changed before signing.')
-    const signature = await wallet.sendTransaction(transaction)
-    if (alive.current) setStatus(`Automation attachment proposal submitted. Confirmed transaction ${signature}`)
+    const signature = await wallet.sendTransaction(tx)
+    if (alive.current) {
+      setStatus(`Automation installation proposal submitted. Confirmed transaction ${signature}`)
+      setRefresh(v => v + 1)
+    }
+  }
+
+  async function proposeUninstall(inst: AutomationInstallation) {
+    if (!wallet.publicKey || !canSign) throw new Error('Connect a signing wallet first.')
+    const connection = new Connection(wallet.endpoint, 'confirmed')
+    const snapshot = await fetchGovernance(connection, wallet.programId, pool)
+    const tx = buildGovernanceTransaction(wallet.programId, wallet.publicKey, snapshot, {
+      kind: 'create',
+      action: { kind: 'UninstallAutomation', installation: inst.address },
+    })
+    if (!alive.current) throw new Error('Wallet, network, or pool changed before signing.')
+    const signature = await wallet.sendTransaction(tx)
+    if (alive.current) {
+      setStatus(`Automation uninstall proposal submitted. Confirmed transaction ${signature}`)
+      setRefresh(v => v + 1)
+    }
+  }
+
+  async function proposeVaultRecipients() {
+    if (!wallet.publicKey || !canSign) throw new Error('Connect a signing wallet first.')
+    const connection = new Connection(wallet.endpoint, 'confirmed')
+    const comfiProgram = new PublicKey(wallet.programId)
+    const poolKey = new PublicKey(pool)
+    const signer = new PublicKey(wallet.publicKey)
+    const snapshot = await fetchGovernance(connection, wallet.programId, pool)
+    const recipient = snapshot.pool.creator
+    const staged = await buildStageAutomationSpecInstruction(comfiProgram, signer, poolKey, {
+      kind: 'ConfigureVault',
+      installation: SystemProgram.programId.toBase58(),
+      expectedGeneration: 0n,
+      expectedConfigRevision: 0n,
+      approvedDeploymentSlot: 0n,
+      expiresAt: 0n,
+      updateConfig: false,
+      configBytes: new Uint8Array(),
+      policy: null,
+      governance: null,
+      calls: [],
+      vaultRecipients: {
+        creditedClosureRecipient: recipient,
+        rentClosureRecipient: recipient,
+        unsolicitedClosureRecipient: recipient,
+      },
+    })
+    const createTx = buildGovernanceTransaction(wallet.programId, wallet.publicKey, snapshot, {
+      kind: 'create',
+      action: { kind: 'ConfigureAutomationVault', specHashHex: staged.specHashHex },
+    })
+    const tx = new Transaction().add(staged.instruction, ...createTx.instructions)
+    if (!alive.current) throw new Error('Wallet, network, or pool changed before signing.')
+    const signature = await wallet.sendTransaction(tx)
+    if (alive.current) {
+      setStatus(`Automation SOL vault configuration proposal submitted. Confirmed transaction ${signature}`)
+      setRefresh(v => v + 1)
+    }
+  }
+
+  async function fundSolVault() {
+    if (!wallet.publicKey || !canSign) throw new Error('Connect a signing wallet first.')
+    if (!/^\d+(\.\d{1,9})?$/.test(fundSolAmount.trim())) throw new Error('Enter a positive SOL amount with up to 9 decimals.')
+    const [whole, frac = ''] = fundSolAmount.trim().split('.')
+    const lamports = BigInt(whole) * 1_000_000_000n + BigInt(frac.padEnd(9, '0'))
+    if (lamports <= 0n) throw new Error('Enter a positive SOL amount.')
+    const ix = buildFundAutomationVaultInstruction(
+      new PublicKey(wallet.programId),
+      new PublicKey(wallet.publicKey),
+      new PublicKey(pool),
+      lamports,
+    )
+    const signature = await wallet.sendTransaction(new Transaction().add(ix))
+    if (alive.current) {
+      setStatus(`Funded pool automation SOL vault. Confirmed transaction ${signature}`)
+      setRefresh(v => v + 1)
+    }
   }
 
   return <section className="automation-panel" aria-label="Pool automations">
@@ -162,17 +446,54 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
       {!loading && !loadError && <>
         {results.length ? <label>Choose an automation<select value={selected?.address ?? ''} disabled={working} onChange={event => setSelectedAddress(event.target.value)}>
           <option value="">Select an automation</option>
-          {results.map(item => <option value={item.address} key={item.address}>{item.title} · {item.typeId} · {item.address.slice(0, 8)}{attachments.includes(item.address) ? ' · Attached' : ''}</option>)}
+          {results.map(item => {
+            const linked = installationForDeployer(item)
+            return <option value={item.address} key={item.address}>{item.title} · {item.typeId} · {item.deployer.slice(0, 8)}{linked?.status === 'Active' ? ' · Installed' : linked ? ` · ${linked.status}` : ''}</option>
+          })}
         </select></label> : <p>{query.trim() ? 'No published automations match your search.' : 'No automations have been published on this network.'}</p>}
-        {selected && <>
-          <ManifestContents manifest={selected} />
-          {attachments.includes(selected.address) ? <p>Attached to this pool</p> : <button type="button" className="primary" disabled={!canSign || !canPropose || working} onClick={() => void run(() => proposeAttachment(selected))}>Propose attachment</button>}
-        </>}
+        {selected && (() => {
+          const linked = installationForDeployer(selected)
+          return <>
+            <DeployerCatalogContents entry={selected} />
+            {linked?.status === 'Active'
+              ? <p>Installed on this pool (generation {linked.generation.toString()})</p>
+              : <button type="button" className="primary" disabled={!canSign || !canPropose || working} onClick={() => void run(() => proposeInstallation(selected))}>Propose installation</button>}
+          </>
+        })()}
       </>}
     </div>
-    {!canPropose && <p>Attachment proposals are unavailable for this pool layout.</p>}
-    {!canSign && <p>Connect ComFi Wallet, Phantom, or Backpack to propose an attachment.</p>}
-    {working && <p role="status">Submitting attachment proposal…</p>}
+    {!loading && !loadError && <div className="automation-manifest">
+      <strong>Automation SOL vault</strong>
+      {vault?.recipientsConfigured ? <>
+        <dl>
+          <dt>Vault PDA</dt><dd><CopyAddress address={vault.address} label="automation SOL vault address" /></dd>
+          <dt>Spendable credited</dt><dd>{formatLamports(vault.spendableLamports)}</dd>
+          <dt>Rent reserve</dt><dd>{formatLamports(vault.rentReserveLamports)}</dd>
+        </dl>
+        <div className="governance-actions">
+          <label>Fund SOL<input value={fundSolAmount} disabled={working} onChange={e => setFundSolAmount(e.target.value)} /></label>
+          <button type="button" className="outline" disabled={!canSign || working} onClick={() => void run(fundSolVault)}>Fund automation vault</button>
+        </div>
+      </> : <>
+        <p>Configure closure recipients through governance before funding the pool’s automation SOL vault.</p>
+        <button type="button" className="outline" disabled={!canSign || !canPropose || working} onClick={() => void run(proposeVaultRecipients)}>Propose SOL vault setup</button>
+      </>}
+    </div>}
+    {installations.length > 0 && <div className="automation-manifest">
+      <strong>Pool installations</strong>
+      {installations.map(inst => <article key={inst.address}>
+        <dl>
+          <dt>Installation</dt><dd><CopyAddress address={inst.address} label="installation address" /> · {inst.status} (gen {inst.generation.toString()})</dd>
+          <dt>Parent deployer</dt><dd><CopyAddress address={inst.parentDeployer} label="parent deployer address" /></dd>
+          <dt>Instance</dt><dd><CopyAddress address={inst.instance} label="automation instance address" /></dd>
+          <dt>Allowance drawn</dt><dd>{formatLamports(inst.policy.lifetimeDrawnLamports)} / {formatLamports(inst.policy.lifetimeCapLamports)}</dd>
+        </dl>
+        {inst.status === 'Active' && <button type="button" className="outline" disabled={!canSign || !canPropose || working} onClick={() => void run(() => proposeUninstall(inst))}>Propose uninstall</button>}
+      </article>)}
+    </div>}
+    {!canPropose && <p>Automation proposals are unavailable for this pool layout.</p>}
+    {!canSign && <p>Connect ComFi Wallet, Phantom, or Backpack to propose an installation.</p>}
+    {working && <p role="status">Submitting automation transaction…</p>}
     {status && <>
       <p role="status" className="transaction-result">{status}</p>
       <button type="button" className="outline" onClick={onViewProposals}>View proposals</button>
@@ -198,7 +519,7 @@ export function AutomationAuthoring() {
     setDraft(prepared)
     setDraftSource(JSON.stringify(prepared, null, 2))
     setTypeId(prepared.typeId)
-    setStatus('Draft validated. Review the configuration before signing.')
+    setStatus('Draft validated. Review the deployer program and configuration before signing.')
   }
 
   function generate() {
@@ -218,24 +539,40 @@ export function AutomationAuthoring() {
   async function publish(draft: AutomationDraft) {
     if (!wallet.publicKey || !canSign) throw new Error('Connect a signing wallet first.')
     const connection = new Connection(wallet.endpoint, 'confirmed')
-    const program = new PublicKey(wallet.programId)
-    const publication = await prepareAutomationPublication(program, new PublicKey(wallet.publicKey), draft, true)
-    const existing = await fetchAutomationManifest(connection, program, publication.address)
+    const comfiProgram = new PublicKey(wallet.programId)
+    const meta = automationDeployers.getMetadata(draft.typeId)
+    if (!meta) throw new Error(`No registered deployer adapter for ${draft.typeId}.`)
+    const providerProgram = new PublicKey(meta.deployerProgramId)
+    const deployment = await inspectProgramDeployment(connection, providerProgram)
+    const publication = await prepareDeployerPublication(
+      comfiProgram,
+      providerProgram,
+      new PublicKey(wallet.publicKey),
+      draft,
+      { listed: true, implementationProgramData: deployment.programData },
+    )
+    const [existingDeployer, existingCatalog] = await Promise.all([
+      connection.getAccountInfo(publication.deployerAddress, 'confirmed'),
+      fetchRegisteredDeployer(connection, comfiProgram, publication.catalogAddress),
+    ])
     if (!alive.current) throw new Error('Wallet or network changed before signing.')
-    if (existing) {
-      if (!publication.matches(existing)) throw new Error('Automation address is occupied by a different manifest.')
-      setStatus(<>Already published at <CopyAddress address={publication.address.toBase58()} label="manifest address" />.</>)
+    if (existingCatalog) {
+      if (!publication.matches(existingCatalog)) throw new Error('Catalog address is occupied by a different deployer registration.')
+      setStatus(<>Already published deployer <CopyAddress address={publication.deployerAddress.toBase58()} label="deployer address" /> at catalog entry <CopyAddress address={publication.catalogAddress.toBase58()} label="catalog address" />.</>)
       return
     }
-    const signature = await wallet.sendTransaction(new Transaction().add(publication.instruction))
-    if (alive.current) setStatus(<>Published automation at <CopyAddress address={publication.address.toBase58()} label="manifest address" />. Confirmed transaction {signature}</>)
+    const tx = new Transaction()
+    if (!existingDeployer) tx.add(publication.createDeployerInstruction)
+    tx.add(publication.publishCatalogInstruction)
+    const signature = await wallet.sendTransaction(tx)
+    if (alive.current) setStatus(<>Published automation deployer <CopyAddress address={publication.deployerAddress.toBase58()} label="deployer address" /> (catalog <CopyAddress address={publication.catalogAddress.toBase58()} label="catalog address" />). Confirmed transaction {signature}</>)
   }
 
   return <section className="page automation-panel" aria-labelledby="automation-authoring">
     <div className="section-head">
       <div>
         <h1 id="automation-authoring">Write automations</h1>
-        <p>Check your pool’s Automations tab for an existing match before writing a new one.</p>
+        <p>Check your pool’s Automations tab for an existing deployer match before deploying a new one.</p>
       </div>
       <a className="text-button" href={automationSkillUrl} download="SKILL.md">Download the skill for your AI app</a>
     </div>
@@ -265,7 +602,7 @@ export function AutomationAuthoring() {
       <button type="button" className="outline" disabled={working || !draftSource.trim()} onClick={() => void run(async () => setReviewed(JSON.parse(draftSource)))}>Validate draft</button>
       {draft && <>
         <DeployerDetails typeId={draft.typeId} />
-        <p>Publishing records the manifest publicly and makes it searchable from a pool’s Automations tab.</p>
+        <p>Publishing deploys the provider AutomationDeployer on-chain and registers it in the ComFi catalog so pools can deploy and install per-pool instances.</p>
         <button type="button" className="primary" disabled={!canSign || working} onClick={() => void run(() => publish(draft))}>Publish to catalog</button>
       </>}
     </div>

@@ -9,11 +9,12 @@ resolution = true
 [programs.localnet]
 comfi = "3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP"
 user_account = "7FHwv2r8R8avPiqq7ZaAUx3XYozt36F1zFfoNMHZeJ57"
+reference_automations = "H9vsDaGhtaWae7F1TvnQ8R8frNbeTdRUg3XYEvtqN1BK"
 
 [provider]
 cluster = "localnet"
 wallet = "~/.config/solana/id.json"
 
 [workspace]
-members = ["programs/comfi", "programs/user-account"]
+members = ["programs/comfi", "programs/user-account", "programs/reference-automations"]
 types = "target/types"

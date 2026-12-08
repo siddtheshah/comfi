@@ -1,10 +1,10 @@
 import { CopyAddress, CopyAddressButton } from './CopyAddress'
 import { useEffect, useRef, useState } from 'react'
 import { Connection } from '@solana/web3.js'
-import { AutomationManifestDetails, AutomationProposalDetails, useAutomationManifest } from './AutomationPanel'
+import { AutomationProposalContextDetails, AutomationProposalDetails, useAutomationProposalContext } from './AutomationPanel'
 import { useWallet } from './wallet'
 import { formatUsdc } from './solana'
-import { buildGovernanceTransaction, fetchGovernance, parseUsdc, proposalEligibility, genericProposalKinds, votingPower, type GovernanceSnapshot, type Proposal, type ProposalAction, type ProposalOrigin } from './governance'
+import { buildGovernanceTransaction, fetchGovernance, genericProposalKinds, isAutomationProposalKind, parseUsdc, proposalEligibility, votingPower, type GovernanceSnapshot, type Proposal, type ProposalAction, type ProposalOrigin } from './governance'
 
 const short = (value: string) => `${value.slice(0, 6)}…${value.slice(-6)}`
 const proposalSections: { origin: ProposalOrigin; heading: string; empty: string }[] = [
@@ -13,7 +13,11 @@ const proposalSections: { origin: ProposalOrigin; heading: string; empty: string
 ]
 function actionDetails(a: ProposalAction) {
   switch (a.kind) {
-    case 'AttachAutomation': return 'Attach an automation manifest to this pool.'
+    case 'InstallAutomation': return <>Activate automation installation <CopyAddress address={a.installation} label="installation address" short={6} /> and dispatch its on-chain install hook.</>
+    case 'ConfigureAutomation': return <>Update configuration, SOL spending policy, or approved deployment for installation <CopyAddress address={a.installation} label="installation address" short={6} />.</>
+    case 'InvokeAutomation': return <>Dispatch an approved batch of ordered CPI calls to installation <CopyAddress address={a.installation} label="installation address" short={6} />.</>
+    case 'UninstallAutomation': return <>Revoke spending authority and uninstall <CopyAddress address={a.installation} label="installation address" short={6} />.</>
+    case 'ConfigureAutomationVault': return 'Configure closure recipients for the pool automation SOL vault.'
     case 'SetSpenderLimit': return <><CopyAddress address={a.member} label="spender account address" short={6} /> · {formatUsdc(a.cap)} per cycle</>
     case 'ApproveWithdrawal': return <>Withdrawal request <CopyAddress address={a.request} label="withdrawal request address" short={6} /></>
     case 'EvictMember': return <>Remove member <CopyAddress address={a.member} label="member account address" short={6} />. Refundable capital is preserved.</>
@@ -32,7 +36,7 @@ export function GovernanceView({ address }: { address: string }) {
   const [error, setError] = useState(''), [message, setMessage] = useState(''), [busy, setBusy] = useState(false)
   const [vote, setVote] = useState<Proposal | null>(null), [creating, setCreating] = useState(false)
   const [refresh, setRefresh] = useState(0)
-  const voteManifest = useAutomationManifest(vote?.action.kind === 'AttachAutomation' ? vote.action.manifest : undefined)
+  const voteAutomationContext = useAutomationProposalContext(address, vote?.action)
   useEffect(() => {
     let disposed = false
     let pending = false
@@ -71,6 +75,9 @@ export function GovernanceView({ address }: { address: string }) {
       if (sourceRef.current === source) setError(failure instanceof Error ? failure.message : String(failure))
     } finally { if (sourceRef.current === source) setBusy(false) }
   }
+  const voteYesBlockedByAutomation = Boolean(
+    vote && isAutomationProposalKind(vote.action.kind) && (voteAutomationContext?.loading || voteAutomationContext?.error),
+  )
   return <section className="governance-view" aria-label="Governance and proposals">
     <div className="section-head"><div><h2>Governance & proposals</h2><p>Live chain state · refreshes every 10 seconds</p></div><button className="primary" disabled={!snapshot || !snapshot.pool.metrics || !canSign || busy} onClick={() => setCreating(true)}>Create Proposal</button></div>
     {!canSign && <p>Select and connect ComFi Wallet, Phantom or Backpack to sign governance transactions.</p>}
@@ -89,7 +96,9 @@ export function GovernanceView({ address }: { address: string }) {
             const voted = snapshot.receipts.some(r => r.proposal === p.address && r.voter === own?.address)
             return <article className="governance-proposal" key={p.address}>
               <div className="section-head compact"><h4>#{p.id.toString()} · {p.action.kind}</h4><span className={`tag proposal-${p.state.toLowerCase()}`}>{eligibility.status}</span></div>
-              <p>{actionDetails(p.action)}</p>{p.action.kind === 'AttachAutomation' && <AutomationProposalDetails address={p.action.manifest} />}<p>Proposal <CopyAddress address={p.address} label="proposal address" /></p>
+              <p>{actionDetails(p.action)}</p>
+              {isAutomationProposalKind(p.action.kind) && <AutomationProposalDetails pool={address} action={p.action} />}
+              <p>Proposal <CopyAddress address={p.address} label="proposal address" /></p>
               <p>YES {p.yesVotes} · NO {p.noVotes} · {eligibility.required} YES required, with more YES than NO</p>
               <p>Voting cycles {p.votingCycle.toString()}–{p.deadlineCycle.toString()} · Current cycle {snapshot.pool.currentCycle.toString()} · {p.executionMode === 'threshold_met' ? 'Finalize when threshold is met or after deadline' : 'Finalize after deadline cycle'}</p>
               {p.state === 'Executable' && <p>Execution from cycle {p.executableCycle.toString()} and {new Date(Number(p.executableAfter) * 1000).toLocaleString()} · {eligibility.canExecute ? 'Ready' : 'Waiting for delay or pool eligibility'}</p>}
@@ -105,9 +114,11 @@ export function GovernanceView({ address }: { address: string }) {
         </section>
       })}
       {vote && <div className="governance-overlay"><section className="governance-dialog" role="dialog" aria-modal="true" aria-labelledby="vote-title"><h2 id="vote-title">Vote on #{vote.id.toString()} · {vote.action.kind}</h2>
-        <p>{actionDetails(vote.action)}</p>{vote.action.kind === 'AttachAutomation' && <AutomationManifestDetails result={voteManifest} />}{error && <p role="alert">{error}</p>}{busy && <p role="status">Awaiting wallet approval and chain confirmation…</p>}<dl><dt>Current cycle funded</dt><dd>{own?.isFunded && own.fundedCycle === snapshot.pool.currentCycle ? 'Yes' : 'No'}</dd><dt>Funded streak</dt><dd>{own?.fundedCycleStreak.toString() ?? '0'} cycles</dd><dt>Maturation</dt><dd>{own?.isMaturedVoter ? 'Matured voter' : 'Not matured'} · required streak {snapshot.pool.metrics.votingMaturationCycles.toString()} cycles</dd></dl>
+        <p>{actionDetails(vote.action)}</p>
+        {isAutomationProposalKind(vote.action.kind) && <AutomationProposalContextDetails context={voteAutomationContext} />}
+        {error && <p role="alert">{error}</p>}{busy && <p role="status">Awaiting wallet approval and chain confirmation…</p>}<dl><dt>Current cycle funded</dt><dd>{own?.isFunded && own.fundedCycle === snapshot.pool.currentCycle ? 'Yes' : 'No'}</dd><dt>Funded streak</dt><dd>{own?.fundedCycleStreak.toString() ?? '0'} cycles</dd><dt>Maturation</dt><dd>{own?.isMaturedVoter ? 'Matured voter' : 'Not matured'} · required streak {snapshot.pool.metrics.votingMaturationCycles.toString()} cycles</dd></dl>
         <p>{votingPower(snapshot.pool, own, vote.action).reason}</p>
-        <div className="governance-actions"><button className="primary" disabled={busy || (vote.action.kind === 'AttachAutomation' && !voteManifest?.manifest)} onClick={() => void transact({ kind: 'vote', proposal: vote, approve: true })}>Vote YES</button><button className="outline" disabled={busy} onClick={() => void transact({ kind: 'vote', proposal: vote, approve: false })}>Vote NO</button><button className="outline" disabled={busy} onClick={() => setVote(null)}>Cancel</button></div>
+        <div className="governance-actions"><button className="primary" disabled={busy || voteYesBlockedByAutomation} onClick={() => void transact({ kind: 'vote', proposal: vote, approve: true })}>Vote YES</button><button className="outline" disabled={busy} onClick={() => void transact({ kind: 'vote', proposal: vote, approve: false })}>Vote NO</button><button className="outline" disabled={busy} onClick={() => setVote(null)}>Cancel</button></div>
       </section></div>}
       {creating && <CreateProposal snapshot={snapshot} ownAddress={own?.wallet ?? ''} busy={busy} transactionError={error} close={() => setCreating(false)} submit={action => void transact({ kind: 'create', action })} />}
     </>}

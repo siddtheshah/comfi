@@ -1,3 +1,5 @@
+export const REFERENCE_AUTOMATIONS_PROGRAM_ID = 'H9vsDaGhtaWae7F1TvnQ8R8frNbeTdRUg3XYEvtqN1BK'
+
 export type AutomationDraft = {
   typeId: string
   title: string
@@ -9,6 +11,16 @@ export type AutomationDeployerMetadata = {
   label: string
   provider: string
   description: string
+  deployerProgramId: string
+  implementationProgramId: string
+}
+
+export type AutomationDefaultPolicy = {
+  lifetimeCapLamports: bigint
+  perDrawCapLamports: bigint
+  windowSeconds: bigint
+  windowCapLamports: bigint
+  durationSeconds: bigint
 }
 
 export interface AutomationDeployer {
@@ -16,9 +28,13 @@ export interface AutomationDeployer {
   readonly authoringInstructions: string
   getMetadata(): AutomationDeployerMetadata
   prepare(config: Record<string, unknown>): Record<string, unknown>
+  encodeConfig(config: Record<string, unknown>): Uint8Array
+  decodeConfig(bytes: Uint8Array): Record<string, unknown>
+  defaultPolicy(config: Record<string, unknown>): AutomationDefaultPolicy
 }
 
 const encoder = new TextEncoder()
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const typePattern = /^[a-z](?:[a-z0-9-]*[a-z0-9])?\/[a-z](?:[a-z0-9-]*[a-z0-9])?@[1-9][0-9]*$/
 
 function text(value: unknown, label: string, max: number): string {
@@ -44,6 +60,9 @@ export class AutomationDeployerFactory {
 
   register(deployer: AutomationDeployer): void {
     const id = typeId(deployer.typeId)
+    const meta = deployer.getMetadata()
+    text(meta.deployerProgramId, 'Deployer program ID', 64)
+    text(meta.implementationProgramId, 'Implementation program ID', 64)
     if (this.deployers.has(id)) throw new Error(`Automation deployer already registered for ${id}.`)
     this.deployers.set(id, deployer)
   }
@@ -58,6 +77,10 @@ export class AutomationDeployerFactory {
     return deployer
   }
 
+  find(id: string): AutomationDeployer | undefined {
+    return this.deployers.get(id)
+  }
+
   getMetadata(id: string): AutomationDeployerMetadata | undefined {
     return this.deployers.get(id)?.getMetadata()
   }
@@ -67,8 +90,31 @@ export class AutomationDeployerFactory {
     const id = typeId(draft.typeId)
     const deployer = this.get(id)
     const config = deployer.prepare(record(draft.config, 'Automation configuration'))
-    text(JSON.stringify(config), 'Automation configuration', 384)
-    return { typeId: id, title: text(draft.title, 'Title', 80), description: text(draft.description, 'Description', 160), config }
+    const encoded = deployer.encodeConfig(config)
+    if (!encoded.length || encoded.length > 384) {
+      throw new Error('Automation configuration must encode to 1–384 bytes.')
+    }
+    return {
+      typeId: id,
+      title: text(draft.title, 'Title', 80),
+      description: text(draft.description, 'Description', 160),
+      config,
+    }
+  }
+
+  encodeConfig(id: string, config: Record<string, unknown>): Uint8Array {
+    const deployer = this.get(typeId(id))
+    const prepared = deployer.prepare(record(config, 'Automation configuration'))
+    const encoded = deployer.encodeConfig(prepared)
+    if (!encoded.length || encoded.length > 384) {
+      throw new Error('Automation configuration must encode to 1–384 bytes.')
+    }
+    return encoded
+  }
+
+  decodeConfig(id: string, bytes: Uint8Array): Record<string, unknown> {
+    const deployer = this.get(typeId(id))
+    return deployer.decodeConfig(bytes)
   }
 }
 
@@ -81,6 +127,18 @@ function integer(value: unknown, label: string, min: number, max: number): numbe
     throw new Error(`${label} must be an integer between ${min} and ${max}.`)
   }
   return value
+}
+
+function encodeJsonConfig(prepareFn: (config: Record<string, unknown>) => Record<string, unknown>, config: Record<string, unknown>): Uint8Array {
+  const normalized = prepareFn(config)
+  const serialized = text(JSON.stringify(normalized), 'Automation configuration', 384)
+  return encoder.encode(serialized)
+}
+
+function decodeJsonConfig(prepareFn: (config: Record<string, unknown>) => Record<string, unknown>, bytes: Uint8Array): Record<string, unknown> {
+  if (!bytes.length || bytes.length > 384) throw new Error('Automation configuration must contain 1–384 bytes.')
+  const parsed = JSON.parse(decoder.decode(bytes))
+  return prepareFn(record(parsed, 'Automation configuration'))
 }
 
 const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
@@ -134,10 +192,25 @@ const booking: AutomationDeployer = {
   authoringInstructions: 'Configuration fields: venue (string), weekday (full English weekday), startUtc (HH:MM UTC), durationMinutes (integer 1–1440), priceLamports (positive integer).',
   getMetadata: () => ({
     label: 'Weekly booking',
-    provider: 'ComFi',
-    description: 'Configures a recurring venue reservation with a weekly UTC start time, duration, and price.',
+    provider: 'ComFi Reference Venue Provider',
+    description: 'Deploys a per-pool court booking automation instance linked to a parent venue deployer that enforces shared slot reservations.',
+    deployerProgramId: REFERENCE_AUTOMATIONS_PROGRAM_ID,
+    implementationProgramId: REFERENCE_AUTOMATIONS_PROGRAM_ID,
   }),
   prepare: prepareBooking,
+  encodeConfig: config => encodeJsonConfig(prepareBooking, config),
+  decodeConfig: bytes => decodeJsonConfig(prepareBooking, bytes),
+  defaultPolicy: config => {
+    const prepared = prepareBooking(config)
+    const price = BigInt(prepared.priceLamports)
+    return {
+      lifetimeCapLamports: price * 12n,
+      perDrawCapLamports: price,
+      windowSeconds: 604_800n,
+      windowCapLamports: price,
+      durationSeconds: 604_800n * 12n,
+    }
+  },
 }
 
 const receiptReward: AutomationDeployer = {
@@ -145,10 +218,25 @@ const receiptReward: AutomationDeployer = {
   authoringInstructions: 'Configuration fields: category (string, 48 UTF-8 bytes), reviewInstructions (string, 120 UTF-8 bytes), rewardLamports and minimumReceiptLamports (positive integers).',
   getMetadata: () => ({
     label: 'Receipt reward',
-    provider: 'ComFi',
-    description: 'Configures a fixed reward for approved receipts that match a category and minimum amount.',
+    provider: 'ComFi Reference Rewards Provider',
+    description: 'Deploys a per-pool charity receipt reward automation instance that verifies reviewer authority on its parent deployer and pays claimants atomically.',
+    deployerProgramId: REFERENCE_AUTOMATIONS_PROGRAM_ID,
+    implementationProgramId: REFERENCE_AUTOMATIONS_PROGRAM_ID,
   }),
   prepare: prepareReceiptReward,
+  encodeConfig: config => encodeJsonConfig(prepareReceiptReward, config),
+  decodeConfig: bytes => decodeJsonConfig(prepareReceiptReward, bytes),
+  defaultPolicy: config => {
+    const prepared = prepareReceiptReward(config)
+    const reward = BigInt(prepared.rewardLamports)
+    return {
+      lifetimeCapLamports: reward * 10n,
+      perDrawCapLamports: reward,
+      windowSeconds: 0n,
+      windowCapLamports: 0n,
+      durationSeconds: 86_400n * 90n,
+    }
+  },
 }
 
 export const automationDeployers = new AutomationDeployerFactory()

@@ -53,21 +53,93 @@ test('required votes match critical supermajority and closure/eviction electorat
  p.voteThreshold=0;assert.throws(()=>requiredVotes(s.pool,p),/Invalid proposal/)
  s.pool.metrics=null;assert.throws(()=>requiredVotes(s.pool,p),/current pool account/)
 })
-test('automation attachments use critical thresholds over the voting window and bind the manifest', () => {
+test('automation installation, invoke, uninstall, and vault actions bind specs, parent deployers, and origin', () => {
   const s = snapshot()
-  const action = { kind: 'AttachAutomation', manifest: proposalAddress } as const
+  const specHashHex = 'ab'.repeat(32)
+  const installationAddress = proposalAddress
+  const parentDeployer = PublicKey.findProgramAddressSync([Buffer.from('deployer_test')], new PublicKey(programId))[0].toBase58()
+  const instance = PublicKey.findProgramAddressSync([Buffer.from('instance_test')], new PublicKey(programId))[0].toBase58()
+  const implProgram = PublicKey.findProgramAddressSync([Buffer.from('impl_prog')], new PublicKey(programId))[0].toBase58()
+  s.installations = [{
+    address: installationAddress,
+    pool: poolAddress,
+    parentDeployer,
+    deployerProgram: implProgram,
+    implementationProgram: implProgram,
+    instance,
+    instanceAuthority: creator,
+    dispatchAuthorityBump: 254,
+    status: 'Prepared',
+    approvedDeploymentSlot: 42n,
+    programUpgradeAuthority: creator,
+    generation: 0n,
+    configRevision: 0n,
+    configHashHex: '00'.repeat(32),
+    policyRevision: 0n,
+    governance: {
+      voteThreshold: 6667,
+      timelockSeconds: 60n,
+      deadlineCycles: 1n,
+      executionMode: 'threshold_met',
+      maxPendingProposals: 2,
+      pendingProposals: 1,
+      proposalRentPayer: creator,
+    },
+    policy: {
+      recipient: creator,
+      startTs: 100n,
+      expiryTs: 200n,
+      lifetimeCapLamports: 1000n,
+      lifetimeDrawnLamports: 0n,
+      perDrawCapLamports: 500n,
+      windowSeconds: 0n,
+      windowCapLamports: 0n,
+      windowStartTs: 0n,
+      windowDrawnLamports: 0n,
+    },
+    originatingProposal: proposalAddress,
+  }]
+  s.programDataByProgram = { [implProgram]: null }
+
+  // Origin detection for automation-submitted proposals
+  const autoProposal = decodeProposal(proposalAddress, (() => {
+    const b = Buffer.from(proposalBytes(7, 0))
+    new PublicKey(installationAddress).toBuffer().copy(b, 48)
+    return b
+  })(), new Set([installationAddress]))
+  assert.equal(autoProposal.origin, 'automation')
+
+  const action = { kind: 'InstallAutomation', installation: installationAddress, specHashHex } as const
   const proposal = { ...s.proposals[0], action, state: 'Executable' as const }
   assert.equal(requiredVotes(s.pool, proposal), 5)
+
+  const [expectedSpec] = PublicKey.findProgramAddressSync([
+    Buffer.from('automation_spec'), new PublicKey(poolAddress).toBuffer(), Buffer.from(specHashHex, 'hex'),
+  ], new PublicKey(programId))
   const create = buildGovernanceTransaction(programId, creator, s, { kind: 'create', action })
-  assert.equal(create.instructions[0].keys[5].pubkey.toBase58(), proposalAddress)
+  assert.equal(create.instructions[0].keys[5].pubkey.toBase58(), installationAddress)
+  assert.equal(create.instructions[0].keys[6].pubkey.toBase58(), expectedSpec.toBase58())
+
   assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal }), /timelock\/cycle delay/)
   s.pool.currentCycle = proposal.executableCycle
   const execute = buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal })
-  const [attachment] = PublicKey.findProgramAddressSync([
-    Buffer.from('automation_attachment'), new PublicKey(poolAddress).toBuffer(), new PublicKey(proposalAddress).toBuffer(),
-  ], new PublicKey(programId))
-  assert.equal(execute.instructions[0].keys[3].pubkey.toBase58(), proposalAddress)
-  assert.equal(execute.instructions[0].keys[4].pubkey.toBase58(), attachment.toBase58())
+  assert.equal(execute.instructions[0].keys[3].pubkey.toBase58(), installationAddress)
+  assert.equal(execute.instructions[0].keys[4].pubkey.toBase58(), expectedSpec.toBase58())
+  assert.equal(execute.instructions[0].keys[5].pubkey.toBase58(), parentDeployer)
+  assert.equal(execute.instructions[0].keys[7].pubkey.toBase58(), implProgram)
+  assert.equal(execute.instructions[0].keys[9].pubkey.toBase58(), instance)
+
+  // Finalizing an automation-originated proposal marks installation writable to release pending_proposals
+  const finalizeAuto = buildGovernanceTransaction(programId, creator, s, {
+    kind: 'finalize',
+    proposal: { ...autoProposal, executionMode: 'threshold_met', yesVotes: 10 },
+  })
+  assert.equal(finalizeAuto.instructions[0].keys[2].pubkey.toBase58(), installationAddress)
+  assert.equal(finalizeAuto.instructions[0].keys[2].isWritable, true)
+
+  // Missing installation snapshot escalates rather than evading failure
+  s.installations = []
+  assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal }), /installation missing/)
 })
 test('lifecycle uses cycle windows, finalization and both execution delays',()=>{
  const s=snapshot(),p=s.proposals[0]

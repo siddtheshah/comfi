@@ -388,26 +388,65 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
   const account = (data: Buffer) => ({
     data: [data.toString('base64'), 'base64'], executable: false, lamports: 10_000_000, owner: programId, rentEpoch: 0,
   })
-  const published = [
-    { address: Keypair.generate().publicKey, title: 'Court booking', typeId: 'comfi/weekly-booking@1' },
-    { address: Keypair.generate().publicKey, title: 'Studio access', typeId: 'venue/access@2' },
-  ].map(item => {
-    const fields = [item.typeId, item.title, 'A published automation.', '{}'].flatMap(value => {
+  const providerProgram = new PublicKey('H9vsDaGhtaWae7F1TvnQ8R8frNbeTdRUg3XYEvtqN1BK')
+  const bpfLoaderV2 = 'BPFLoader2111111111111111111111111111111111'
+  const encodeCatalogEntry = (deployer: PublicKey, typeId: string, title: string, configJson: string) => {
+    const strings = [typeId, title, 'A published automation deployer.'].flatMap(value => {
       const length = Buffer.alloc(4)
       length.writeUInt32LE(Buffer.byteLength(value))
       return [length, Buffer.from(value)]
     })
-    return { pubkey: item.address.toBase58(), account: account(Buffer.concat([
-      tag('account:AutomationManifest'), Buffer.from([1]), signer.publicKey.toBuffer(), ...fields,
-    ])) }
-  })
+    const cfgBytes = Buffer.from(configJson, 'utf8')
+    const cfgLen = Buffer.alloc(4)
+    cfgLen.writeUInt32LE(cfgBytes.length)
+    const verAndSlot = Buffer.alloc(10)
+    verAndSlot.writeUInt16LE(1, 0)
+    verAndSlot.writeBigUInt64LE(42n, 2)
+    return Buffer.concat([
+      tag('account:RegisteredAutomationDeployer'),
+      Buffer.from([1]),
+      deployer.toBuffer(),
+      providerProgram.toBuffer(),
+      providerProgram.toBuffer(),
+      signer.publicKey.toBuffer(),
+      verAndSlot,
+      ...strings,
+      cfgLen,
+      cfgBytes,
+      Buffer.from([254]),
+    ])
+  }
+  const published = [
+    {
+      catalog: Keypair.generate().publicKey,
+      deployer: Keypair.generate().publicKey,
+      title: 'Court booking',
+      typeId: 'comfi/weekly-booking@1',
+      configJson: JSON.stringify({ venue: 'Riverside Tennis', weekday: 'Tuesday', startUtc: '23:00', durationMinutes: 60, priceLamports: 20_000_000 }),
+    },
+    {
+      catalog: Keypair.generate().publicKey,
+      deployer: Keypair.generate().publicKey,
+      title: 'Studio access',
+      typeId: 'venue/access@2',
+      configJson: '{"limit":4}',
+    },
+  ].map(item => ({
+    pubkey: item.catalog.toBase58(),
+    deployer: item.deployer.toBase58(),
+    account: account(encodeCatalogEntry(item.deployer, item.typeId, item.title, item.configJson)),
+  }))
+  const installations = new Map<string, ReturnType<typeof account>>()
+  const specs = new Map<string, ReturnType<typeof account>>()
   let publishingTransactions = 0
-  let proposed = ''
+  let proposedInstallation = ''
+  let proposedSpecHash = Buffer.alloc(32)
   let proposalKey = ''
-  let hideManifest = false
+  let hideSpec = false
   const proposal = () => {
     const data = writer('Proposal')
-    data.key(poolAddress); data.u64(5n); data.key(memberPda); data.byte(6); data.key(proposed)
+    data.key(poolAddress); data.u64(5n); data.key(memberPda); data.byte(6); data.key(proposedInstallation)
+    for (const byte of proposedSpecHash) data.byte(byte)
     data.u32(0); data.u32(0)
     for (const value of [9n, 9n, 0n, 1_800_000_000n, 0n]) data.u64(value)
     data.byte(1); data.byte(255); data.byte(0); data.u32(5001); data.byte(0)
@@ -443,7 +482,15 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
     switch (method) {
       case 'getHealth': result = 'ok'; break
       case 'getGenesisHash': result = creator; break
-      case 'getAccountInfo': result = { context, value: params[0] === poolAddress ? account(pool) : hideManifest ? null : published.find(item => item.pubkey === params[0])?.account ?? null }; break
+      case 'getAccountInfo': {
+        const target = params[0] as string
+        if (target === poolAddress) result = { context, value: account(pool) }
+        else if (target === providerProgram.toBase58()) result = { context, value: { data: ['', 'base64'], executable: true, lamports: 1_000_000, owner: bpfLoaderV2, rentEpoch: 0 } }
+        else if (installations.has(target)) result = { context, value: installations.get(target)! }
+        else if (specs.has(target)) result = { context, value: hideSpec ? null : specs.get(target)! }
+        else result = { context, value: published.find(item => item.pubkey === target)?.account ?? null }
+        break
+      }
       case 'getMultipleAccounts': result = { context, value: params[0].map((address: string) => address === memberPda ? account(member) : null) }; break
       case 'getTokenAccountBalance': result = { context, value: { amount: '100000000', decimals: 6, uiAmount: 100 } }; break
       case 'getSlot': result = 1; break
@@ -453,7 +500,9 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
       case 'getProgramAccounts': {
         const filter = params[1].filters[0].memcmp.bytes
         if (filter === toBase58(tag('account:Member'))) result = [{ pubkey: memberPda, account: account(member) }]
-        else if (filter === toBase58(Buffer.concat([tag('account:AutomationManifest'), Buffer.from([1])]))) result = published
+        else if (filter === toBase58(Buffer.concat([tag('account:RegisteredAutomationDeployer'), Buffer.from([1])]))) result = published.map(({ pubkey, account }) => ({ pubkey, account }))
+        else if (filter === toBase58(tag('account:AutomationInstallation'))) result = [...installations.entries()].map(([pubkey, acc]) => ({ pubkey, account: acc }))
+        else if (filter === toBase58(tag('account:AutomationProposalSpec'))) result = hideSpec ? [] : [...specs.entries()].map(([pubkey, acc]) => ({ pubkey, account: acc }))
         else if (filter === toBase58(tag('account:Proposal')) && proposalKey) result = [proposal()]
         else result = []
         break
@@ -461,25 +510,87 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
       case 'sendTransaction': {
         const tx = Transaction.from(Buffer.from(params[0], 'base64'))
         expect(tx.verifySignatures()).toBe(true)
-        expect(tx.instructions).toHaveLength(1)
-        const [instruction] = tx.instructions
-        if (instruction.data.subarray(0, 8).equals(tag('global:publish_automation'))) {
-          expect(instruction.data[40]).toBe(1)
+        const publishIx = tx.instructions.find(ix => ix.data.subarray(0, 8).equals(tag('global:publish_automation_deployer')))
+        if (publishIx) {
+          const createDeployerIx = tx.instructions[0]
+          expect(createDeployerIx.programId.toBase58()).toBe(providerProgram.toBase58())
+          expect(createDeployerIx.data.subarray(0, 8)).toEqual(tag('global:create_deployer'))
+          let offset = 40
+          const readStr = () => {
+            const len = createDeployerIx.data.readUInt32LE(offset)
+            offset += 4
+            const val = createDeployerIx.data.subarray(offset, offset + len).toString('utf8')
+            offset += len
+            return val
+          }
+          const dType = readStr(), dTitle = readStr(), dDesc = readStr()
+          const cfgLen = publishIx.data.readUInt32LE(9)
+          const cfgBytes = publishIx.data.subarray(13, 13 + cfgLen)
+          const verAndSlot = Buffer.alloc(10)
+          verAndSlot.writeUInt16LE(1, 0)
           published.push({
-            pubkey: instruction.keys[1].pubkey.toBase58(),
+            pubkey: publishIx.keys[5].pubkey.toBase58(),
+            deployer: publishIx.keys[1].pubkey.toBase58(),
             account: account(Buffer.concat([
-              tag('account:AutomationManifest'), Buffer.from([1]), signer.publicKey.toBuffer(), instruction.data.subarray(41),
+              tag('account:RegisteredAutomationDeployer'),
+              Buffer.from([1]),
+              publishIx.keys[1].pubkey.toBuffer(),
+              providerProgram.toBuffer(),
+              providerProgram.toBuffer(),
+              signer.publicKey.toBuffer(),
+              verAndSlot,
+              ...[dType, dTitle, dDesc].flatMap(s => { const l = Buffer.alloc(4); l.writeUInt32LE(Buffer.byteLength(s)); return [l, Buffer.from(s)] }),
+              publishIx.data.subarray(9, 13 + cfgLen),
+              Buffer.from([254]),
             ])),
           })
+          expect(cfgBytes.length).toBeGreaterThan(0)
           publishingTransactions++
           result = toBase58(tx.signature!)
           break
         }
-        expect(instruction.data.subarray(0, 8)).toEqual(tag('global:create_proposal'))
-        expect(instruction.data[8]).toBe(6)
-        proposalKey = instruction.keys[3].pubkey.toBase58()
-        proposed = new PublicKey(instruction.data.subarray(9, 41)).toBase58()
-        expect(instruction.keys[5].pubkey.toBase58()).toBe(proposed)
+        const createPropIx = tx.instructions[tx.instructions.length - 1]
+        expect(createPropIx.data.subarray(0, 8)).toEqual(tag('global:create_proposal'))
+        expect(createPropIx.data[8]).toBe(6)
+        const prepIx = tx.instructions.find(ix => ix.data.subarray(0, 8).equals(tag('global:prepare_automation_installation')))!
+        const stageIx = tx.instructions.find(ix => ix.data.subarray(0, 8).equals(tag('global:stage_automation_spec')))!
+        const instKey = prepIx.keys[7].pubkey
+        const deployerKey = prepIx.keys[2].pubkey
+        const instanceKey = prepIx.keys[6].pubkey
+        const [instanceAuth] = PublicKey.findProgramAddressSync([Buffer.from('automation_authority'), instanceKey.toBuffer()], providerProgram)
+        const instWriter = writer('AutomationInstallation')
+        instWriter.key(poolAddress)
+        instWriter.key(deployerKey.toBase58())
+        instWriter.key(providerProgram.toBase58())
+        instWriter.key(providerProgram.toBase58())
+        instWriter.key(instanceKey.toBase58())
+        instWriter.key(instanceAuth.toBase58())
+        instWriter.byte(254) // dispatch bump
+        instWriter.byte(0) // Prepared
+        instWriter.u64(0n) // slot
+        instWriter.byte(0) // None upgrade auth
+        instWriter.u64(0n) // gen
+        instWriter.u64(0n) // config rev
+        instWriter.zeros(32)
+        instWriter.u64(0n) // policy rev
+        instWriter.u32(6667); instWriter.u64(60n); instWriter.u64(1n); instWriter.byte(0); instWriter.byte(2); instWriter.byte(0); instWriter.byte(0); instWriter.byte(0); instWriter.key(signer.publicKey.toBase58())
+        instWriter.key(instanceAuth.toBase58()); for (let i = 0; i < 9; i++) instWriter.u64(0n)
+        instWriter.zeros(32); instWriter.byte(253)
+        installations.set(instKey.toBase58(), account(instWriter.result()))
+
+        const specPda = stageIx.keys[2].pubkey
+        specs.set(specPda.toBase58(), account(Buffer.concat([
+          tag('account:AutomationProposalSpec'),
+          new PublicKey(poolAddress).toBuffer(),
+          stageIx.data.subarray(8),
+          Buffer.from([252]),
+        ])))
+
+        proposalKey = createPropIx.keys[3].pubkey.toBase58()
+        proposedInstallation = new PublicKey(createPropIx.data.subarray(9, 41)).toBase58()
+        proposedSpecHash = Buffer.from(createPropIx.data.subarray(41, 73))
+        expect(createPropIx.keys[5].pubkey.toBase58()).toBe(proposedInstallation)
+        expect(createPropIx.keys[6].pubkey.toBase58()).toBe(specPda.toBase58())
         result = toBase58(tx.signature!)
         break
       }
@@ -497,18 +608,18 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
   await page.getByLabel('Describe the automation').fill('Book one court every Tuesday.')
   await page.getByRole('button', { name: 'Write with AI' }).click()
   await expect(page.getByLabel('Manifest JSON')).toHaveValue(/AI court booking/)
-  expect(proposed).toBe('')
+  expect(proposedInstallation).toBe('')
   const sampleFile = { typeId: 'comfi/receipt-reward@1', title: 'Gift receipts', description: 'Review and reward receipts.', config: {
     category: 'Gifts', reviewInstructions: 'Review an itemized receipt.', rewardLamports: 100, minimumReceiptLamports: 1000,
   } }
   await page.getByLabel('Import a JSON manifest').setInputFiles({ name: 'manifest.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(sampleFile)) })
   await expect(page.getByLabel('Manifest JSON')).toHaveValue(/Gift receipts/)
   await expect(page.locator('.automation-deployer').getByText('Receipt reward', { exact: true })).toBeVisible()
-  await expect(page.getByText(/Configures a fixed reward for approved receipts/)).toBeVisible()
+  await expect(page.getByText(/Deploys a per-pool charity receipt reward automation instance/)).toBeVisible()
   await page.getByRole('button', { name: 'Publish to catalog' }).click()
-  await expect(page.getByText(/Published automation at/)).toBeVisible()
+  await expect(page.getByText(/Published automation deployer/)).toBeVisible()
   expect(publishingTransactions).toBe(1)
-  expect(proposed).toBe('')
+  expect(proposedInstallation).toBe('')
   await page.getByRole('navigation').getByRole('button', { name: 'My pools' }).click()
   await page.getByTestId('pool-pool-0').click()
   await page.getByTestId('tab-automations').click()
@@ -518,7 +629,7 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
   await page.getByLabel('Choose an automation').selectOption(published[0].pubkey)
   await expect(page.getByRole('heading', { name: 'Deployer details' })).toBeVisible()
   await expect(page.getByText('Weekly booking', { exact: true })).toBeVisible()
-  await expect(page.locator('.automation-deployer').getByText('ComFi', { exact: true })).toBeVisible()
+  await expect(page.locator('.automation-deployer').getByText('ComFi Reference Venue Provider', { exact: true })).toBeVisible()
   await expect(page.getByText('Draft validated.', { exact: false })).toHaveCount(0)
   await page.evaluate(() => window.scrollTo(0, 0))
   await page.screenshot({ path: test.info().outputPath('automation-deployer.png'), fullPage: true })
@@ -531,23 +642,23 @@ test('left-menu authoring publishes a manifest and the pool tab proposes publish
   await expect(page.getByLabel('Choose an automation').locator('option')).toHaveCount(2)
   await page.getByLabel('Choose an automation').selectOption(published[1].pubkey)
   await expect(page.getByText('Studio access', { exact: true })).toBeVisible()
-  await expect(page.getByText('Deployer metadata is unavailable for this type.')).toBeVisible()
+  await expect(page.getByText(/Deployer adapter metadata is unavailable in this app build/)).toBeVisible()
   await page.screenshot({ path: test.info().outputPath('automation-catalog.png'), fullPage: true })
-  await page.getByRole('button', { name: 'Propose attachment' }).click()
-  await expect(page.getByText(/Automation attachment proposal submitted/)).toBeVisible()
-  expect(proposed).toBe(published[1].pubkey)
-  hideManifest = true
+  await page.getByRole('button', { name: 'Propose installation' }).click()
+  await expect(page.getByText(/Automation installation proposal submitted/)).toBeVisible()
+  expect(proposedInstallation).not.toBe('')
+  hideSpec = true
   await page.getByRole('button', { name: 'View proposals' }).click()
-  await expect(page.getByRole('region', { name: 'Member proposals' })).toContainText('AttachAutomation')
+  await expect(page.getByRole('region', { name: 'Member proposals' })).toContainText('InstallAutomation')
   await expect(page.getByRole('region', { name: 'Automation proposals' }).getByRole('article')).toHaveCount(0)
   await page.getByRole('button', { name: 'Vote', exact: true }).click()
   const vote = page.getByRole('dialog', { name: /Vote on #5/ })
-  await expect(vote.getByRole('alert')).toHaveText('Manifest is missing from the selected network.')
+  await expect(vote.getByRole('alert')).toHaveText('Automation proposal specification is missing from the selected network.')
   await expect(vote.getByRole('button', { name: 'Vote YES' })).toBeDisabled()
   await expect(vote.getByRole('button', { name: 'Vote NO' })).toBeEnabled()
   await vote.getByRole('button', { name: 'Cancel' }).click()
-  hideManifest = false
+  hideSpec = false
   await page.getByRole('button', { name: 'Vote', exact: true }).click()
-  await expect(vote.getByText('Studio access', { exact: true })).toBeVisible()
+  await expect(vote.getByText('{"limit":4}', { exact: true })).toBeVisible()
   await expect(vote.getByRole('button', { name: 'Vote YES' })).toBeEnabled()
 })

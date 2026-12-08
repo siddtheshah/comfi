@@ -4,13 +4,40 @@ pub mod automation;
 pub mod deployer;
 pub mod pool;
 
-pub use automation::{AutomationManifestArgs, ExecuteAttachAutomation, PublishAutomation};
+pub use automation::{
+    AutomationAccountRoleSpec, AutomationCallSpec, AutomationDeployerHeader,
+    AutomationGovernanceArgs, AutomationGovernanceConfig, AutomationHeader, AutomationInstallation,
+    AutomationInstallationStatus, AutomationPolicyArgs, AutomationProposalSpec,
+    AutomationProposalSpecArgs, AutomationSettlement, AutomationSolPolicy, AutomationSpecKind,
+    AutomationVaultRecipientsArgs, CreateAutomationProposal, ExecuteConfigureAutomation,
+    ExecuteConfigureAutomationVault, ExecuteInstallAutomation, ExecuteInvokeAutomation,
+    ExecuteUninstallAutomation, FinalizeAutomationVaultClosure, FundAutomationVault,
+    PoolAutomationVault, PrepareAutomationInstallation, PublishAutomationDeployer,
+    PullAutomationSol, RegisteredAutomationDeployer, StageAutomationSpec,
+};
 pub(crate) use automation::{
-    __client_accounts_execute_attach_automation, __client_accounts_publish_automation,
+    __client_accounts_create_automation_proposal, __client_accounts_execute_configure_automation,
+    __client_accounts_execute_configure_automation_vault,
+    __client_accounts_execute_install_automation, __client_accounts_execute_invoke_automation,
+    __client_accounts_execute_uninstall_automation,
+    __client_accounts_finalize_automation_vault_closure, __client_accounts_fund_automation_vault,
+    __client_accounts_prepare_automation_installation,
+    __client_accounts_publish_automation_deployer, __client_accounts_pull_automation_sol,
+    __client_accounts_stage_automation_spec,
 };
 #[cfg(feature = "cpi")]
 pub(crate) use automation::{
-    __cpi_client_accounts_execute_attach_automation, __cpi_client_accounts_publish_automation,
+    __cpi_client_accounts_create_automation_proposal,
+    __cpi_client_accounts_execute_configure_automation,
+    __cpi_client_accounts_execute_configure_automation_vault,
+    __cpi_client_accounts_execute_install_automation,
+    __cpi_client_accounts_execute_invoke_automation,
+    __cpi_client_accounts_execute_uninstall_automation,
+    __cpi_client_accounts_finalize_automation_vault_closure,
+    __cpi_client_accounts_fund_automation_vault,
+    __cpi_client_accounts_prepare_automation_installation,
+    __cpi_client_accounts_publish_automation_deployer, __cpi_client_accounts_pull_automation_sol,
+    __cpi_client_accounts_stage_automation_spec,
 };
 pub use deployer::*;
 pub use pool::*;
@@ -111,16 +138,86 @@ pub mod comfi {
         pool::pool_handlers::create_proposal(ctx, action)
     }
 
-    pub fn publish_automation(
-        ctx: Context<PublishAutomation>,
-        seed: [u8; 32],
-        args: AutomationManifestArgs,
+    pub fn publish_automation_deployer(
+        ctx: Context<PublishAutomationDeployer>,
+        listed: bool,
+        default_config: Vec<u8>,
     ) -> Result<()> {
-        automation::publish(ctx, seed, args)
+        automation::publish_deployer(ctx, listed, default_config)
     }
 
-    pub fn execute_attach_automation(ctx: Context<ExecuteAttachAutomation>) -> Result<()> {
-        automation::execute_attach(ctx)
+    pub fn prepare_automation_installation(
+        ctx: Context<PrepareAutomationInstallation>,
+    ) -> Result<()> {
+        automation::prepare_installation(ctx)
+    }
+
+    pub fn stage_automation_spec(
+        ctx: Context<StageAutomationSpec>,
+        spec_hash: [u8; 32],
+        args: AutomationProposalSpecArgs,
+    ) -> Result<()> {
+        automation::stage_spec(ctx, spec_hash, args)
+    }
+
+    pub fn create_automation_proposal(
+        ctx: Context<CreateAutomationProposal>,
+        action: ProposalAction,
+    ) -> Result<()> {
+        automation::create_automation_proposal(ctx, action)
+    }
+
+    pub fn execute_configure_automation_vault(
+        ctx: Context<ExecuteConfigureAutomationVault>,
+    ) -> Result<()> {
+        automation::execute_configure_vault(ctx)
+    }
+
+    pub fn fund_automation_vault(
+        ctx: Context<FundAutomationVault>,
+        amount_lamports: u64,
+    ) -> Result<()> {
+        automation::fund_vault(ctx, amount_lamports)
+    }
+
+    pub fn execute_install_automation<'info>(
+        ctx: Context<'info, ExecuteInstallAutomation<'info>>,
+    ) -> Result<()> {
+        automation::execute_install(ctx)
+    }
+
+    pub fn execute_configure_automation<'info>(
+        ctx: Context<'info, ExecuteConfigureAutomation<'info>>,
+    ) -> Result<()> {
+        automation::execute_configure(ctx)
+    }
+
+    pub fn execute_invoke_automation<'info>(
+        ctx: Context<'info, ExecuteInvokeAutomation<'info>>,
+    ) -> Result<()> {
+        automation::execute_invoke(ctx)
+    }
+
+    pub fn execute_uninstall_automation<'info>(
+        ctx: Context<'info, ExecuteUninstallAutomation<'info>>,
+        invoke_provider_hook: bool,
+    ) -> Result<()> {
+        automation::execute_uninstall(ctx, invoke_provider_hook)
+    }
+
+    pub fn pull_automation_sol(
+        ctx: Context<PullAutomationSol>,
+        max_lamports: Option<u64>,
+        min_lamports: u64,
+        request_id: [u8; 32],
+    ) -> Result<u64> {
+        automation::pull_sol(ctx, max_lamports, min_lamports, request_id)
+    }
+
+    pub fn finalize_automation_vault_closure(
+        ctx: Context<FinalizeAutomationVaultClosure>,
+    ) -> Result<()> {
+        automation::finalize_vault_closure(ctx)
     }
 
     pub fn vote(ctx: Context<Vote>, approve: bool) -> Result<()> {
@@ -286,8 +383,32 @@ pub enum ComfiError {
     InvalidCandidate,
     #[msg("Candidate member is already enrolled in the pool.")]
     MemberAlreadyExists,
-    #[msg("Invalid automation manifest.")]
-    InvalidAutomationManifest,
-    #[msg("Automation manifest seed does not match the published contents.")]
-    InvalidAutomationManifestSeed,
+    #[msg("Automation deployer account or header is invalid.")]
+    InvalidAutomationDeployer,
+    #[msg("Automation implementation or deployer program is invalid.")]
+    InvalidAutomationProgram,
+    #[msg("Automation instance account, parent binding, or authority derivation is invalid.")]
+    InvalidAutomationInstance,
+    #[msg("Automation interface version is unsupported.")]
+    InvalidAutomationInterfaceVersion,
+    #[msg("Automation installation state is invalid for this operation.")]
+    InvalidAutomationInstallation,
+    #[msg("Automation proposal specification or digest is invalid.")]
+    InvalidAutomationSpec,
+    #[msg("Automation proposal deployment or configuration revision is stale.")]
+    StaleAutomationProposal,
+    #[msg("Automation program deployment changed and requires governance approval.")]
+    AutomationDeploymentSuspended,
+    #[msg("Automation SOL spending policy is invalid.")]
+    InvalidAutomationPolicy,
+    #[msg("Automation governance settings are invalid.")]
+    InvalidAutomationGovernance,
+    #[msg("Automation pending proposal limit has been reached.")]
+    AutomationProposalLimitReached,
+    #[msg("Pool automation SOL vault closure recipients are not configured.")]
+    AutomationVaultNotConfigured,
+    #[msg("Requested SOL draw exceeds available vault balance or active policy limits.")]
+    AutomationAllowanceInsufficient,
+    #[msg("Automation call batch has expired.")]
+    AutomationProposalExpired,
 }

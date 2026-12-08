@@ -1,5 +1,5 @@
 [workspace]
-members = ["programs/comfi", "programs/user-account"]
+members = ["programs/comfi", "programs/user-account", "programs/reference-automations"]
 resolver = "2"
 
 [profile.release]

@@ -1785,6 +1785,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 }
 .automation-form textarea { resize: vertical; }
 .automation-manifest, .automation-deployer { max-width: 100%; overflow-wrap: anywhere; }
+.automation-panel > .automation-manifest { margin-block-start: 1.25rem; padding-block-start: 1rem; border-block-start: 1px solid var(--line, #d8d4cc); }
 .automation-manifest dl, .automation-deployer dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .35rem .65rem; }
 .automation-manifest dd, .automation-deployer dd { margin: 0; }
 .automation-deployer h3 { font-size: 1rem; }

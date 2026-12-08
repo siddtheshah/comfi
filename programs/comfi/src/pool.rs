@@ -948,7 +948,12 @@ impl Pool {
 
     pub fn get_proposal_deadline_cycles(&self, action: &ProposalAction) -> u64 {
         match action {
-            ProposalAction::SetSpenderLimit { .. } | ProposalAction::AttachAutomation { .. } => self.spender_limit_deadline_cycles,
+            ProposalAction::SetSpenderLimit { .. }
+            | ProposalAction::InstallAutomation { .. }
+            | ProposalAction::ConfigureAutomation { .. }
+            | ProposalAction::InvokeAutomation { .. }
+            | ProposalAction::UninstallAutomation { .. }
+            | ProposalAction::ConfigureAutomationVault { .. } => self.spender_limit_deadline_cycles,
             ProposalAction::ApproveWithdrawal { .. } => self.withdrawal_deadline_cycles,
             ProposalAction::ConfigurationModification { .. } => {
                 self.config_modification_deadline_cycles
@@ -973,7 +978,12 @@ impl Pool {
 
     pub fn get_proposal_execution_mode(&self, action: &ProposalAction) -> ExecutionMode {
         match action {
-            ProposalAction::SetSpenderLimit { .. } | ProposalAction::AttachAutomation { .. } => self.spender_limit_execution_mode,
+            ProposalAction::SetSpenderLimit { .. }
+            | ProposalAction::InstallAutomation { .. }
+            | ProposalAction::ConfigureAutomation { .. }
+            | ProposalAction::InvokeAutomation { .. }
+            | ProposalAction::UninstallAutomation { .. }
+            | ProposalAction::ConfigureAutomationVault { .. } => self.spender_limit_execution_mode,
             ProposalAction::ApproveWithdrawal { .. } => self.withdrawal_execution_mode,
             ProposalAction::ConfigurationModification { .. } => {
                 self.config_modification_execution_mode
@@ -1266,7 +1276,8 @@ impl Proposal {
             ProposalAction::SetSpenderLimit { .. }
                 | ProposalAction::ConfigurationModification { .. }
                 | ProposalAction::EvictMember { .. }
-                | ProposalAction::AttachAutomation { .. }
+                | ProposalAction::InstallAutomation { .. }
+                | ProposalAction::ConfigureAutomationVault { .. }
         ) {
             threshold_bps = threshold_bps.max(6667);
         } else if matches!(
@@ -1274,6 +1285,9 @@ impl Proposal {
             ProposalAction::ClosePool
                 | ProposalAction::ApproveWithdrawal { .. }
                 | ProposalAction::AdmitMember { .. }
+                | ProposalAction::ConfigureAutomation { .. }
+                | ProposalAction::InvokeAutomation { .. }
+                | ProposalAction::UninstallAutomation { .. }
         ) {
             threshold_bps = threshold_bps.max(5001);
         }
@@ -1412,9 +1426,46 @@ pub enum ProposalAction {
         candidate_wallet: Pubkey,
         vouched_by: Pubkey,
     },
-    AttachAutomation {
-        manifest: Pubkey,
+    InstallAutomation {
+        installation: Pubkey,
+        spec_hash: [u8; 32],
     },
+    ConfigureAutomation {
+        installation: Pubkey,
+        spec_hash: [u8; 32],
+    },
+    InvokeAutomation {
+        installation: Pubkey,
+        spec_hash: [u8; 32],
+    },
+    UninstallAutomation {
+        installation: Pubkey,
+    },
+    ConfigureAutomationVault {
+        spec_hash: [u8; 32],
+    },
+}
+
+impl ProposalAction {
+    pub fn is_automation_action(&self) -> bool {
+        matches!(
+            self,
+            ProposalAction::InstallAutomation { .. }
+                | ProposalAction::ConfigureAutomation { .. }
+                | ProposalAction::InvokeAutomation { .. }
+                | ProposalAction::UninstallAutomation { .. }
+                | ProposalAction::ConfigureAutomationVault { .. }
+        )
+    }
+
+    pub fn governed_installation(&self) -> Option<Pubkey> {
+        match *self {
+            ProposalAction::ConfigureAutomation { installation, .. }
+            | ProposalAction::InvokeAutomation { installation, .. }
+            | ProposalAction::UninstallAutomation { installation } => Some(installation),
+            _ => None,
+        }
+    }
 }
 
 /// Exact message signed by the sponsor API. `quote_id` permits off-chain audit
@@ -1744,6 +1795,10 @@ pub fn process_cycle_proposals<'info>(
             continue;
         }
         if proposal.state != ProposalState::Queued && proposal.state != ProposalState::Open {
+            continue;
+        }
+
+        if proposal.action.is_automation_action() {
             continue;
         }
 
@@ -2164,6 +2219,14 @@ pub fn test_finalize_proposal(ctx: Context<TestFinalizeProposal>) -> Result<()> 
         ComfiError::ProposalNotOpen
     );
     let passed = proposal.is_passed_for_pool(&ctx.accounts.pool)?;
+    if let Some(inst_key) = proposal.action.governed_installation() {
+        crate::automation::on_finalize_installation_proposal(
+            ctx.accounts.pool.key(),
+            inst_key,
+            proposal.proposer,
+            ctx.remaining_accounts,
+        )?;
+    }
     if passed {
         proposal.state = ProposalState::Executable;
         proposal.executable_after = clock.unix_timestamp;
@@ -2303,10 +2366,21 @@ pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> 
     ctx.accounts
         .proposer
         .ensure_governance_eligibility(&ctx.accounts.pool, action)?;
-    if let ProposalAction::AttachAutomation { manifest } = action {
-        crate::automation::validate_manifest_account(manifest, ctx.remaining_accounts)?;
-    }
-    let deadline_cycles = ctx.accounts.pool.get_proposal_deadline_cycles(&action);
+    let automation_governance = crate::automation::validate_member_automation_proposal(
+        ctx.accounts.pool.key(),
+        action,
+        ctx.remaining_accounts,
+    )?;
+    let (deadline_cycles, effective_execution_mode, effective_vote_threshold) =
+        if let Some((dc, mode, vt)) = automation_governance {
+            (dc, mode, vt)
+        } else {
+            (
+                ctx.accounts.pool.get_proposal_deadline_cycles(&action),
+                ctx.accounts.pool.get_proposal_execution_mode(&action),
+                ctx.accounts.pool.vote_threshold,
+            )
+        };
     require!(deadline_cycles > 0, ComfiError::InvalidProposalDeadline);
     if let ProposalAction::ConfigurationModification {
         vote_threshold,
@@ -2359,8 +2433,8 @@ pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> 
     proposal.executable_after = 0;
     proposal.state = ProposalState::Queued;
     proposal.bump = ctx.bumps.proposal;
-    proposal.execution_mode = pool.get_proposal_execution_mode(&action);
-    proposal.vote_threshold = pool.vote_threshold;
+    proposal.execution_mode = effective_execution_mode;
+    proposal.vote_threshold = effective_vote_threshold;
     proposal.target_is_voter = target_is_voter;
     pool.next_proposal_id = pool
         .next_proposal_id
@@ -2465,11 +2539,21 @@ pub fn finalize_proposal(ctx: Context<FinalizeProposal>) -> Result<()> {
         can_finalize,
         ComfiError::VotingStillOpen
     );
+    let timelock_seconds = if let Some(inst_key) = proposal.action.governed_installation() {
+        crate::automation::on_finalize_installation_proposal(
+            pool.key(),
+            inst_key,
+            proposal.proposer,
+            ctx.remaining_accounts,
+        )?
+    } else {
+        pool.timelock_seconds
+    };
     if passed {
         proposal.state = ProposalState::Executable;
         proposal.executable_after = clock
             .unix_timestamp
-            .checked_add(pool.timelock_seconds)
+            .checked_add(timelock_seconds)
             .ok_or(ComfiError::MathOverflow)?;
         proposal.executable_cycle = pool
             .current_cycle

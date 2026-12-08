@@ -1,0 +1,21 @@
+[package]
+name = "reference-automations"
+version = "0.1.0"
+description = "Reference provider AutomationDeployer and Automation instances (weekly booking & receipt rewards) for ADR 0007"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "reference_automations"
+
+[features]
+default = []
+testing = []
+no-entrypoint = []
+cpi = ["no-entrypoint"]
+idl-build = ["anchor-lang/idl-build"]
+
+[dependencies]
+anchor-lang = "1.1.2"
+serde_json = "1"
+solana-sha256-hasher = { version = "3.1.0", features = ["sha2"] }

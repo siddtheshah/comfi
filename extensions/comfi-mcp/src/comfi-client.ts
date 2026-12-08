@@ -17,7 +17,11 @@ const PROPOSAL_KINDS = [
   'ClosePool',
   'EvictMember',
   'AdmitMember',
-  'AttachAutomation',
+  'InstallAutomation',
+  'ConfigureAutomation',
+  'InvokeAutomation',
+  'UninstallAutomation',
+  'ConfigureAutomationVault',
 ] as const
 
 export type ExecutionMode = 'on_deadline' | 'threshold_met'
@@ -434,6 +438,12 @@ class AccountReader {
     return toBase58(this.bytes.subarray(this.take(32), this.offset))
   }
 
+  hex32(): string {
+    return Array.from(this.bytes.subarray(this.take(32), this.offset))
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('')
+  }
+
   enum<T>(values: readonly T[]): T {
     const value = values[this.u8()]
     if (value === undefined) throw new Error('Invalid governance enum tag.')
@@ -472,8 +482,17 @@ export function decodeProposal(address: string, bytes: Uint8Array): DecodedPropo
     case 'EvictMember':
       actionDetails.member = r.key()
       break
-    case 'AttachAutomation':
-      actionDetails.manifest = r.key()
+    case 'InstallAutomation':
+    case 'ConfigureAutomation':
+    case 'InvokeAutomation':
+      actionDetails.installation = r.key()
+      actionDetails.specHashHex = r.hex32()
+      break
+    case 'UninstallAutomation':
+      actionDetails.installation = r.key()
+      break
+    case 'ConfigureAutomationVault':
+      actionDetails.specHashHex = r.hex32()
       break
     case 'AdmitMember':
       actionDetails.candidateWallet = r.key()
