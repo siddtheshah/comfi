@@ -101,7 +101,7 @@
 - [ ] [COMFI-AUD-03](ISSUES.md#comfi-aud-03--junior-closure-refunds-can-still-depend-on-claim-order): Reconcile the closure denominator with outstanding junior claims.
 - [x] [Completed: Subagent-AUD-02] COMFI-AUD-02: Settle benefit index during rollover and baseline funded status transitions
 - [x] [Completed: Subagent-AUD-01] COMFI-AUD-01: Scale decision denominators and votes by voter funded cycles over proposal lifetime
-- [ ] [COMFI-AUD-01](ISSUES.md#comfi-aud-01--ending-cycle-approvals-still-use-the-next-cycles-voting-denominator): Use the intended voting electorate when resolving proposals across a cycle boundary.
+- [ ] [Claimed: Codex-AUD-01 | Deadline: 2026-12-09T07:42:17Z] [COMFI-AUD-01](ISSUES.md#comfi-aud-01--ending-cycle-approvals-still-use-the-next-cycles-voting-denominator): Use the intended voting electorate when resolving proposals across a cycle boundary.
 - [x] [Completed: Subagent-SEC-10] COMFI-SEC-10: Member departures corrupt or block linked-list rollover
 - [x] [Completed: Subagent-AUD-06] COMFI-AUD-06: Evicting a nonvoter incorrectly reduces the eligible electorate
 - [x] [Completed: Subagent-AUD-07] COMFI-AUD-07: Singleton global initialization trusts the first arbitrary signer
