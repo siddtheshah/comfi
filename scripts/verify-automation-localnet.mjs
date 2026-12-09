@@ -27,7 +27,7 @@ import {
   prepareDeployerSpec,
   sampleDeployers,
 } from '../apps/web/src/automation-deployers.ts'
-import { deriveAta, buildGovernanceTransaction, encodeAction, fetchGovernance } from '../apps/web/src/governance.ts'
+import { deriveAta, buildGovernanceTransaction, deriveCycleElectoratePda, encodeAction, fetchGovernance } from '../apps/web/src/governance.ts'
 
 const rpc = new URL(process.env.COMFI_LOCALNET_RPC ?? 'http://127.0.0.1:8899')
 assert.ok(['127.0.0.1', 'localhost'].includes(rpc.hostname), 'Automation verification requires localnet.')
@@ -270,12 +270,15 @@ await assert.rejects(
 const [globalPda] = PublicKey.findProgramAddressSync([Buffer.from('global')], comfiKey)
 const tokenProgramId = new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA')
 const creatorUsdc = deriveAta(creator.publicKey, new PublicKey(mintAddress))
-const rollCycle = () =>
-  comfi.methods
+const rollCycle = async () => {
+  const state = await comfi.account.pool.fetch(pool)
+  const cycleElectorate = deriveCycleElectoratePda(comfiKey, pool, BigInt(state.currentCycle.toString()))
+  return comfi.methods
     .testRollCycle()
-    .accounts({ pool })
+    .accounts({ pool, cranker: creator.publicKey, cycleElectorate })
     .remainingAccounts([{ pubkey: member, isWritable: true, isSigner: false }])
     .rpc()
+}
 const topUpCreator = amount =>
   comfi.methods
     .deposit(new BN(amount))

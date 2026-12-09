@@ -48,21 +48,10 @@ The Vite development middleware accepts unauthenticated JSON requests to its act
 
 | ID | Severity | Impact |
 | --- | --- | --- |
-| [COMFI-AUD-01](#comfi-aud-01--ending-cycle-approvals-still-use-the-next-cycles-voting-denominator) | High | Changes in the funded electorate can lower the approval threshold for votes cast in the ending cycle. |
 | [COMFI-AUD-03](#comfi-aud-03--junior-closure-refunds-can-still-depend-on-claim-order) | High | Closure uses remaining conferred capital as its denominator, which can be smaller than the sum of outstanding junior claims. |
 | [COMFI-AUD-10](#comfi-aud-10--sponsor-quotes-cannot-currently-be-consumed-by-the-program) | Medium | Sponsor service has no working on-chain quote format/signing adapter. |
 | [UA-AUD-01](#ua-aud-01--bootstrap-identifiers-are-not-bound-to-their-intended-initial-authority) | Medium, localnet | A disclosed creation ID can be reserved by another authenticator/wallet. |
 | [UA-AUD-02](#ua-aud-02--recovery-verifies-mutable-live-state-as-though-it-were-the-original-creation-receipt) | Medium | Successful pool recovery is blocked by subsequent legitimate Member/Pool changes. |
-
-### COMFI-AUD-01 — Ending-cycle approvals still use the next cycle's voting denominator
-
-**Locations:** [`roll_cycle`](programs/comfi/src/pool.rs#L1952), [`process_cycle_proposals`](programs/comfi/src/pool.rs#L1651), [`required_votes_for_pool`](programs/comfi/src/pool.rs#L1195).
-
-Commit `a376440` scales vote weight and the denominator by proposal duration. The denominator still reads live member counts after rollover has rebuilt them for the next cycle. Manual finalization also uses live counts.
-
-**Remaining case:** A one-cycle `ApproveWithdrawal` proposal with a 5001-bps threshold and one YES needs two votes with three mature voters. If the next cycle stays funded but has only one mature voter, it needs one vote. The added changing-cohort regression uses a two-cycle proposal, where duration scaling happens to preserve the two-vote requirement.
-
-**Required fix/check:** Use the electorate from the intended voting boundary in both rollover and manual finalization. Cover changing cohorts with one-cycle and multi-cycle proposals, including chunked rollovers.
 
 ### COMFI-AUD-03 — Junior closure refunds can still depend on claim order
 

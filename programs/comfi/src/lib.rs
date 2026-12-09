@@ -106,12 +106,12 @@ pub mod comfi {
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn test_roll_cycle(ctx: Context<TestPoolOnly>) -> Result<()> {
+    pub fn test_roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
         pool::pool_handlers::test_roll_cycle(ctx)
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn test_advance_cycles(ctx: Context<TestPoolOnly>, count: u64) -> Result<()> {
+    pub fn test_advance_cycles(ctx: Context<RollCycle>, count: u64) -> Result<()> {
         pool::pool_handlers::test_advance_cycles(ctx, count)
     }
 
@@ -410,4 +410,6 @@ pub enum ComfiError {
     AutomationAllowanceInsufficient,
     #[msg("Automation call batch has expired.")]
     AutomationProposalExpired,
+    #[msg("Pass the canonical voting electorate account for the proposal's deadline cycle.")]
+    InvalidCycleElectorate,
 }

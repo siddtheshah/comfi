@@ -52,6 +52,7 @@ import {
   shouldResolveProposal,
   traverseMemberChain,
   buildRolloverRemainingAccounts,
+  cycleElectorateAddress,
   DEFAULT_CHUNK_SIZE,
   parseExecutionMode,
 } from '../apps/testing/src/backend/localnet.ts';
@@ -133,6 +134,7 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
       .accounts({
         pool: poolPubkey,
         cranker: cranker.publicKey,
+        cycleElectorate: cycleElectorateAddress(programId, poolPubkey, rolloverPlan.endingCycle),
       })
       .remainingAccounts(rolloverPlan.remainingAccounts)
       .signers([cranker])
@@ -143,6 +145,9 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
       netLamports += (finalBalance - initialBalance);
     }
     txs.push(tx);
+    if (rolloverPlan.deferredProposalsCount > 0) {
+      console.log(`[Keeper] Pool ${poolKeyStr} has ${rolloverPlan.deferredProposalsCount} proposals remaining for manual finalization.`);
+    }
 
     if (!shouldRollAll || rolloverPlan.isComplete) {
       done = true;
@@ -157,7 +162,7 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
 
   const lastTx = txs[txs.length - 1];
   console.log(`[Keeper] Successfully rolled cycle for pool ${poolKeyStr}! Tx: ${lastTx}`);
-  console.log(`[Keeper] Cranker fee reimbursement: net lamport delta = ${netLamports} lamports (reimbursed by pool)`);
+  console.log(`[Keeper] Cranker balance changed by ${netLamports} lamports after fees, snapshot rent, and reimbursements.`);
 
   return {
     rolled: true,

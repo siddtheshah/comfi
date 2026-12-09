@@ -58,12 +58,29 @@ granting an administrator a shortcut around governance.
 | `create_proposal`, `vote`, `finalize_proposal` | eligible member | Creates, votes on, then resolves an action after deadline/timelock. |
 | `execute_spender_limit` | any executor + passed `SetSpenderLimit` proposal | Creates/updates the spender's current-cycle cap. |
 | `spend` | eligible executor, requester's member/cycle, optional passed proposal | Performs the guarded vault transfer. |
-| `set_alias`, `roll_cycle` | member / anyone | Unsponsored alias update / advances a monotonic accounting cycle. |
+| `set_alias`, `roll_cycle` | member / any cranker signer | Unsponsored alias update / advances a monotonic accounting cycle. |
 | `run_sponsored_set_alias` | member + sponsor quote | Verifies a preceding Ed25519 sponsor quote, charges the vault-to-treasury USDC fee, then updates opaque alias metadata atomically. |
 
 Clients should derive accounts from the PDA seeds documented beside each account
 type in `src/lib.rs`, fetch the pool's vault ATA from `Pool.vault`, and pass
 only the canonical native-USDC mint stored in `GlobalConfig`.
+
+### Proposal electorate at rollover
+
+Before updating membership or applying the incoming cycle's configuration, the
+first `roll_cycle` transaction records the ending cycle's electorate in the PDA
+derived from `"cycle-electorate"`, the pool address, and the ending cycle as a
+little-endian `u64`. The cranker pays the rent-exempt balance on creation, and
+every subsequent chunk uses that same account.
+
+While voting is open, manual threshold finalization uses the current electorate.
+After the deadline cycle, pass its electorate PDA as a read-only remaining
+account. For governed automation proposals, the installation stays first among the
+remaining accounts. If a rollover transaction runs out of room for proposals,
+the keeper prioritizes those due at that boundary and leaves the rest pending
+for manual finalization. If the deadline passed before the electorate was recorded,
+the program accepts only the canonical address and resolves the proposal as
+rejected. Existing Pool and Proposal data layouts are compatible with this change.
 
 ### Creator principal accounting
 

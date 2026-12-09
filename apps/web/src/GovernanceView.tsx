@@ -91,7 +91,7 @@ export function GovernanceView({ address }: { address: string }) {
         return <section className="governance-group" key={origin} aria-label={heading}>
           <h3>{heading}</h3>
           {proposals.length === 0 ? <p>{empty}</p> : proposals.map(p => {
-            const eligibility = proposalEligibility(snapshot.pool, p, snapshot.now)
+            const eligibility = proposalEligibility(snapshot.pool, p, snapshot.now, snapshot.cycleElectorates?.[p.deadlineCycle.toString()])
             const power = votingPower(snapshot.pool, own, p.action)
             const voted = snapshot.receipts.some(r => r.proposal === p.address && r.voter === own?.address)
             return <article className="governance-proposal" key={p.address}>
@@ -99,7 +99,8 @@ export function GovernanceView({ address }: { address: string }) {
               <p>{actionDetails(p.action)}</p>
               {isAutomationProposalKind(p.action.kind) && <AutomationProposalDetails pool={address} action={p.action} />}
               <p>Proposal <CopyAddress address={p.address} label="proposal address" /></p>
-              <p>YES {p.yesVotes} · NO {p.noVotes} · {eligibility.required} YES required, with more YES than NO</p>
+              <p>YES {p.yesVotes} · NO {p.noVotes}{eligibility.required !== undefined && ` · ${eligibility.required} YES required, with more YES than NO`}</p>
+              {eligibility.required === undefined && eligibility.status === 'Open' && <p>The deadline cycle’s electorate was unavailable.</p>}
               <p>Voting cycles {p.votingCycle.toString()}–{p.deadlineCycle.toString()} · Current cycle {snapshot.pool.currentCycle.toString()} · {p.executionMode === 'threshold_met' ? 'Finalize when threshold is met or after deadline' : 'Finalize after deadline cycle'}</p>
               {p.state === 'Executable' && <p>Execution from cycle {p.executableCycle.toString()} and {new Date(Number(p.executableAfter) * 1000).toLocaleString()} · {eligibility.canExecute ? 'Ready' : 'Waiting for delay or pool eligibility'}</p>}
               {!eligibility.cycleCurrent && <p className="pool-warning">Cycle rollover is required before governance transactions.</p>}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import BN from 'bn.js'
-import { Keypair, PACKET_DATA_SIZE, PublicKey, Transaction, TransactionInstruction } from '@solana/web3.js'
+import { Keypair, PACKET_DATA_SIZE, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js'
 import {
   executeAction,
   formatUsdc,
@@ -13,6 +13,7 @@ import {
   shouldResolveProposal,
   traverseMemberChain,
   buildRolloverRemainingAccounts,
+  cycleElectorateAddress,
   DEFAULT_CHUNK_SIZE,
 } from '../src/backend/localnet.ts'
 
@@ -559,7 +560,7 @@ test('rollover splits members to fit proposal accounts in a legacy transaction',
     cycleStartedAt: new BN(1000),
     headMember: memberKeys[0],
   }
-  const proposals = Array.from({ length: 27 }, () => ({
+  const proposals = Array.from({ length: 25 }, () => ({
     publicKey: Keypair.generate().publicKey,
     account: {
       state: { open: {} },
@@ -567,7 +568,7 @@ test('rollover splits members to fit proposal accounts in a legacy transaction',
       deadlineCycle: new BN(5),
     },
   }))
-  const fittingProposals = proposals.slice(0, 26)
+  const fittingProposals = proposals.slice(0, 24)
   const first = buildRolloverRemainingAccounts(poolPk, pool, members, fittingProposals)
   assert.equal(first.isComplete, false)
   assert.deepEqual(first.remainingAccounts.map(account => account.pubkey), memberKeys.slice(0, 2))
@@ -580,6 +581,7 @@ test('rollover splits members to fit proposal accounts in a legacy transaction',
   }
   const last = buildRolloverRemainingAccounts(poolPk, resumedPool, members, fittingProposals)
   assert.equal(last.isComplete, true)
+  assert.equal(last.endingCycle.toString(), first.endingCycle.toString())
   assert.deepEqual(last.remainingAccounts.map(account => account.pubkey), [
     ...memberKeys.slice(1), ...fittingProposals.map(proposal => proposal.publicKey),
   ])
@@ -592,19 +594,32 @@ test('rollover splits members to fit proposal accounts in a legacy transaction',
     keys: [
       { pubkey: poolPk, isWritable: true, isSigner: false },
       { pubkey: Keypair.generate().publicKey, isWritable: true, isSigner: true },
+      { pubkey: Keypair.generate().publicKey, isWritable: true, isSigner: false },
+      { pubkey: SystemProgram.programId, isWritable: false, isSigner: false },
       ...last.remainingAccounts,
     ],
     data: Buffer.alloc(8),
   }))
   assert.equal(transaction.serialize({ requireAllSignatures: false }).length, PACKET_DATA_SIZE - 1)
-  assert.throws(
-    () => buildRolloverRemainingAccounts(poolPk, resumedPool, members, proposals),
-    { message: 'Rollover final chunk has 27 proposal candidates, exceeding the legacy transaction account limit' },
-  )
+  const thresholdCandidate = {
+    ...proposals[24],
+    account: { ...proposals[24].account, deadlineCycle: new BN(6), executionMode: { thresholdMet: {} }, yesVotes: 1 },
+  }
+  const crowded = buildRolloverRemainingAccounts(poolPk, resumedPool, members, [thresholdCandidate, ...fittingProposals])
+  assert.equal(crowded.isComplete, true)
+  assert.equal(crowded.deferredProposalsCount, 1)
+  assert.deepEqual(crowded.remainingAccounts.map(account => account.pubkey), last.remainingAccounts.map(account => account.pubkey))
 
   const singleSigner = buildRolloverRemainingAccounts(poolPk, pool, members, proposals, { separateFeePayer: false })
   assert.equal(singleSigner.isComplete, true)
-  assert.equal(singleSigner.remainingAccounts.length, 30)
+  assert.equal(singleSigner.remainingAccounts.length, 28)
+})
+
+test('cycle electorate address rejects cycle seeds outside u64', () => {
+  const program = Keypair.generate().publicKey
+  const pool = Keypair.generate().publicKey
+  assert.throws(() => cycleElectorateAddress(program, pool, new BN(-1)), /unsigned 64-bit integer/)
+  assert.throws(() => cycleElectorateAddress(program, pool, new BN(1).shln(64)), /unsigned 64-bit integer/)
 })
 
 test('test cycle advance plans a single transaction against the starting cycle', () => {

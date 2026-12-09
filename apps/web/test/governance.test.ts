@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PublicKey } from '@solana/web3.js'
 import { createHash } from 'node:crypto'
-import { buildGovernanceTransaction, decodeProposal, decodeSpenderCycle, decodeVotingMember, decodeWithdrawal, encodeAction, fetchGovernance, fetchTreasury, parseUsdc, proposalEligibility, proposalKinds, requiredVotes, votingPower, type GovernanceSnapshot, type ProposalAction } from '../src/governance.ts'
+import { buildGovernanceTransaction, decodeProposal, decodeSpenderCycle, decodeVotingMember, decodeWithdrawal, deriveCycleElectoratePda, encodeAction, fetchGovernance, fetchTreasury, parseUsdc, proposalEligibility, proposalKinds, requiredVotes, votingPower, type GovernanceSnapshot, type ProposalAction } from '../src/governance.ts'
 import { poolFromAccount, toBase58 } from '../src/solana.ts'
 import { creator, poolAddress, poolBytes } from './fixtures/pool.ts'
 import { memberAddress, programId, proposalAddress, proposalBytes, memberBytes, spenderCycleBytes, withdrawalBytes } from './fixtures/governance.ts'
@@ -45,6 +45,7 @@ test('USDC parsing retains precision and rejects invalid/range inputs',()=>{
 })
 test('required votes match critical supermajority and closure/eviction electorate rules',()=>{
  const s=snapshot(), p=s.proposals[0]
+ p.deadlineCycle = p.votingCycle
  assert.equal(requiredVotes(s.pool,p),2)
  p.action={kind:'SetSpenderLimit',member:memberAddress,cap:1n};assert.equal(requiredVotes(s.pool,p),3)
  p.action={kind:'EvictMember',member:memberAddress};p.targetIsVoter=true;assert.equal(requiredVotes(s.pool,p),2)
@@ -145,13 +146,28 @@ test('lifecycle uses cycle windows, finalization and both execution delays',()=>
  const s=snapshot(),p=s.proposals[0]
  s.pool.currentCycle=8n;assert.equal(proposalEligibility(s.pool,p,s.now).status,'Queued');assert.equal(proposalEligibility(s.pool,p,s.now).canVote,false)
  s.pool.currentCycle=9n;assert.equal(proposalEligibility(s.pool,p,s.now).status,'Open');assert.equal(proposalEligibility(s.pool,p,s.now).canVote,true);assert.equal(proposalEligibility(s.pool,p,s.now).canFinalize,false)
- p.executionMode='threshold_met';assert.equal(proposalEligibility(s.pool,p,s.now).canFinalize,true)
+ p.executionMode='threshold_met';p.yesVotes=4;assert.equal(proposalEligibility(s.pool,p,s.now).canFinalize,true)
  p.executionMode='on_deadline';s.pool.currentCycle=10n;assert.equal(proposalEligibility(s.pool,p,s.now).canFinalize,false)
  s.pool.currentCycle=11n;assert.equal(proposalEligibility(s.pool,p,s.now).canFinalize,true);assert.equal(proposalEligibility(s.pool,p,s.now).canVote,false)
  p.state='Executable';p.executableAfter=s.now+10n;assert.equal(proposalEligibility(s.pool,p,s.now).canExecute,false);assert.equal(proposalEligibility(s.pool,p,s.now+10n).canExecute,true)
  s.pool.currentCycle=10n;assert.equal(proposalEligibility(s.pool,p,s.now+10n).canExecute,false)
  p.state='Executed';assert.equal(proposalEligibility(s.pool,p,s.now).canFinalize,false)
  p.pool=creator;assert.throws(()=>proposalEligibility(s.pool,p,s.now),/another pool/);p.pool=poolAddress;assert.throws(()=>proposalEligibility(s.pool,p,-1n),/Invalid chain time/)
+})
+test('expired proposals use their deadline electorate and pass its PDA to finalization', () => {
+ const s = snapshot(), p = s.proposals[0]
+ s.pool.currentCycle = 14n
+ s.cycleElectorates = { '10': { governanceVoters: 3, closureVoters: 3 } }
+ const result = proposalEligibility(s.pool, p, s.now, s.cycleElectorates['10'])
+ assert.equal(result.required, 4)
+ assert.equal(result.passed, false)
+ assert.equal(result.canFinalize, true)
+ const tx = buildGovernanceTransaction(programId, creator, s, { kind: 'finalize', proposal: p })
+ assert(tx.instructions[0].keys.at(-1)?.pubkey.equals(deriveCycleElectoratePda(new PublicKey(programId), new PublicKey(poolAddress), 10n)))
+ assert.equal(tx.instructions[0].keys.at(-1)?.isWritable, false)
+ assert.equal(proposalEligibility(s.pool, p, s.now).required, undefined)
+ assert.equal(proposalEligibility(s.pool, p, s.now).passed, false)
+ assert.throws(() => deriveCycleElectoratePda(new PublicKey(programId), new PublicKey(poolAddress), -1n), /64-bit/)
 })
 test('vote power handles funding, maturation, eviction, closure and lock rules',()=>{
  const s=snapshot(),m=s.members[0],a:ProposalAction={kind:'ApproveWithdrawal',request:proposalAddress}
@@ -170,6 +186,7 @@ test('vote power handles funding, maturation, eviction, closure and lock rules',
 })
 test('an empty mature electorate cannot finalize a regular proposal by threshold', () => {
  const s = snapshot(), p = s.proposals[0]
+ p.deadlineCycle = p.votingCycle
  s.pool.metrics!.votingMemberCount = 0
  p.action = { kind: 'ApproveWithdrawal', request: proposalAddress }
  p.executionMode = 'threshold_met'

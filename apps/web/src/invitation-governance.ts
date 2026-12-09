@@ -18,7 +18,7 @@ export function invitationGovernance(record: InvitationRecord, snapshot: Governa
   )
   if (member?.status === 'Active') return { status: 'admitted', proposal } as const
   if (proposal) {
-    const eligibility = proposalEligibility(snapshot.pool, proposal, snapshot.now)
+    const eligibility = proposalEligibility(snapshot.pool, proposal, snapshot.now, snapshot.cycleElectorates?.[proposal.deadlineCycle.toString()])
     const executionBlocker = eligibility.status !== 'Executable' ? undefined
       : member ? 'This wallet already has a membership record.'
       : inviter?.status !== 'Active' ? 'The inviter must be an active member.'

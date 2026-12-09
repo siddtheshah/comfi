@@ -68,6 +68,7 @@ export type Withdrawal = {
   justificationHash: string; requiresProposal: boolean; status: 'Pending' | 'Spent' | 'Cancelled'
 }
 export type SpenderCycle = { address: string; pool: string; member: string; cycle: bigint; cap: bigint; spent: bigint }
+type VotingElectorate = { governanceVoters: number; closureVoters: number }
 export type GovernanceSnapshot = {
   pool: OnChainPool
   proposals: Proposal[]
@@ -79,6 +80,7 @@ export type GovernanceSnapshot = {
   installations?: AutomationInstallation[]
   automationSpecs?: Record<string, AutomationProposalSpec>
   programDataByProgram?: Record<string, string | null>
+  cycleElectorates?: Record<string, VotingElectorate | undefined>
 }
 export type TreasurySnapshot = {
   pool: ReturnType<typeof decodePoolAccountData>
@@ -91,6 +93,7 @@ const discriminators = {
   Proposal: [26,94,189,187,116,136,53,33], Member: [54,19,162,21,29,166,17,198],
   WithdrawalRequest: [242,88,147,173,182,62,229,193], VoteReceipt: [104,20,204,252,45,84,37,195],
   SpenderCycle: [47,1,233,79,52,227,162,63],
+  CycleElectorate: [171,234,125,137,204,75,207,47],
 }
 class Reader {
   offset = 8
@@ -274,6 +277,16 @@ export async function fetchGovernance(connection: Connection, programId: string,
       : null
   }))
   const proposals = lists[0].map(a => decodeProposal(a.pubkey.toBase58(), a.account.data, installationSet)).sort((a,b) => a.id > b.id ? -1 : a.id < b.id ? 1 : 0)
+  const expiredCycles = new Set(proposals.flatMap(p =>
+    (p.state === 'Open' || p.state === 'Queued') && p.deadlineCycle < decoded.currentCycle ? [p.deadlineCycle] : []))
+  const cycleElectorates: GovernanceSnapshot['cycleElectorates'] = {}
+  await Promise.all([...expiredCycles].map(async cycle => {
+    const account = await connection.getAccountInfo(deriveCycleElectoratePda(program, key, cycle), 'confirmed')
+    if (!account || (account.owner.equals(SystemProgram.programId) && account.data.length === 0)) return
+    if (!account.owner.equals(program)) throw new Error('Invalid cycle electorate owner')
+    const reader = new Reader(account.data, 'CycleElectorate')
+    if (reader.bool()) cycleElectorates[cycle.toString()] = { governanceVoters: reader.u32(), closureVoters: reader.u32() }
+  }))
   const members = lists[1].map(a => decodeVotingMember(a.pubkey.toBase58(), a.account.data))
   const withdrawals = lists[2].map(a => decodeWithdrawal(a.pubkey.toBase58(), a.account.data))
   const receiptLists = await Promise.all(proposals.map(p => connection.getProgramAccounts(program, { commitment: 'confirmed', filters: [accountFilter('VoteReceipt'), { memcmp: { offset: 8, bytes: p.address } }] })))
@@ -297,6 +310,7 @@ export async function fetchGovernance(connection: Connection, programId: string,
     installations,
     automationSpecs,
     programDataByProgram,
+    cycleElectorates,
   }
 }
 function metrics(pool: OnChainPool) { if (!pool.metrics) throw new Error('Governance requires the current pool account layout'); return pool.metrics }
@@ -309,32 +323,38 @@ export function isAutomationProposalKind(kind: ProposalKind): boolean {
   return (automationProposalKinds as readonly string[]).includes(kind)
 }
 export function requiredVotes(pool: OnChainPool, p: Proposal): number {
+  return requiredVotesForElectorate(p, liveElectorate(pool))
+}
+function liveElectorate(pool: OnChainPool): VotingElectorate {
   const m = metrics(pool)
+  return { governanceVoters: governanceVoterCount(m), closureVoters: m.fundedMemberCount || pool.memberCount }
+}
+function requiredVotesForElectorate(p: Proposal, electorate: VotingElectorate): number {
   if (!Number.isInteger(p.voteThreshold) || p.voteThreshold < 100 || p.voteThreshold > 10_000) throw new Error('Invalid proposal vote threshold')
   const critical = ['SetSpenderLimit', 'ConfigurationModification', 'EvictMember', 'InstallAutomation', 'ConfigureAutomationVault'].includes(p.action.kind)
   const bps = Math.max(p.voteThreshold, critical ? 6667 : 5001)
-  const base = governanceVoterCount(m)
-  const count = p.action.kind === 'ClosePool' ? (m.fundedMemberCount || pool.memberCount) : (p.action.kind === 'EvictMember' && p.targetIsVoter) ? base - 1 : base
-  if (isAutomationProposalKind(p.action.kind)) {
-    const duration = p.deadlineCycle < p.votingCycle ? 1n : p.deadlineCycle - p.votingCycle + 1n
-    return Number((BigInt(Math.max(1, count)) * duration * BigInt(bps) + 9999n) / 10_000n)
-  }
-  return Math.max(1, Math.ceil(Math.max(1, count) * bps / 10_000))
+  const count = p.action.kind === 'ClosePool' ? electorate.closureVoters
+    : electorate.governanceVoters - (p.action.kind === 'EvictMember' && p.targetIsVoter ? 1 : 0)
+  const duration = p.deadlineCycle < p.votingCycle ? 1n : p.deadlineCycle - p.votingCycle + 1n
+  return Number((BigInt(Math.max(1, count)) * duration * BigInt(bps) + 9999n) / 10_000n)
 }
 function isGovernanceCycleCurrent(pool: OnChainPool, now: bigint) {
   if (typeof now !== 'bigint' || now < 0n) throw new Error('Invalid chain time')
   const m = metrics(pool)
   return pool.testingEnabled || m.isClosing || (!m.rolloverCursor && now < pool.cycleStartedAt + pool.cycleDurationSeconds)
 }
-export function proposalEligibility(pool: OnChainPool, p: Proposal, now: bigint) {
+export function proposalEligibility(pool: OnChainPool, p: Proposal, now: bigint, deadlineElectorate?: VotingElectorate) {
   if (p.pool !== pool.address) throw new Error('Proposal belongs to another pool')
   const cycleCurrent = isGovernanceCycleCurrent(pool, now)
-  const m = metrics(pool), required = requiredVotes(pool, p)
-  const hasElectorate = p.action.kind === 'ClosePool' || governanceVoterCount(m) > 0
-  const passed = hasElectorate && p.yesVotes >= required && p.yesVotes > p.noVotes
+  const m = metrics(pool)
+  const deadlineReached = pool.currentCycle > p.deadlineCycle
+  const electorate = deadlineReached ? deadlineElectorate : liveElectorate(pool)
+  const required = electorate && requiredVotesForElectorate(p, electorate)
+  const hasElectorate = electorate !== undefined && (p.action.kind === 'ClosePool' || electorate.governanceVoters > 0)
+  const passed = hasElectorate && required !== undefined && p.yesVotes >= required && p.yesVotes > p.noVotes
   const allowed = cycleCurrent && (!m.isLocked || p.action.kind === 'ClosePool')
   const pending = p.state === 'Queued' || p.state === 'Open'
-  const canFinalize = allowed && pending && (pool.currentCycle > p.deadlineCycle || (p.executionMode === 'threshold_met' && passed))
+  const canFinalize = allowed && !m.rolloverCursor && pending && (deadlineReached || (p.executionMode === 'threshold_met' && passed))
   const canExecute = allowed && p.state === 'Executable' && pool.currentCycle >= p.executableCycle && now >= p.executableAfter && (!m.isClosing || p.action.kind === 'ClosePool' || p.action.kind === 'EvictMember')
   const canVote = allowed && !m.isClosing && hasElectorate && pending && pool.currentCycle >= p.votingCycle && pool.currentCycle <= p.deadlineCycle
   const status = pending && pool.currentCycle >= p.votingCycle ? 'Open' : p.state
@@ -352,6 +372,9 @@ export function votingPower(pool: OnChainPool, member: VotingMember | undefined,
   if (m.votingMaturationCycles > 0n && !member.isMaturedVoter) return { eligible: false, reason: 'Your funded streak has not matured for voting.' }
   if (isAutomationProposalKind(action.kind)) return { eligible: true, reason: 'Eligible to vote on this automation governance action.' }
   return { eligible: true, reason: '1 member = 1 vote. Streak establishes eligibility, not extra weight.' }
+}
+export function deriveCycleElectoratePda(program: PublicKey, pool: PublicKey, cycle: bigint): PublicKey {
+  return PublicKey.findProgramAddressSync([Buffer.from('cycle-electorate'), pool.toBuffer(), u64(cycle)], program)[0]
 }
 function u64(value: bigint, signed = false) {
   if (typeof value !== 'bigint' || value < (signed ? -(1n << 63n) : 0n) || value > (signed ? (1n << 63n) - 1n : (1n << 64n) - 1n)) throw new Error('Invalid 64-bit integer')
@@ -489,7 +512,8 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
     const userUsdc = deriveAta(signer, mintPubkey)
     keys = [account(wallet, true, true), account(global), account(pool.address, true), account(own.address, true), account(pool.vault, true), account(userUsdc.toBase58(), true), account(tokenProgram)]
   } else {
-    const p = operation.proposal, eligibility = proposalEligibility(pool, p, snapshot.now)
+    const p = operation.proposal
+    const eligibility = proposalEligibility(pool, p, snapshot.now, snapshot.cycleElectorates?.[p.deadlineCycle.toString()])
     if (operation.kind === 'vote') {
       if (typeof operation.approve !== 'boolean') throw new Error('Vote approval must be a boolean')
       const power = votingPower(pool, own, p.action)
@@ -503,6 +527,9 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
       name = 'finalize_proposal'; keys = [account(pool.address,true),account(p.address,true)]
       if (p.action.kind === 'ConfigureAutomation' || p.action.kind === 'InvokeAutomation' || p.action.kind === 'UninstallAutomation') {
         keys.push(account(p.action.installation, p.proposer === p.action.installation))
+      }
+      if (pool.currentCycle > p.deadlineCycle) {
+        keys.push(account(deriveCycleElectoratePda(program, new PublicKey(pool.address), p.deadlineCycle).toBase58()))
       }
     } else {
       if (!eligibility.canExecute) throw new Error('Proposal is not executable or its timelock/cycle delay has not elapsed')

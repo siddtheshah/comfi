@@ -214,21 +214,49 @@ export function shouldResolveProposal(pool: any, proposal: any, currentCycle: BN
   return isDeadline
 }
 
-function isRolloverProposalCandidate(proposal: any, endingCycle: BN): boolean {
-  if (!proposal || !isProposalStateActive(proposal.state)) return false
+function rolloverProposalPriority(proposal: any, endingCycle: BN): 'deadline' | 'threshold' | null {
+  if (!proposal || !isProposalStateActive(proposal.state)) return null
+  const action = proposal.action
+  if (action?.installAutomation || action?.configureAutomation || action?.invokeAutomation ||
+      action?.uninstallAutomation || action?.configureAutomationVault) return null
 
   const votingCycle = new BN((proposal.votingCycle ?? proposal.voting_cycle ?? 0).toString())
-  if (endingCycle.lt(votingCycle)) return false
+  if (endingCycle.lt(votingCycle)) return null
 
   const deadlineCycle = new BN((proposal.deadlineCycle ?? proposal.deadline_cycle ?? 0).toString())
-  if (endingCycle.gte(deadlineCycle)) return true
+  if (endingCycle.gt(deadlineCycle)) return null
+  if (endingCycle.eq(deadlineCycle)) return 'deadline'
 
-  // The final member transitions can change the electorate and unlock the pool.
-  // Leave threshold and lock checks to the program after those transitions.
+  // Leave threshold and lock checks to the program, including when resuming
+  // a chunk with only partial incoming counts in the pool account.
   const mode = parseExecutionMode(proposal.executionMode ?? proposal.execution_mode)
   const yesVotes = Number(proposal.yesVotes ?? proposal.yes_votes ?? 0)
   const noVotes = Number(proposal.noVotes ?? proposal.no_votes ?? 0)
-  return mode === 'threshold_met' && yesVotes > noVotes
+  return mode === 'threshold_met' && yesVotes > noVotes ? 'threshold' : null
+}
+
+function rolloverEndingCycle(timing: PoolTiming): BN {
+  return timing.isResuming ? BN.max(timing.currentCycle.subn(1), new BN(0)) : timing.currentCycle
+}
+
+export function cycleElectorateAddress(programId: PublicKey, pool: PublicKey, cycle: BN): PublicKey {
+  if (cycle.isNeg() || cycle.bitLength() > 64) throw new Error('Cycle must be an unsigned 64-bit integer')
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('cycle-electorate'), pool.toBuffer(), cycle.toArrayLike(Buffer, 'le', 8)],
+    programId,
+  )[0]
+}
+
+function finalizationAccounts(proposal: any): RolloverRemainingAccount[] {
+  const action = proposal.action
+  const governed = action.configureAutomation ?? action.invokeAutomation ?? action.uninstallAutomation
+  const accounts: RolloverRemainingAccount[] = []
+  if (governed) {
+    accounts.push({ pubkey: governed.installation, isWritable: proposal.proposer.equals(governed.installation), isSigner: false })
+  }
+  const deadline = new BN(proposal.deadlineCycle.toString())
+  accounts.push({ pubkey: cycleElectorateAddress(programId, proposal.pool, deadline), isWritable: false, isSigner: false })
+  return accounts
 }
 
 export function traverseMemberChain(headOrCursor: any, poolMembers: any[]): any[] {
@@ -282,9 +310,11 @@ export interface RolloverRemainingAccount {
 export interface RolloverPlan {
   remainingAccounts: RolloverRemainingAccount[]
   timing: PoolTiming
+  endingCycle: BN
   chainMembers: any[]
   chunkMembers: any[]
   remainingMembersCount: number
+  deferredProposalsCount: number
   isComplete: boolean
   hasPredecessor: boolean
 }
@@ -306,6 +336,7 @@ export function buildRolloverRemainingAccounts(
   if (!poolAccount) throw new Error('poolAccount is required')
 
   const timing = getPoolTiming(poolAccount)
+  const endingCycle = rolloverEndingCycle(timing)
   if (options?.atomic && timing.isResuming) {
     throw new Error('Cannot advance test cycles during a chunked rollover')
   }
@@ -314,11 +345,9 @@ export function buildRolloverRemainingAccounts(
   const head = poolAccount.headMember ?? poolAccount.head_member
   const chainMembers = traverseMemberChain(cursor ?? head, poolMembers)
 
-  // A regular rollover costs at most 211 bytes before remaining accounts,
-  // plus 96 for a distinct fee payer. Test advances add an eight-byte count
-  // and omit the cranker index. Each extra account needs a 32-byte key and a
-  // one-byte instruction index.
-  const fixedBytes = (options?.separateFeePayer === false ? 211 : 307) + (options?.atomic ? 7 : 0)
+  // Fixed accounts include the electorate PDA and System Program. A distinct
+  // fee payer adds a key and signature. Test advances add an eight-byte count.
+  const fixedBytes = (options?.separateFeePayer === false ? 277 : 373) + (options?.atomic ? 8 : 0)
   const accountLimit = Math.floor((PACKET_DATA_SIZE - fixedBytes) / 33)
   const rawChunkSize = options?.chunkSize ?? (options?.atomic ? accountLimit : DEFAULT_CHUNK_SIZE)
   const chunkSize = Number(rawChunkSize)
@@ -339,28 +368,33 @@ export function buildRolloverRemainingAccounts(
   const predecessorCount = remainingAccounts.length
   let memberCount = Math.min(chainMembers.length, chunkSize, accountLimit - predecessorCount)
   let proposalAccounts: RolloverRemainingAccount[] = []
+  let deferredProposalsCount = 0
 
   if (memberCount === chainMembers.length) {
-    const endingCycle = timing.isResuming ? BN.max(timing.currentCycle.subn(1), new BN(0)) : timing.currentCycle
+    const candidates: { priority: 'deadline' | 'threshold'; account: RolloverRemainingAccount }[] = []
     for (const pItem of poolProposals) {
       if (pItem.account?.pool && !poolKey.equals(new PublicKey(pItem.account.pool))) continue
-      if (isRolloverProposalCandidate(pItem.account, endingCycle)) {
-        proposalAccounts.push({ pubkey: new PublicKey(pItem.publicKey), isWritable: true, isSigner: false })
-      }
+      const priority = rolloverProposalPriority(pItem.account, endingCycle)
+      if (!priority) continue
+      candidates.push({ priority, account: { pubkey: new PublicKey(pItem.publicKey), isWritable: true, isSigner: false } })
     }
 
-    if (predecessorCount + memberCount + proposalAccounts.length > accountLimit) {
+    const available = accountLimit - predecessorCount - memberCount
+    if (candidates.length <= available) {
+      proposalAccounts = candidates.map(candidate => candidate.account)
+    } else {
       if (options?.atomic) {
         throw new Error('Test cycle advance must fit all members and proposal candidates in one transaction')
       }
-      // Leave the final member for a subsequent chunk so the program still
-      // resolves every candidate after completing the member traversal.
-      const finalMemberAccounts = memberCount > 1 ? 2 : predecessorCount + memberCount
-      if (finalMemberAccounts + proposalAccounts.length > accountLimit) {
-        throw new Error(`Rollover final chunk has ${proposalAccounts.length} proposal candidates, exceeding the legacy transaction account limit`)
+      if (memberCount > 1 && predecessorCount + memberCount > 2) {
+        // Move the last member to a smaller final transaction to fit more proposals.
+        memberCount -= 1
+      } else {
+        // The deadline snapshots keep any remaining proposals manually resolvable.
+        deferredProposalsCount = candidates.length - available
+        const deadlineFirst = candidates.sort((a, b) => Number(b.priority === 'deadline') - Number(a.priority === 'deadline'))
+        proposalAccounts = deadlineFirst.slice(0, available).map(candidate => candidate.account)
       }
-      memberCount -= 1
-      proposalAccounts = []
     }
   }
 
@@ -378,9 +412,11 @@ export function buildRolloverRemainingAccounts(
   return {
     remainingAccounts,
     timing,
+    endingCycle,
     chainMembers,
     chunkMembers,
     remainingMembersCount,
+    deferredProposalsCount,
     isComplete: remainingMembersCount === 0,
     hasPredecessor: predecessorCount > 0,
   }
@@ -1107,6 +1143,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           .accounts({
             pool: poolPubkey,
             cranker: crankerKp.publicKey,
+            cycleElectorate: cycleElectorateAddress(programId, poolPubkey, rolloverPlan.endingCycle),
           })
           .remainingAccounts(rolloverPlan.remainingAccounts)
           .signers([crankerKp])
@@ -1167,6 +1204,8 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           .testRollCycle()
           .accounts({
             pool: poolPubkey,
+            cranker: wallets.administrator.publicKey,
+            cycleElectorate: cycleElectorateAddress(programId, poolPubkey, rolloverPlan.endingCycle),
           })
           .remainingAccounts(rolloverPlan.remainingAccounts)
           .rpc()
@@ -1212,6 +1251,8 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         .testAdvanceCycles(new BN(count))
         .accounts({
           pool: poolPubkey,
+          cranker: wallets.administrator.publicKey,
+          cycleElectorate: cycleElectorateAddress(programId, poolPubkey, rolloverPlan.endingCycle),
         })
         .remainingAccounts(rolloverPlan.remainingAccounts)
         .rpc()
@@ -1244,12 +1285,14 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       const proposalPubkey = new PublicKey(proposalAddress)
 
       const program = await getProgram()
+      const proposal = await program.account.proposal.fetch(proposalPubkey)
       const tx = await program.methods
         .testFinalizeProposal()
         .accounts({
           pool: poolPubkey,
           proposal: proposalPubkey,
         })
+        .remainingAccounts(finalizationAccounts(proposal))
         .rpc()
 
       return { tx, pool: poolAddress, proposal: proposalAddress }
@@ -1460,6 +1503,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           pool: proposalAccount.pool,
           proposal: proposalPubkey,
         })
+        .remainingAccounts(finalizationAccounts(proposalAccount))
         .rpc()
 
       return { tx, proposal: proposalAddress }

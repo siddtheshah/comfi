@@ -92,9 +92,15 @@ async function roll({ pool, member }, proposals = []) {
   while (Date.now() < deadline) {
     const time = await connection.getBlockTime(await connection.getSlot('confirmed'));
     if (time !== null && time >= boundary) {
-      await program.methods.rollCycle().accounts({ pool, cranker: creator.publicKey })
+      const cycleElectorate = pda(text('cycle-electorate'), pool.toBuffer(), number(state.currentCycle));
+      await program.methods.rollCycle().accounts({ pool, cranker: creator.publicKey, cycleElectorate })
         .remainingAccounts([member, ...proposals].map(pubkey => ({ pubkey, isSigner: false, isWritable: true }))).rpc();
-      return;
+      const snapshot = (await program.account.cycleElectorate.fetch(cycleElectorate)).electorate;
+      const governanceVoters = state.votingMaturationCycles.isZero() && state.votingMemberCount === 0
+        ? state.fundedMemberCount : state.votingMemberCount;
+      assert.equal(snapshot.governanceVoters, governanceVoters);
+      assert.equal(snapshot.closureVoters, state.fundedMemberCount || state.memberCount);
+      return cycleElectorate;
     }
     await new Promise(resolve => setTimeout(resolve, allowDevnet ? 1500 : 500));
   }
@@ -164,14 +170,24 @@ const closeProposal = pda(text('proposal'), partial.pool.toBuffer(), number(0));
 await program.methods.createProposal({ closePool: {} }).accounts({
   proposerWallet: creator.publicKey, pool: partial.pool, proposer: partial.member, proposal: closeProposal,
 }).rpc();
-await deposit(partial, 10_000_000);
-await roll(partial);
-const closeReceipt = pda(text('vote'), closeProposal.toBuffer(), partial.member.toBuffer());
-await program.methods.vote(true).accounts({
-  voterWallet: creator.publicKey, pool: partial.pool, proposal: closeProposal, voter: partial.member, receipt: closeReceipt,
+const manualProposal = pda(text('proposal'), partial.pool.toBuffer(), number(1));
+await program.methods.createProposal({ setSpenderLimit: { member: partial.member, cap: new BN(5_000_000) } }).accounts({
+  proposerWallet: creator.publicKey, pool: partial.pool, proposer: partial.member, proposal: manualProposal,
 }).rpc();
 await deposit(partial, 10_000_000);
-await roll(partial, [closeProposal]);
+await roll(partial);
+for (const pendingProposal of [closeProposal, manualProposal]) {
+  const pendingReceipt = pda(text('vote'), pendingProposal.toBuffer(), partial.member.toBuffer());
+  await program.methods.vote(true).accounts({
+    voterWallet: creator.publicKey, pool: partial.pool, proposal: pendingProposal, voter: partial.member, receipt: pendingReceipt,
+  }).rpc();
+}
+await deposit(partial, 10_000_000);
+const deadlineElectorate = await roll(partial, [closeProposal]);
+const finalizeManually = () => program.methods.finalizeProposal().accounts({ pool: partial.pool, proposal: manualProposal });
+await assert.rejects(() => finalizeManually().rpc(), /InvalidCycleElectorate/);
+await finalizeManually().remainingAccounts([{ pubkey: deadlineElectorate, isSigner: false, isWritable: false }]).rpc();
+assert.deepEqual((await program.account.proposal.fetch(manualProposal)).state, { executable: {} });
 const closePartialPool = () => program.methods.executeClosePool().accounts({
   caller: creator.publicKey, global, pool: partial.pool, proposal: closeProposal, vault: partial.vault,
 }).rpc();

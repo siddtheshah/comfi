@@ -293,9 +293,18 @@ pub struct RunSponsoredSetAlias<'info> {
 #[derive(Accounts)]
 pub struct RollCycle<'info> {
     #[account(mut)]
-    pub pool: Account<'info, Pool>,
+    pub pool: Box<Account<'info, Pool>>,
     #[account(mut)]
-    pub cranker: Option<Signer<'info>>,
+    pub cranker: Signer<'info>,
+    #[account(
+        init_if_needed,
+        payer = cranker,
+        space = CycleElectorate::SPACE,
+        seeds = [CycleElectorate::SEED, pool.key().as_ref(), &pool.rollover_ending_cycle().to_le_bytes()],
+        bump
+    )]
+    pub cycle_electorate: Account<'info, CycleElectorate>,
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -850,6 +859,25 @@ impl Pool {
         }
     }
 
+    fn rollover_ending_cycle(&self) -> u64 {
+        if self.rollover_cursor.is_some() {
+            self.current_cycle.saturating_sub(1)
+        } else {
+            self.current_cycle
+        }
+    }
+
+    fn voting_electorate(&self) -> VotingElectorate {
+        VotingElectorate {
+            governance_voters: self.governance_voter_count(),
+            closure_voters: if self.funded_member_count == 0 {
+                self.member_count
+            } else {
+                self.funded_member_count
+            },
+        }
+    }
+
     pub fn ensure_not_locked(&self) -> Result<()> {
         require!(!self.is_locked, ComfiError::PoolLocked);
         Ok(())
@@ -1242,6 +1270,30 @@ impl WithdrawalRequest {
     pub const SPACE: usize = 8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1;
 }
 
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
+pub struct VotingElectorate {
+    pub governance_voters: u32,
+    pub closure_voters: u32,
+}
+
+/// PDA seeds: ["cycle-electorate", pool, ending_cycle.to_le_bytes()].
+#[account]
+pub struct CycleElectorate {
+    /// Rollover started before this snapshot was introduced if the value is absent.
+    pub electorate: Option<VotingElectorate>,
+}
+
+impl CycleElectorate {
+    pub const SEED: &'static [u8] = b"cycle-electorate";
+    pub const SPACE: usize = 8 + 1 + 4 + 4;
+
+    fn capture(&mut self, pool: &Pool) {
+        if pool.rollover_cursor.is_none() && self.electorate.is_none() {
+            self.electorate = Some(pool.voting_electorate());
+        }
+    }
+}
+
 #[account]
 pub struct Proposal {
     pub pool: Pubkey,
@@ -1265,7 +1317,12 @@ pub struct Proposal {
 impl Proposal {
     pub const SPACE: usize = 8 + 32 + 8 + 32 + 65 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 1 + 4 + 1;
 
-    pub fn required_votes_for_pool(&self, pool: &Pool) -> Result<u32> {
+    #[cfg(test)]
+    fn required_votes_for_pool(&self, pool: &Pool) -> Result<u32> {
+        self.required_votes(pool.voting_electorate())
+    }
+
+    fn required_votes(&self, electorate: VotingElectorate) -> Result<u32> {
         require!(
             self.vote_threshold >= 100 && self.vote_threshold <= 10_000,
             ComfiError::InvalidVoteThreshold
@@ -1292,27 +1349,19 @@ impl Proposal {
             threshold_bps = threshold_bps.max(5001);
         }
 
-        let base_voting_members = u64::from(pool.governance_voter_count());
-
-        let active_members = if pool.funded_member_count == 0 && self.action == ProposalAction::ClosePool {
-            (pool.member_count as u64).max(1)
-        } else if matches!(self.action, ProposalAction::ClosePool) {
-            (pool.funded_member_count as u64).max(1)
-        } else if matches!(self.action, ProposalAction::EvictMember { .. }) {
-            if self.target_is_voter {
-                base_voting_members.saturating_sub(1).max(1)
-            } else {
-                base_voting_members.max(1)
+        let active_members = match self.action {
+            ProposalAction::ClosePool => electorate.closure_voters,
+            ProposalAction::EvictMember { .. } if self.target_is_voter => {
+                electorate.governance_voters.saturating_sub(1)
             }
-        } else {
-            base_voting_members.max(1)
+            _ => electorate.governance_voters,
         };
         let proposal_cycles = self
             .deadline_cycle
             .saturating_sub(self.voting_cycle)
             .saturating_add(1)
             .max(1);
-        let scaled_active_members = active_members
+        let scaled_active_members = u64::from(active_members.max(1))
             .checked_mul(proposal_cycles)
             .ok_or(ComfiError::MathOverflow)?;
         let required = scaled_active_members
@@ -1341,10 +1390,18 @@ impl Proposal {
         funded_cycles_available.min(proposal_cycles).max(1) as u32
     }
 
-    pub fn is_passed_for_pool(&self, pool: &Pool) -> Result<bool> {
-        let required = self.required_votes_for_pool(pool)?;
+    #[cfg(test)]
+    fn is_passed_for_pool(&self, pool: &Pool) -> Result<bool> {
+        self.is_passed(Some(pool.voting_electorate()))
+    }
+
+    fn is_passed(&self, electorate: Option<VotingElectorate>) -> Result<bool> {
+        let Some(electorate) = electorate else {
+            return Ok(false);
+        };
+        let required = self.required_votes(electorate)?;
         let has_electorate =
-            self.action == ProposalAction::ClosePool || pool.governance_voter_count() > 0;
+            self.action == ProposalAction::ClosePool || electorate.governance_voters > 0;
         Ok(has_electorate && self.yes_votes >= required && self.yes_votes > self.no_votes)
     }
 }
@@ -1772,6 +1829,7 @@ pub fn process_cycle_proposals<'info>(
     pool_key: Pubkey,
     pool: &mut Pool,
     ending_cycle: u64,
+    electorate: Option<VotingElectorate>,
     remaining_accounts: &[AccountInfo<'info>],
 ) -> Result<()> {
     for account_info in remaining_accounts.iter() {
@@ -1791,7 +1849,10 @@ pub fn process_cycle_proposals<'info>(
             }
         };
 
-        if proposal.pool != pool_key || ending_cycle < proposal.voting_cycle {
+        if proposal.pool != pool_key
+            || ending_cycle < proposal.voting_cycle
+            || ending_cycle > proposal.deadline_cycle
+        {
             continue;
         }
         if proposal.state != ProposalState::Queued && proposal.state != ProposalState::Open {
@@ -1806,8 +1867,8 @@ pub fn process_cycle_proposals<'info>(
             continue;
         }
 
-        let passed = proposal.is_passed_for_pool(pool)?;
-        let is_deadline = ending_cycle >= proposal.deadline_cycle;
+        let passed = proposal.is_passed(electorate)?;
+        let is_deadline = ending_cycle == proposal.deadline_cycle;
 
         let should_resolve = match proposal.execution_mode {
             ExecutionMode::OnDeadline => is_deadline,
@@ -2079,122 +2140,101 @@ pub fn roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
     let pool = &mut ctx.accounts.pool;
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
 
-    let is_resuming_chunk = pool.rollover_cursor.is_some();
-    if !is_resuming_chunk {
+    let ending_cycle = pool.rollover_ending_cycle();
+    if pool.rollover_cursor.is_none() {
         let next_start = pool
             .cycle_started_at
             .checked_add(pool.cycle_duration_seconds)
             .ok_or(ComfiError::MathOverflow)?;
-        if !pool.testing_enabled {
-            require!(
-                Clock::get()?.unix_timestamp >= next_start,
-                ComfiError::CycleNotReady
-            );
-        }
-        pool.current_cycle = pool
-            .current_cycle
-            .checked_add(1)
+        require!(
+            pool.testing_enabled || Clock::get()?.unix_timestamp >= next_start,
+            ComfiError::CycleNotReady
+        );
+        start_cycle_rollover(pool, &mut ctx.accounts.cycle_electorate, 1, next_start)?;
+    }
+    finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)?;
+
+    let cranker = &ctx.accounts.cranker;
+    let rent = Rent::get()?;
+    let min_rent = rent.minimum_balance(pool.to_account_info().data_len());
+    let pool_lamports = pool.to_account_info().lamports();
+    let fee_reimbursement = 10_000u64.min(pool_lamports.saturating_sub(min_rent));
+    if fee_reimbursement > 0 {
+        **pool.to_account_info().try_borrow_mut_lamports()? = pool_lamports
+            .checked_sub(fee_reimbursement)
             .ok_or(ComfiError::MathOverflow)?;
-        pool.cycle_started_at = next_start;
-        pool.apply_pending_config();
-        pool.funded_member_count = 0;
-        pool.voting_member_count = 0;
-        pool.rollover_prev_member = None;
-    }
-
-    let ending_cycle = pool.current_cycle.saturating_sub(1);
-
-    process_cycle_members(pool_key, pool, ctx.remaining_accounts)?;
-
-    if pool.rollover_cursor.is_none() {
-        pool.evaluate_lock_and_auto_close(pool_key);
-        if !pool.is_closing {
-            process_cycle_proposals(pool_key, pool, ending_cycle, ctx.remaining_accounts)?;
-        }
-    }
-
-    if let Some(cranker) = &ctx.accounts.cranker {
-        let rent = Rent::get()?;
-        let min_rent = rent.minimum_balance(pool.to_account_info().data_len());
-        let pool_lamports = pool.to_account_info().lamports();
-        let fee_reimbursement = 10_000u64.min(pool_lamports.saturating_sub(min_rent));
-        if fee_reimbursement > 0 {
-            **pool.to_account_info().try_borrow_mut_lamports()? = pool
-                .to_account_info()
-                .lamports()
-                .checked_sub(fee_reimbursement)
-                .ok_or(ComfiError::MathOverflow)?;
-            **cranker.to_account_info().try_borrow_mut_lamports()? = cranker
-                .to_account_info()
-                .lamports()
-                .checked_add(fee_reimbursement)
-                .ok_or(ComfiError::MathOverflow)?;
-        }
+        **cranker.to_account_info().try_borrow_mut_lamports()? = cranker
+            .to_account_info()
+            .lamports()
+            .checked_add(fee_reimbursement)
+            .ok_or(ComfiError::MathOverflow)?;
     }
 
     Ok(())
 }
 
+pub(super) fn start_cycle_rollover(
+    pool: &mut Pool,
+    snapshot: &mut CycleElectorate,
+    count: u64,
+    next_start: i64,
+) -> Result<()> {
+    snapshot.capture(pool);
+    pool.current_cycle = pool
+        .current_cycle
+        .checked_add(count)
+        .ok_or(ComfiError::MathOverflow)?;
+    pool.cycle_started_at = next_start;
+    pool.apply_pending_config();
+    pool.funded_member_count = 0;
+    pool.voting_member_count = 0;
+    pool.rollover_prev_member = None;
+    Ok(())
+}
+
+pub(super) fn finish_cycle_rollover<'info>(
+    pool_key: Pubkey,
+    pool: &mut Pool,
+    ending_cycle: u64,
+    electorate: Option<VotingElectorate>,
+    remaining_accounts: &[AccountInfo<'info>],
+) -> Result<()> {
+    process_cycle_members(pool_key, pool, remaining_accounts)?;
+    if pool.rollover_cursor.is_none() {
+        pool.evaluate_lock_and_auto_close(pool_key);
+        if !pool.is_closing {
+            process_cycle_proposals(pool_key, pool, ending_cycle, electorate, remaining_accounts)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(test, feature = "testing"))]
-pub fn test_roll_cycle(ctx: Context<TestPoolOnly>) -> Result<()> {
+pub fn test_roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
     let pool_key = ctx.accounts.pool.key();
     let pool = &mut ctx.accounts.pool;
     pool.ensure_testing_enabled()?;
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
 
-    let is_resuming_chunk = pool.rollover_cursor.is_some();
-    if !is_resuming_chunk {
-        pool.current_cycle = pool
-            .current_cycle
-            .checked_add(1)
-            .ok_or(ComfiError::MathOverflow)?;
-        pool.cycle_started_at = Clock::get()?.unix_timestamp;
-        pool.apply_pending_config();
-        pool.funded_member_count = 0;
-        pool.voting_member_count = 0;
-        pool.rollover_prev_member = None;
-    }
-
-    let ending_cycle = pool.current_cycle.saturating_sub(1);
-
-    process_cycle_members(pool_key, pool, ctx.remaining_accounts)?;
-
+    let ending_cycle = pool.rollover_ending_cycle();
     if pool.rollover_cursor.is_none() {
-        pool.evaluate_lock_and_auto_close(pool_key);
-        if !pool.is_closing {
-            process_cycle_proposals(pool_key, pool, ending_cycle, ctx.remaining_accounts)?;
-        }
+        start_cycle_rollover(pool, &mut ctx.accounts.cycle_electorate, 1, Clock::get()?.unix_timestamp)?;
     }
-    Ok(())
+    finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)
 }
 
 #[cfg(any(test, feature = "testing"))]
-pub fn test_advance_cycles(ctx: Context<TestPoolOnly>, count: u64) -> Result<()> {
+pub fn test_advance_cycles(ctx: Context<RollCycle>, count: u64) -> Result<()> {
     require!(count > 0, ComfiError::InvalidAmount);
     let pool_key = ctx.accounts.pool.key();
     let pool = &mut ctx.accounts.pool;
     pool.ensure_testing_enabled()?;
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
+    require!(pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
     let ending_cycle = pool.current_cycle;
-    pool.current_cycle = pool
-        .current_cycle
-        .checked_add(count)
-        .ok_or(ComfiError::MathOverflow)?;
-    pool.cycle_started_at = Clock::get()?.unix_timestamp;
-    pool.apply_pending_config();
-    pool.funded_member_count = 0;
-    pool.voting_member_count = 0;
-    pool.rollover_cursor = None;
-    pool.rollover_prev_member = None;
-
-    process_cycle_members(pool_key, pool, ctx.remaining_accounts)?;
-
-    if pool.rollover_cursor.is_none() {
-        pool.evaluate_lock_and_auto_close(pool_key);
-        if !pool.is_closing {
-            process_cycle_proposals(pool_key, pool, ending_cycle, ctx.remaining_accounts)?;
-        }
-    }
+    start_cycle_rollover(pool, &mut ctx.accounts.cycle_electorate, count, Clock::get()?.unix_timestamp)?;
+    finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)?;
+    require!(pool.rollover_cursor.is_none(), ComfiError::IncompleteMemberList);
     Ok(())
 }
 
@@ -2218,7 +2258,8 @@ pub fn test_finalize_proposal(ctx: Context<TestFinalizeProposal>) -> Result<()> 
         proposal.state == ProposalState::Open || proposal.state == ProposalState::Queued,
         ComfiError::ProposalNotOpen
     );
-    let passed = proposal.is_passed_for_pool(&ctx.accounts.pool)?;
+    let electorate = finalization_electorate(ctx.accounts.pool.key(), &ctx.accounts.pool, proposal, ctx.remaining_accounts)?;
+    let passed = proposal.is_passed(electorate)?;
     if let Some(inst_key) = proposal.action.governed_installation() {
         crate::automation::on_finalize_installation_proposal(
             ctx.accounts.pool.key(),
@@ -2514,6 +2555,35 @@ pub fn vote(ctx: Context<Vote>, approve: bool) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn finalization_electorate(
+    pool_key: Pubkey,
+    pool: &Pool,
+    proposal: &Proposal,
+    remaining_accounts: &[AccountInfo],
+) -> Result<Option<VotingElectorate>> {
+    require!(pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
+    if pool.current_cycle <= proposal.deadline_cycle {
+        return Ok(Some(pool.voting_electorate()));
+    }
+
+    let (expected, _) = Pubkey::find_program_address(
+        &[CycleElectorate::SEED, pool_key.as_ref(), &proposal.deadline_cycle.to_le_bytes()],
+        &crate::ID,
+    );
+    let account = remaining_accounts
+        .iter()
+        .find(|account| account.key == &expected)
+        .ok_or(ComfiError::InvalidCycleElectorate)?;
+    // A canonical PDA with no program data predates the snapshot rollout.
+    if account.owner == &anchor_lang::system_program::ID && account.data_is_empty() {
+        return Ok(None);
+    }
+    require_keys_eq!(*account.owner, crate::ID, ComfiError::InvalidCycleElectorate);
+    let data = account.try_borrow_data()?;
+    let snapshot = CycleElectorate::try_deserialize(&mut &data[..])?;
+    Ok(snapshot.electorate)
+}
+
 pub fn finalize_proposal(ctx: Context<FinalizeProposal>) -> Result<()> {
     let clock = Clock::get()?;
     let pool = &ctx.accounts.pool;
@@ -2529,7 +2599,8 @@ pub fn finalize_proposal(ctx: Context<FinalizeProposal>) -> Result<()> {
         proposal.state == ProposalState::Open || proposal.state == ProposalState::Queued,
         ComfiError::ProposalNotOpen
     );
-    let passed = proposal.is_passed_for_pool(pool)?;
+    let electorate = finalization_electorate(pool.key(), pool, proposal, ctx.remaining_accounts)?;
+    let passed = proposal.is_passed(electorate)?;
     let deadline_reached = pool.current_cycle > proposal.deadline_cycle;
     let can_finalize = match proposal.execution_mode {
         ExecutionMode::OnDeadline => deadline_reached,
@@ -7798,7 +7869,8 @@ mod tests {
 
         pool.funded_member_count = 2;
         let accounts = vec![acc_spend, acc_close];
-        pool_handlers::process_cycle_proposals(pool_key, &mut pool, 1, &accounts).unwrap();
+        let electorate = pool.voting_electorate();
+        pool_handlers::process_cycle_proposals(pool_key, &mut pool, 1, Some(electorate), &accounts).unwrap();
 
         // Deserializing proposals:
         let updated_spend = Proposal::try_deserialize(&mut &data_spend[..]).unwrap();
@@ -10494,50 +10566,127 @@ mod tests {
         assert_eq!(weight, 1);
     }
 
-    #[test]
-    fn test_audit_01_reproduction_changing_mature_cohorts_cannot_turn_failed_vote_into_approved() {
-        // COMFI-AUD-01 reproduction:
-        // Pool has 5 registered members, 3 funded/mature voters in cycle 1.
-        // A multi-cycle ApproveWithdrawal proposal (voting_cycle: 1, deadline_cycle: 2) gets 1 YES vote in cycle 1.
-        // In the next cycle (cycle 2), 1 old voter remains funded, 2 old stop funding, 2 new members join.
-        // New funded quorum is 3/5, so pool stays unlocked.
-        // New mature-voter count is 1.
-        // Under the old bug: Live pool counts with unscaled denominator yielded ceil(1 * 5001 / 10000) = 1 required vote,
-        // causing the historical single YES vote to pass the proposal.
-        // Under the fixed logic: proposal_cycles = 2, so scaled active members = 1 * 2 = 2.
-        // Required votes = ceil(2 * 5001 / 10000) = 2.
-        // 1 YES vote is < 2 required, so the proposal remains failed and rejected.
-
-        let mut pool = create_test_pool();
-        pool.member_count = 5;
-        pool.funded_member_count = 3;
-        pool.voting_member_count = 1; // Only 1 mature voter in ending cycle
-        pool.vote_threshold = 5001;
-
-        let proposal = Proposal {
-            pool: pool.global,
+    fn deadline_proposal(pool: Pubkey, voting_cycle: u64, yes_votes: u32) -> Proposal {
+        Proposal {
+            pool,
             id: 1,
             proposer: Pubkey::new_unique(),
             action: ProposalAction::ApproveWithdrawal {
                 request: Pubkey::new_unique(),
             },
-            yes_votes: 1, // Historical single YES vote
+            yes_votes,
             no_votes: 0,
-            voting_cycle: 1,
-            deadline_cycle: 2, // 2-cycle voting duration
+            voting_cycle,
+            deadline_cycle: 2,
             executable_cycle: 0,
             deadline: 1000,
             executable_after: 0,
             state: ProposalState::Open,
             bump: 255,
-            execution_mode: ExecutionMode::ThresholdMet,
+            execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 5001,
             target_is_voter: false,
-        };
+        }
+    }
 
-        let required = proposal.required_votes_for_pool(&pool).unwrap();
-        assert_eq!(required, 2); // 1 mature voter * 2 cycles = 2; ceil(2 * 0.5001) = 2
-        assert!(!proposal.is_passed_for_pool(&pool).unwrap()); // 1 < 2 -> REJECTED!
+    #[test]
+    fn rollover_uses_the_same_ending_electorate_across_chunks() {
+        for split in [false, true] {
+            for (voting_cycle, votes) in [(2, 1), (1, 2)] {
+                let mut pool = create_test_pool();
+                let [pool_key, first, second, proposal_key] = std::array::from_fn(|_| Pubkey::new_unique());
+                pool.head_member = Some(first);
+                pool.current_cycle = 2;
+                pool.member_count = 2;
+                pool.funded_member_count = 2;
+                pool.voting_member_count = 2;
+                pool.voting_maturation_cycles = 1;
+                pool.min_quorum_members = 1;
+
+                let owner = crate::ID;
+                let mut first_data = create_test_member_data(pool_key, first, Some(second), MemberStatus::Active, 50, true);
+                let mut second_data = create_test_member_data(pool_key, second, None, MemberStatus::Active, 0, true);
+                let mut proposal_data = vec![0; Proposal::SPACE];
+                deadline_proposal(pool_key, voting_cycle, votes).try_serialize(&mut &mut proposal_data[..]).unwrap();
+                let (mut first_lamports, mut second_lamports, mut proposal_lamports) = (0, 0, 0);
+                let first_account = AccountInfo::new(&first, false, true, &mut first_lamports, &mut first_data, &owner, false);
+                let second_account = AccountInfo::new(&second, false, true, &mut second_lamports, &mut second_data, &owner, false);
+                let proposal_account = AccountInfo::new(&proposal_key, false, true, &mut proposal_lamports, &mut proposal_data, &owner, false);
+                let mut snapshot = CycleElectorate { electorate: None };
+                let ending_cycle = pool.rollover_ending_cycle();
+                pool_handlers::start_cycle_rollover(&mut pool, &mut snapshot, 1, 1000).unwrap();
+                if split {
+                    pool_handlers::finish_cycle_rollover(
+                        pool_key, &mut pool, ending_cycle, snapshot.electorate, std::slice::from_ref(&first_account),
+                    ).unwrap();
+                    assert_eq!(pool.rollover_cursor, Some(second));
+                    assert_eq!(pool.rollover_ending_cycle(), ending_cycle);
+                    let mut bytes = Vec::new();
+                    snapshot.try_serialize(&mut bytes).unwrap();
+                    snapshot = CycleElectorate::try_deserialize(&mut &bytes[..]).unwrap();
+                }
+                pool_handlers::finish_cycle_rollover(
+                    pool_key, &mut pool, ending_cycle, snapshot.electorate, &[first_account, second_account, proposal_account],
+                ).unwrap();
+                assert_eq!(pool.rollover_cursor, None);
+                assert!(!pool.is_locked);
+                assert_eq!(pool.voting_member_count, 1);
+                assert_eq!(snapshot.electorate.unwrap().governance_voters, 2);
+                assert_eq!(Proposal::try_deserialize(&mut &proposal_data[..]).unwrap().state, ProposalState::Rejected);
+            }
+        }
+    }
+
+    #[test]
+    fn manual_finalization_requires_the_deadline_electorate() {
+        let pool_key = Pubkey::new_unique();
+        let mut pool = create_test_pool();
+        pool.current_cycle = 5;
+        let (deadline_key, _) = Pubkey::find_program_address(
+            &[CycleElectorate::SEED, pool_key.as_ref(), &2u64.to_le_bytes()],
+            &crate::ID,
+        );
+        let snapshot = CycleElectorate {
+            electorate: Some(VotingElectorate { governance_voters: 3, closure_voters: 5 }),
+        };
+        let mut bytes = Vec::new();
+        snapshot.try_serialize(&mut bytes).unwrap();
+        let mut lamports = 1;
+        let owner = crate::ID;
+        let account = AccountInfo::new(&deadline_key, false, false, &mut lamports, &mut bytes, &owner, false);
+        for (voting_cycle, required) in [(2, 2), (1, 4)] {
+            let mut proposal = deadline_proposal(pool_key, voting_cycle, required - 1);
+            let electorate = pool_handlers::finalization_electorate(
+                pool_key, &pool, &proposal, std::slice::from_ref(&account),
+            ).unwrap();
+            assert!(!proposal.is_passed(electorate).unwrap());
+            proposal.yes_votes += 1;
+            assert!(proposal.is_passed(electorate).unwrap());
+        }
+
+        let proposal = deadline_proposal(pool_key, 2, 2);
+        assert_eq!(
+            pool_handlers::finalization_electorate(pool_key, &pool, &proposal, &[]).err().unwrap(),
+            ComfiError::InvalidCycleElectorate.into(),
+        );
+        let (wrong_cycle_key, _) = Pubkey::find_program_address(
+            &[CycleElectorate::SEED, pool_key.as_ref(), &3u64.to_le_bytes()],
+            &crate::ID,
+        );
+        let mut wrong_cycle = account.clone();
+        wrong_cycle.key = &wrong_cycle_key;
+        assert_eq!(
+            pool_handlers::finalization_electorate(pool_key, &pool, &proposal, &[wrong_cycle]).err().unwrap(),
+            ComfiError::InvalidCycleElectorate.into(),
+        );
+        let mut uninitialized_lamports = 0;
+        let mut uninitialized_data = [];
+        let system = anchor_lang::system_program::ID;
+        let uninitialized = AccountInfo::new(
+            &deadline_key, false, false, &mut uninitialized_lamports, &mut uninitialized_data, &system, false,
+        );
+        let electorate = pool_handlers::finalization_electorate(pool_key, &pool, &proposal, &[uninitialized]).unwrap();
+        assert!(!proposal.is_passed(electorate).unwrap());
     }
 
     #[test]
