@@ -1,9 +1,10 @@
 import { CopyAddress } from './CopyAddress'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Connection } from '@solana/web3.js'
+import { Connection, PublicKey } from '@solana/web3.js'
 import { useWallet } from './wallet'
 import { formatUsdc } from './solana'
 import { DepositHistory } from './DepositHistory'
+import { prepareClosureClaims } from '../../shared/closure-claims'
 import { buildMembershipFundingTransaction, formatFundingAmount, fundingPoolBlocker } from './membership'
 import type { PoolItem } from './data'
 import {
@@ -154,11 +155,20 @@ export function PeopleView({
       const tx = isFunding
         ? await buildMembershipFundingTransaction(connection, wallet.programId, wallet.publicKey, fresh, operation.kind, operation.amount)
         : buildGovernanceTransaction(wallet.programId, wallet.publicKey, fresh, operation)
-      if (!mounted.current || sourceRef.current !== activeSource) {
-        throw new Error('The membership view or signing wallet changed. Retry from the selected pool.')
+      const send: typeof wallet.sendTransaction = transaction => {
+        if (!mounted.current || sourceRef.current !== activeSource) {
+          throw new Error('The membership view or signing wallet changed. Retry from the selected pool.')
+        }
+        return wallet.sendTransaction(transaction)
       }
-
-      const signature = await wallet.sendTransaction(tx)
+      if (operation.kind === 'claim_closure_refund') {
+        await prepareClosureClaims(
+          connection, new PublicKey(wallet.programId), new PublicKey(poolAddress), new PublicKey(fresh.pool.vault),
+          fresh.pool.metrics?.headMember ?? null, new Map(fresh.members.map(member => [member.address, member.nextMember])),
+          send,
+        )
+      }
+      const signature = await send(tx)
       if (mounted.current && sourceRef.current === activeSource) {
         setMessage(`Confirmed transaction: ${signature}`)
         if (isFunding) setCompletedFunding(count => count + 1)
@@ -616,12 +626,11 @@ export function PeopleView({
                 </div>
 
                 {/* 3. Closure Refund */}
-                {pool.chain.metrics?.isClosing && (
+                {pool.chain.metrics?.isClosing && own.status !== 'Evicted' && (
                   <div className="lifecycle-card highlight-card">
                     <h4>Pool Closure Refund</h4>
                     <p>
-                      The pool has entered formal closure settlement. You can claim your fair pro-rata share of
-                      remaining pool capital and surplus.
+                      Claim your surplus and any share of junior funds based on your positive conferred claim.
                     </p>
                     <button
                       className="primary"

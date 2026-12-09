@@ -6,6 +6,7 @@ import BN from 'bn.js'
 import { createMint, getAccount, getOrCreateAssociatedTokenAccount, mintTo } from '@solana/spl-token'
 import { Connection, Keypair, LAMPORTS_PER_SOL, PACKET_DATA_SIZE, PublicKey } from '@solana/web3.js'
 import { canonicalQuote, HmacSha256QuoteSigner, InMemorySponsorPolicyRepository, SponsorQuoteService } from '@comfi/sponsor-api'
+import { prepareClosureClaims } from '../../../shared/closure-claims.ts'
 import type { ExecutionMode, GlobalConfigInfo, MemberInfo, PoolInfo, ProposalInfo, SponsorQuoteResult, SystemStatus, WalletInfo, WithdrawalRequestInfo } from '../types.js'
 
 export function parseExecutionMode(mode: any): ExecutionMode {
@@ -1703,6 +1704,15 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       const poolPubkey = new PublicKey(poolAddress)
       const program = await getProgram()
       const poolAccount = await program.account.pool.fetch(poolPubkey)
+      if (!poolAccount.isClosing) throw new Error('Pool is not closing')
+      const members = await program.account.member.all([
+        { memcmp: { offset: 8, bytes: poolPubkey.toBase58() } },
+      ]) as { publicKey: PublicKey; account: { nextMember: PublicKey | null } }[]
+      await prepareClosureClaims(
+        connection, programId, poolPubkey, poolAccount.vault, poolAccount.headMember?.toBase58() ?? null,
+        new Map(members.map(({ publicKey, account }) => [publicKey.toBase58(), account.nextMember?.toBase58() ?? null])),
+        transaction => program.provider.sendAndConfirm(transaction),
+      )
       const globalAccount = await program.account.globalConfig.fetch(globalPda)
       const mint = globalAccount.usdcMint
 

@@ -155,7 +155,7 @@ wallet to own the recipient account. The pool records the spend amount as
 shared benefit across the other funded members. If the requester is the sole
 funded member, there are no benefit recipients for that spend. Withdrawals
 approved by a proposal share benefit across every funded member, including the
-requester. Outstanding closure settlement work is tracked in
+requester. Closure divides the junior balance among positive claimants as described in
 [COMFI-AUD-03](../../ISSUES.md#comfi-aud-03--junior-closure-refunds-can-still-depend-on-claim-order).
 
 #### [x] VULN-02: Vote Threshold Basis Point Confusion (CRITICAL)

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PublicKey } from '@solana/web3.js'
 import { createHash } from 'node:crypto'
+import { prepareClosureClaims } from '../../shared/closure-claims.ts'
 import { buildGovernanceTransaction, decodeProposal, decodeSpenderCycle, decodeVotingMember, decodeWithdrawal, deriveCycleElectoratePda, encodeAction, fetchGovernance, fetchTreasury, parseUsdc, proposalEligibility, proposalKinds, requiredVotes, votingPower, type GovernanceSnapshot, type ProposalAction } from '../src/governance.ts'
 import { poolFromAccount, toBase58 } from '../src/solana.ts'
 import { creator, poolAddress, poolBytes } from './fixtures/pool.ts'
@@ -12,6 +13,22 @@ function snapshot(): GovernanceSnapshot {
   pool.voteThreshold=5001;pool.metrics!.fundedMemberCount=3;pool.metrics!.votingMemberCount=3
   return { pool, now:1_790_000_000n, members:[decodeVotingMember(memberAddress,memberBytes())],proposals:[decodeProposal(proposalAddress,proposalBytes())], withdrawals:[], receipts:[] }
 }
+test('closure preparation rejects an incomplete member chain before sending a transaction', async () => {
+  const owner = new PublicKey(programId)
+  const pool = new PublicKey(poolAddress)
+  const vault = new PublicKey(snapshot().pool.vault)
+  const data = Buffer.alloc(632)
+  const connection = {
+    getAccountInfo: async () => ({ owner, data, executable: false, lamports: 1, rentEpoch: 0 }),
+  }
+  await assert.rejects(
+    () => prepareClosureClaims(connection, owner, pool, vault, memberAddress, new Map(), async () => {
+      assert.fail('Sending a tally requires the linked member')
+    }),
+    /pool member list is incomplete/,
+  )
+})
+
 for (const [tag, kind] of proposalKinds.entries()) test(`decodes ${kind} in independent Rust field order`, () => {
   const p=decodeProposal(proposalAddress,proposalBytes(tag))
   assert.equal(p.origin, 'member')

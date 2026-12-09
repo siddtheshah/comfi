@@ -138,24 +138,17 @@ flowchart TD
     B -- No --> B_Err[Error: PoolNotClosing]
     B -- Yes --> C{!member.closure_claimed?}
     C -- No --> C_Err[Error: ClosureRefundAlreadyClaimed]
-    C -- Yes --> D[member.sync_surplus: sync surplus if active]
-    D --> E[member.sync_benefit: accrue uncollected spend benefits]
-    E --> F{!pool.has_snapshotted_closure?}
-    F -- Yes --> G[Snapshot Vault Basis:<br/>closing_vault_basis = vault.amount<br/>has_snapshotted_closure = true]
-    F -- No --> H[Use Existing Snapshot Basis]
-    G --> I[Priority 1: Senior Non-Conferred Refund]
-    H --> I
+    C -- Yes --> D{Positive claims tallied?}
+    D -- No --> D_Err[Error: ClosureClaimsNotTallied]
+    D -- Yes --> E[Accrue outstanding spend benefits]
+    E --> I[Priority 1: Senior Non-Conferred Refund]
     I --> J{Vault < Non-Conferred Basis?}
     J -- Yes --> K["Pro-Rata Tier 1 Haircut:<br/>refund_nc = (non_conferred_share * vault_basis) / non_conferred_basis"]
     J -- No --> L["Full 100% Tier 1 Refund:<br/>refund_nc = non_conferred_share"]
     K --> M[Priority 2: Junior Conferred Refund]
     L --> M
-    M --> N[Available Conferred Vault:<br/>vault_for_conferred = vault_basis - non_conferred_basis]
-    N --> O{vault_for_conferred < conferred_capital?}
-    O -- Yes --> P["Pro-Rata Tier 2 Haircut:<br/>refund_c = (net_conferred_share * vault_for_conferred) / conferred_capital"]
-    O -- No --> Q["Full Tier 2 Refund:<br/>refund_c = net_conferred_share"]
-    P --> R[Bound Total Refund by Remaining Vault]
-    Q --> R
+    M --> P["Prorate the junior balance by the member's share of total positive claims"]
+    P --> R[Reserve outstanding senior claims]
     R --> S{total_refund > 0?}
     S -- Yes --> T[CPI Transfer from Vault to member_usdc]
     S -- No --> U[Skip Transfer]
@@ -167,8 +160,8 @@ flowchart TD
 #### Step 1: Guard Checks & State Synchronization
 1. `require!(pool.is_closing, ComfiError::PoolNotClosing)`
 2. `require!(!member.closure_claimed, ComfiError::ClosureRefundAlreadyClaimed)`
-3. `member.sync_surplus(pool)` (surplus remains unconsumed once `pool.is_closing` is set)
-4. `member.sync_benefit(pool)` (accrues any outstanding delegated spend benefits)
+3. Active, leaving, and voluntarily exited members are eligible for ordinary closure refunds.
+4. Finish `tally_closure_claims` and settle outstanding spend benefits. Unconferred surplus retains senior priority.
 
 #### Step 2: Basis Determination at Closure & Vault Snapshot
 When the pool is closed via proposal execution (`ProposalAction::ClosePool`), the conferred and non-conferred bases are decided immediately in that transaction:
@@ -178,14 +171,16 @@ pool.enter_closure();
 // self.closing_non_conferred_basis = self.total_non_conferred_capital;
 // self.closing_conferred_pool_capital = self.total_conferred_capital;
 ```
-If the vault account is passed during closure or on the very first claim transaction after pool closure:
+The program snapshots the vault during closure execution when supplied, or on the first tally or eviction refund after closure.
 ```rust
 if !pool.has_snapshotted_closure {
     pool.closing_vault_basis = ctx.accounts.vault.amount;
     pool.has_snapshotted_closure = true;
 }
 ```
-This freezes the relative deficit ratio permanently, guaranteeing that claim order cannot alter payouts.
+The tally starts with the positive claim weight recorded when voluntary departures become final. It then walks the remaining member list in batches and adds each unpaid member's positive claim. Refunds use the same denominator after the tally reaches the end of the list.
+
+The program upgrade authority initializes this tracking once for an existing pool through `migrate_closure_claims`. Pass the sum of positive claims for the pool's unpaid `Exited` Member accounts, using conferred contributions minus recorded benefits with a floor of zero. These accounts have already settled benefits and are outside the current member list. For a closure already in progress, the tally excludes paid members and subtracts prior junior payouts from the junior balance.
 
 #### Step 3: Priority 1 — Non-Conferred Capital Settlement (Senior Tier)
 Non-conferred capital consists of unconsumed advance surplus prepayments and partial deposits from unfunded members:
@@ -201,14 +196,10 @@ $$\text{non\_conferred\_refund} = \begin{cases}
    $$\text{conferred\_contribution} = \text{member.conferred\_contribution}()$$
 2. Subtract all benefits previously extracted from the pool via spends:
    $$\text{net\_conferred\_share} = \text{conferred\_contribution} \mathbin{\dot{-}} \text{member.cumulative\_benefit\_received}$$
-3. Compute vault remaining for the conferred tier:
-   $$\text{closing\_vault\_for\_conferred} = \text{pool.closing\_vault\_basis} \mathbin{\dot{-}} \text{pool.closing\_non\_conferred\_basis}$$
-4. Apply the pro-rata deficit adjustment if the conferred tier has a recorded deficit:
-   $$\text{vault\_after\_non\_conferred} = \text{vault.amount} \mathbin{\dot{-}} \text{non\_conferred\_refund}$$
-   $$\text{conferred\_refund} = \begin{cases}
-   \min\left(\left\lfloor \frac{\text{net\_conferred\_share} \times \text{closing\_vault\_for\_conferred}}{\text{pool.closing\_conferred\_pool\_capital}} \right\rfloor, \text{vault\_after\_non\_conferred}\right) & \text{if } \text{closing\_vault\_for\_conferred} < \text{closing\_conferred\_pool\_capital} \\
-   \min(\text{net\_conferred\_share}, \text{vault\_after\_non\_conferred}) & \text{otherwise}
-   \end{cases}$$
+3. Determine the junior balance from the closure vault snapshot after reserving senior liabilities and deducting prior junior payouts.
+4. Divide the junior balance by claim weight. When the total positive claim is zero, every junior refund is zero.
+   $$\text{conferred\_refund} = \left\lfloor \frac{\text{net\_conferred\_share} \times \text{junior\_balance}}{\text{total\_positive\_claims}} \right\rfloor$$
+   The transfer preserves the vault balance owed to outstanding senior claimants. Rounding down to whole token units can leave a residual balance.
 
 #### Step 5: Transfer & Accounting Settlement
 1. Sum total refund:

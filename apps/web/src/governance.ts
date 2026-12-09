@@ -498,6 +498,7 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
   } else if (operation.kind === 'claim_closure_refund') {
     if (!own) throw new Error('You are not a member of this pool')
     if (!metrics(pool).isClosing) throw new Error('Pool is not closing')
+    if (own.status === 'Evicted') throw new Error('Evicted members can only claim escrowed surplus')
     if (own.closureClaimed) throw new Error('Closure refund has already been claimed')
     name = 'claim_closure_refund'
     const mintPubkey = new PublicKey(snapshot.usdcMint ?? pool.vault)

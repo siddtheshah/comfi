@@ -249,6 +249,14 @@ pub mod comfi {
         pool::pool_handlers::claim_closure_refund(ctx)
     }
 
+    pub fn tally_closure_claims(ctx: Context<TallyClosureClaims>) -> Result<()> {
+        pool::pool_handlers::tally_closure_claims(ctx)
+    }
+
+    pub fn migrate_closure_claims(ctx: Context<MigrateClosureClaims>, exited_claims: u128) -> Result<()> {
+        pool::pool_handlers::migrate_closure_claims(ctx, exited_claims)
+    }
+
     pub fn leave_pool(ctx: Context<LeavePool>) -> Result<()> {
         pool::pool_handlers::leave_pool(ctx)
     }
@@ -412,4 +420,10 @@ pub enum ComfiError {
     AutomationProposalExpired,
     #[msg("Pass the canonical voting electorate account for the proposal's deadline cycle.")]
     InvalidCycleElectorate,
+    #[msg("The pool must be migrated before tracking closure claims.")]
+    ClosureClaimsMigrationRequired,
+    #[msg("Closure claim tracking is already initialized.")]
+    ClosureClaimsAlreadyInitialized,
+    #[msg("Finish tallying positive closure claims before claiming a refund.")]
+    ClosureClaimsNotTallied,
 }

@@ -48,18 +48,9 @@ The Vite development middleware accepts unauthenticated JSON requests to its act
 
 | ID | Severity | Impact |
 | --- | --- | --- |
-| [COMFI-AUD-03](#comfi-aud-03--junior-closure-refunds-can-still-depend-on-claim-order) | High | Closure uses remaining conferred capital as its denominator, which can be smaller than the sum of outstanding junior claims. |
 | [COMFI-AUD-10](#comfi-aud-10--sponsor-quotes-cannot-currently-be-consumed-by-the-program) | Medium | Sponsor service has no working on-chain quote format/signing adapter. |
 | [UA-AUD-01](#ua-aud-01--bootstrap-identifiers-are-not-bound-to-their-intended-initial-authority) | Medium, localnet | A disclosed creation ID can be reserved by another authenticator/wallet. |
 | [UA-AUD-02](#ua-aud-02--recovery-verifies-mutable-live-state-as-though-it-were-the-original-creation-receipt) | Medium | Successful pool recovery is blocked by subsequent legitimate Member/Pool changes. |
-
-### COMFI-AUD-03 — Junior closure refunds can still depend on claim order
-
-Proposal-approved withdrawals now attribute benefit to all funded members. Capped withdrawals attribute benefit to the other funded members and preserve the spender's prior accrual. Closure snapshots the vault before either refund path pays out and reserves unpaid eviction escrow once as part of non-conferred capital.
-
-**Remaining case.** Closure uses remaining conferred capital as its denominator. That amount can be smaller than the sum of outstanding junior claims when allocated benefits exceed an individual member's conferred principal or leave rounding differences. Each payout is capped at the remaining junior balance, so later claimants can receive less.
-
-**Required fix.** Establish a denominator from all outstanding junior claims, including eligible members who have left the linked list. Verify unequal claims and payout permutations against actual token transfers.
 
 ### COMFI-AUD-10 — Sponsor quotes cannot currently be consumed by the program
 

@@ -6,8 +6,10 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "allowSyntheticDefaultImports": true,
+    "rootDir": "..",
+    "rewriteRelativeImportExtensions": true,
     "outDir": "./node_modules/.cache/vite-config",
     "tsBuildInfoFile": "./node_modules/.cache/vite-config/tsconfig.node.tsbuildinfo"
   },
-  "include": ["vite.config.ts", "src/backend/**/*", "src/types.ts"]
+  "include": ["vite.config.ts", "src/backend/**/*", "src/types.ts", "../shared/closure-claims.ts"]
 }

@@ -198,6 +198,8 @@ assert.equal(closing.closingNonConferredBasis.toString(), '0');
 assert.equal(closing.closingConferredPoolCapital.toString(), '40000000');
 
 const beforeClaim = BigInt((await connection.getTokenAccountBalance(source.address)).value.amount);
+await program.methods.tallyClosureClaims().accounts({ pool: partial.pool, vault: partial.vault })
+  .remainingAccounts([{ pubkey: partial.member, isSigner: false, isWritable: false }]).rpc();
 await program.methods.claimClosureRefund().accounts({
   memberWallet: creator.publicKey, global, pool: partial.pool, member: partial.member, vault: partial.vault, memberUsdc: source.address,
 }).rpc();

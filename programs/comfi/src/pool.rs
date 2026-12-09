@@ -480,6 +480,24 @@ pub struct ExecuteClosePool<'info> {
 }
 
 #[derive(Accounts)]
+pub struct TallyClosureClaims<'info> {
+    #[account(mut, has_one = vault)]
+    pub pool: Box<Account<'info, Pool>>,
+    pub vault: Box<Account<'info, TokenAccount>>,
+}
+
+#[derive(Accounts)]
+pub struct MigrateClosureClaims<'info> {
+    #[account(mut)]
+    pub upgrade_authority: Signer<'info>,
+    /// CHECK: The handler checks the loader, PDA, and recorded authority.
+    pub program_data: UncheckedAccount<'info>,
+    #[account(mut)]
+    pub pool: Box<Account<'info, Pool>>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 pub struct ClaimClosureRefund<'info> {
     #[account(mut)]
     pub member_wallet: Signer<'info>,
@@ -824,7 +842,7 @@ pub struct PoolAutoClosedEvent {
 
 impl Pool {
     pub const BASE_SPACE: usize = 8 + 567;
-    pub const SPACE: usize = Self::BASE_SPACE;
+    pub const SPACE: usize = Self::BASE_SPACE + ClosureClaims::SPACE;
 
     pub fn space(_member_cap: u32) -> usize {
         Self::SPACE
@@ -1057,6 +1075,41 @@ impl Pool {
     }
 }
 
+// The fixed offset leaves the existing, variable-length Pool encoding intact.
+// Fresh allocations are zero-filled, encoding Pending with zero exited claims.
+#[derive(AnchorSerialize, AnchorDeserialize)]
+enum ClosureClaims {
+    Pending { exited_claims: u128 },
+    Counting { positive_claims: u128, next_member: Pubkey, junior_balance: u64 },
+    Ready { positive_claims: u128, junior_balance: u64 },
+}
+
+impl ClosureClaims {
+    const SPACE: usize = 1 + 16 + 32 + 8;
+
+    fn load(pool: &AccountInfo) -> Result<Self> {
+        let data = pool.try_borrow_data()?;
+        require!(data.len() >= Pool::SPACE, ComfiError::ClosureClaimsMigrationRequired);
+        Ok(Self::deserialize(&mut &data[Pool::BASE_SPACE..])?)
+    }
+
+    fn store(&self, pool: &AccountInfo) -> Result<()> {
+        let mut data = pool.try_borrow_mut_data()?;
+        Ok(self.serialize(&mut &mut data[Pool::BASE_SPACE..Pool::SPACE])?)
+    }
+
+    fn add_exited(pool: &AccountInfo, claims: u128) -> Result<()> {
+        if claims == 0 {
+            return Ok(());
+        }
+        let Self::Pending { exited_claims } = Self::load(pool)? else {
+            return err!(ComfiError::PoolIsClosing);
+        };
+        let exited_claims = exited_claims.checked_add(claims).ok_or(ComfiError::MathOverflow)?;
+        Self::Pending { exited_claims }.store(pool)
+    }
+}
+
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MemberStatus {
     Active,
@@ -1160,6 +1213,19 @@ impl Member {
 
     pub fn conferred_contribution(&self) -> u64 {
         self.total_contributions.saturating_sub(self.non_conferred_amount())
+    }
+
+    fn positive_conferred_claim(&self) -> u64 {
+        self.conferred_contribution().saturating_sub(self.cumulative_benefit_received)
+    }
+
+    fn settle_closure_benefit(&mut self, pool: &Pool) -> Result<()> {
+        if pool.current_cycle > self.surplus_cycle {
+            let ending_funded = self.is_funded && self.funded_cycle == self.surplus_cycle;
+            self.sync_benefit_settle(pool, ending_funded)
+        } else {
+            self.sync_benefit(pool)
+        }
     }
 
     fn restore_legacy_creator_surplus(&mut self, pool: &Pool, member_key: Pubkey) {
@@ -1909,7 +1975,7 @@ pub fn process_cycle_members<'info>(
     pool_key: Pubkey,
     pool: &mut Pool,
     remaining_accounts: &[AccountInfo<'info>],
-) -> Result<()> {
+) -> Result<u128> {
     let (mut current_expected, mut newly_funded_count, mut newly_voting_count) = match pool.rollover_cursor {
         Some(cursor) => (cursor, pool.funded_member_count, pool.voting_member_count),
         None => match pool.head_member {
@@ -1922,12 +1988,13 @@ pub fn process_cycle_members<'info>(
                 pool.voting_member_count = 0;
                 pool.rollover_cursor = None;
                 pool.rollover_prev_member = None;
-                return Ok(());
+                return Ok(0);
             }
         },
     };
 
     let mut processed_members: usize = 0;
+    let mut exited_claims = 0u128;
     let mut prev_retained_idx: Option<usize> = None;
     let mut start_idx = 0;
 
@@ -2017,6 +2084,9 @@ pub fn process_cycle_members<'info>(
         member.sync_benefit_settle(pool, was_funded_in_ending_cycle)?;
 
         if member.status == MemberStatus::Leaving {
+            exited_claims = exited_claims
+                .checked_add(u128::from(member.positive_conferred_claim()))
+                .ok_or(ComfiError::MathOverflow)?;
             member.status = MemberStatus::Exited;
             member.is_funded = false;
             member.funded_cycle_streak = 0;
@@ -2117,7 +2187,7 @@ pub fn process_cycle_members<'info>(
                 pool.rollover_prev_member = None;
                 pool.funded_member_count = newly_funded_count;
                 pool.voting_member_count = newly_voting_count;
-                return Ok(());
+                return Ok(exited_claims);
             }
         }
     }
@@ -2132,10 +2202,11 @@ pub fn process_cycle_members<'info>(
         pool.voting_member_count = newly_voting_count;
     }
 
-    Ok(())
+    Ok(exited_claims)
 }
 
 pub fn roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
+    let pool_info = ctx.accounts.pool.to_account_info();
     let pool_key = ctx.accounts.pool.key();
     let pool = &mut ctx.accounts.pool;
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
@@ -2152,7 +2223,9 @@ pub fn roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
         );
         start_cycle_rollover(pool, &mut ctx.accounts.cycle_electorate, 1, next_start)?;
     }
-    finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)?;
+    let exited_claims =
+        finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)?;
+    ClosureClaims::add_exited(&pool_info, exited_claims)?;
 
     let cranker = &ctx.accounts.cranker;
     let rent = Rent::get()?;
@@ -2198,19 +2271,20 @@ pub(super) fn finish_cycle_rollover<'info>(
     ending_cycle: u64,
     electorate: Option<VotingElectorate>,
     remaining_accounts: &[AccountInfo<'info>],
-) -> Result<()> {
-    process_cycle_members(pool_key, pool, remaining_accounts)?;
+) -> Result<u128> {
+    let exited_claims = process_cycle_members(pool_key, pool, remaining_accounts)?;
     if pool.rollover_cursor.is_none() {
         pool.evaluate_lock_and_auto_close(pool_key);
         if !pool.is_closing {
             process_cycle_proposals(pool_key, pool, ending_cycle, electorate, remaining_accounts)?;
         }
     }
-    Ok(())
+    Ok(exited_claims)
 }
 
 #[cfg(any(test, feature = "testing"))]
 pub fn test_roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
+    let pool_info = ctx.accounts.pool.to_account_info();
     let pool_key = ctx.accounts.pool.key();
     let pool = &mut ctx.accounts.pool;
     pool.ensure_testing_enabled()?;
@@ -2220,12 +2294,15 @@ pub fn test_roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
     if pool.rollover_cursor.is_none() {
         start_cycle_rollover(pool, &mut ctx.accounts.cycle_electorate, 1, Clock::get()?.unix_timestamp)?;
     }
-    finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)
+    let exited_claims =
+        finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)?;
+    ClosureClaims::add_exited(&pool_info, exited_claims)
 }
 
 #[cfg(any(test, feature = "testing"))]
 pub fn test_advance_cycles(ctx: Context<RollCycle>, count: u64) -> Result<()> {
     require!(count > 0, ComfiError::InvalidAmount);
+    let pool_info = ctx.accounts.pool.to_account_info();
     let pool_key = ctx.accounts.pool.key();
     let pool = &mut ctx.accounts.pool;
     pool.ensure_testing_enabled()?;
@@ -2233,9 +2310,10 @@ pub fn test_advance_cycles(ctx: Context<RollCycle>, count: u64) -> Result<()> {
     require!(pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
     let ending_cycle = pool.current_cycle;
     start_cycle_rollover(pool, &mut ctx.accounts.cycle_electorate, count, Clock::get()?.unix_timestamp)?;
-    finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)?;
+    let exited_claims =
+        finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)?;
     require!(pool.rollover_cursor.is_none(), ComfiError::IncompleteMemberList);
-    Ok(())
+    ClosureClaims::add_exited(&pool_info, exited_claims)
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -2639,6 +2717,7 @@ pub fn finalize_proposal(ctx: Context<FinalizeProposal>) -> Result<()> {
 pub fn execute_close_pool(ctx: Context<ExecuteClosePool>) -> Result<()> {
     let pool = &mut ctx.accounts.pool;
     pool.ensure_not_closing()?;
+    require!(pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
     pool.ensure_cycle_current()?;
     let proposal = &mut ctx.accounts.proposal;
     assert_executable(proposal, pool)?;
@@ -2907,29 +2986,93 @@ pub fn spend(ctx: Context<Spend>) -> Result<()> {
     Ok(())
 }
 
+pub fn migrate_closure_claims(ctx: Context<MigrateClosureClaims>, exited_claims: u128) -> Result<()> {
+    let authority = &ctx.accounts.upgrade_authority;
+    crate::deployer::authenticate_program_upgrade_authority(
+        &authority.key(),
+        Some(&ctx.accounts.program_data.to_account_info()),
+    )?;
+    let pool = ctx.accounts.pool.to_account_info();
+    require_eq!(pool.data_len(), Pool::BASE_SPACE, ComfiError::ClosureClaimsAlreadyInitialized);
+    let rent_shortfall = Rent::get()?.minimum_balance(Pool::SPACE).saturating_sub(pool.lamports());
+    if rent_shortfall > 0 {
+        anchor_lang::system_program::transfer(
+            CpiContext::new(
+                anchor_lang::system_program::ID,
+                anchor_lang::system_program::Transfer {
+                    from: authority.to_account_info(),
+                    to: pool.clone(),
+                },
+            ),
+            rent_shortfall,
+        )?;
+    }
+    pool.resize(Pool::SPACE)?;
+    ClosureClaims::Pending { exited_claims }.store(&pool)
+}
+
+pub fn tally_closure_claims(ctx: Context<TallyClosureClaims>) -> Result<()> {
+    let pool_info = ctx.accounts.pool.to_account_info();
+    let pool = &mut ctx.accounts.pool;
+    require!(pool.is_closing, ComfiError::PoolNotClosing);
+    require!(pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
+    let (mut positive_claims, mut next_member, junior_balance) = match ClosureClaims::load(&pool_info)? {
+        ClosureClaims::Pending { exited_claims } => {
+            pool.snapshot_closure_vault(ctx.accounts.vault.amount);
+            let junior_balance = pool.closing_vault_basis
+                .saturating_sub(pool.closing_non_conferred_basis)
+                .saturating_sub(pool.total_settled_capital)
+                .min(ctx.accounts.vault.amount.saturating_sub(pool.total_non_conferred_capital));
+            (exited_claims, pool.head_member, junior_balance)
+        }
+        ClosureClaims::Counting { positive_claims, next_member, junior_balance } => {
+            (positive_claims, Some(next_member), junior_balance)
+        }
+        ClosureClaims::Ready { .. } => return Ok(()),
+    };
+    require!(next_member.is_none() || !ctx.remaining_accounts.is_empty(), ComfiError::IncompleteMemberList);
+    for account in ctx.remaining_accounts {
+        require!(next_member == Some(*account.key), ComfiError::IncompleteMemberList);
+        require_keys_eq!(*account.owner, crate::ID, ComfiError::Unauthorized);
+        let mut member = Member::try_deserialize(&mut &account.try_borrow_data()?[..])?;
+        require_keys_eq!(member.pool, pool_info.key(), ComfiError::Unauthorized);
+        require!(
+            matches!(member.status, MemberStatus::Active | MemberStatus::Leaving),
+            ComfiError::IncompleteMemberList
+        );
+        next_member = member.next_member;
+        if !member.closure_claimed {
+            member.restore_legacy_creator_surplus(pool, *account.key);
+            member.settle_closure_benefit(pool)?;
+            positive_claims = positive_claims
+                .checked_add(u128::from(member.positive_conferred_claim()))
+                .ok_or(ComfiError::MathOverflow)?;
+        }
+    }
+    let tally = match next_member {
+        Some(next_member) => ClosureClaims::Counting { positive_claims, next_member, junior_balance },
+        None => ClosureClaims::Ready { positive_claims, junior_balance },
+    };
+    tally.store(&pool_info)
+}
+
 pub(super) fn closure_conferred_refund(
     pool: &Pool,
     net_conferred_share: u64,
+    positive_claims: u128,
+    junior_balance: u64,
     vault_balance: u64,
     non_conferred_refund: u64,
 ) -> u64 {
-    let closing_vault_for_conferred = pool
-        .closing_vault_basis
-        .saturating_sub(pool.closing_non_conferred_basis);
-    if pool.closing_conferred_pool_capital == 0 || closing_vault_for_conferred == 0 {
+    if positive_claims == 0 {
         return 0;
     }
 
     // Non-conferred capital already includes unpaid eviction escrow.
     let vault_for_junior = vault_balance
         .saturating_sub(pool.total_non_conferred_capital.max(non_conferred_refund));
-    let capped_share = if closing_vault_for_conferred < pool.closing_conferred_pool_capital {
-        (u128::from(net_conferred_share) * u128::from(closing_vault_for_conferred)
-            / u128::from(pool.closing_conferred_pool_capital)) as u64
-    } else {
-        net_conferred_share
-    };
-    capped_share.min(vault_for_junior)
+    let share = u128::from(net_conferred_share) * u128::from(junior_balance) / positive_claims;
+    share.min(u128::from(vault_for_junior)) as u64
 }
 
 pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
@@ -2939,22 +3082,12 @@ pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
     require!(!member.closure_claimed, ComfiError::ClosureRefundAlreadyClaimed);
     require!(member.status != MemberStatus::Evicted, ComfiError::MemberNotActive);
 
+    let ClosureClaims::Ready { positive_claims, junior_balance } = ClosureClaims::load(&pool.to_account_info())? else {
+        return err!(ComfiError::ClosureClaimsNotTallied);
+    };
     let member_key = member.key();
     member.restore_legacy_creator_surplus(pool, member_key);
-
-    // Settle ending cycle benefits if cycles advanced past member's surplus_cycle
-    let ending_funded = member.is_funded && member.funded_cycle == member.surplus_cycle;
-    if pool.current_cycle > member.surplus_cycle {
-        member.sync_benefit_settle(pool, ending_funded)?;
-    }
-
-    // Sync any unconsumed surplus transitions if cycles advanced
-    member.sync_surplus(pool);
-
-    // Sync any accrued delegated spend benefit from pool
-    member.sync_benefit(pool)?;
-
-    pool.snapshot_closure_vault(ctx.accounts.vault.amount);
+    member.settle_closure_benefit(pool)?;
 
     // 1. Priority 1: Non-conferred capital (unfunded deposits + surplus)
     let non_conferred_share = member.non_conferred_amount();
@@ -2971,13 +3104,14 @@ pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
         non_conferred_share.min(ctx.accounts.vault.amount)
     };
 
-    // 2. Priority 2: Conferred funds share (pro-rata if vault has deficit)
-    let conferred_contribution = member.conferred_contribution();
-    let net_conferred_share = conferred_contribution.saturating_sub(member.cumulative_benefit_received);
+    // 2. Priority 2: Divide the junior balance by positive claim weight.
+    let net_conferred_share = member.positive_conferred_claim();
 
     let conferred_refund = closure_conferred_refund(
         pool,
         net_conferred_share,
+        positive_claims,
+        junior_balance,
         ctx.accounts.vault.amount,
         non_conferred_refund,
     );
@@ -3838,7 +3972,8 @@ mod tests {
 
     #[test]
     fn test_account_space_constants() {
-        assert_eq!(Pool::SPACE, 8 + 567);
+        assert_eq!(Pool::BASE_SPACE, 8 + 567);
+        assert_eq!(Pool::SPACE, Pool::BASE_SPACE + ClosureClaims::SPACE);
         assert_eq!(
             Member::SPACE,
             8 + 325
@@ -9846,7 +9981,7 @@ mod tests {
                 let conf_contrib = m.conferred_contribution();
                 let net_conf_share = conf_contrib.saturating_sub(m.cumulative_benefit_received);
 
-                let conf_refund = closure_conferred_refund(p, net_conf_share, *v, nc_refund);
+                let conf_refund = closure_conferred_refund(p, net_conf_share, 150, 150, *v, nc_refund);
 
                 let total = nc_refund + conf_refund;
                 *v -= total;
@@ -9909,7 +10044,7 @@ mod tests {
                 release_escrow(&mut pool, &mut vault_balance);
             }
             pool.snapshot_closure_vault(vault_balance);
-            let conferred_refund = closure_conferred_refund(&pool, 100, vault_balance, 0);
+            let conferred_refund = closure_conferred_refund(&pool, 100, 100, 50, vault_balance, 0);
             assert_eq!(conferred_refund, 50);
             vault_balance -= conferred_refund;
             if !escrow_first {

@@ -1,0 +1,197 @@
+// Run on an isolated localnet with the testing build and an initialized GlobalConfig.
+import assert from 'node:assert/strict'
+import { readFile, writeFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
+import anchor from '@coral-xyz/anchor'
+import BN from 'bn.js'
+import { getAssociatedTokenAddressSync, getOrCreateAssociatedTokenAccount, mintTo } from '@solana/spl-token'
+import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
+import { prepareClosureClaims } from '../apps/shared/closure-claims.ts'
+import { requireTestRpc } from './user-account/client.mjs'
+
+const connection = new Connection(requireTestRpc(process.argv[2]), 'confirmed')
+const fixture = process.env.COMFI_LOCALNET_STATE_DIR
+assert(fixture, 'Set COMFI_LOCALNET_STATE_DIR to an isolated fixture directory')
+const mode = process.argv[3]
+assert([undefined, 'prepare-legacy', 'verify-migration'].includes(mode), 'Unknown closure test mode')
+const legacyFixturePath = resolve(fixture, 'closure-upgrade.json')
+const load = async path => JSON.parse(await readFile(path, 'utf8'))
+const payer = Keypair.fromSecretKey(Uint8Array.from(await load(resolve(fixture, 'administrator.json'))))
+const provider = new anchor.AnchorProvider(connection, new anchor.Wallet(payer), { commitment: 'confirmed' })
+const program = new anchor.Program(await load('target/idl/comfi.json'), provider)
+const pda = (...seeds) => PublicKey.findProgramAddressSync(seeds, program.programId)[0]
+const seed = name => Buffer.from(name)
+const number = value => new BN(value).toArrayLike(Buffer, 'le', 8)
+const meta = (pubkey, isWritable = false) => ({ pubkey, isSigner: false, isWritable })
+const units = amount => new BN(amount * 1_000_000)
+const balance = async address => BigInt((await connection.getTokenAccountBalance(address)).value.amount)
+const global = pda(seed('global'))
+const config = await program.account.globalConfig.fetch(global)
+const mint = config.usdcMint
+const zeros = Array(32).fill(0)
+
+const membersForPool = (pool, signers) => signers.map(signer => ({
+  signer, wallet: signer.publicKey, usdc: getAssociatedTokenAddressSync(mint, signer.publicKey),
+  member: pda(seed('member'), pool.toBuffer(), signer.publicKey.toBuffer()),
+}))
+const claim = (pool, vault, member) => program.methods.claimClosureRefund().accounts({
+  global, pool, vault, member: member.member, memberWallet: member.wallet, memberUsdc: member.usdc,
+}).signers([member.signer]).rpc()
+const tally = (pool, vault, members) => program.methods.tallyClosureClaims().accounts({ pool, vault })
+  .remainingAccounts(members.map(member => meta(member.member))).rpc()
+const prepare = (pool, vault, head, successor) => prepareClosureClaims(
+  connection, program.programId, pool, vault, head.member.toBase58(),
+  new Map([[head.member.toBase58(), successor.member.toBase58()], [successor.member.toBase58(), null]]),
+  transaction => provider.sendAndConfirm(transaction),
+)
+
+async function verifyRefundOrder(order, signers) {
+  const { nextPoolId } = await program.account.globalConfig.fetch(global)
+  const pool = pda(seed('pool'), number(nextPoolId))
+  const [creator, leaver, small] = membersForPool(pool, signers)
+  const vault = getAssociatedTokenAddressSync(mint, pool, true)
+  await program.methods.createPool({
+    memberCap: 3, minimumDeposit: units(1), memberObligationAmount: units(10), initialDeposit: units(10),
+    enrollmentFee: units(1), voteThreshold: 5001, votingPeriodSeconds: new BN(60), timelockSeconds: new BN(0),
+    cycleDurationSeconds: new BN(60), actionAllowancePerCycle: units(1), maxSponsoredActionCharge: units(1),
+    creatorAliasHash: zeros, creatorEncryptionPublicKey: zeros, testingEnabled: true,
+    spenderLimitDeadlineCycles: new BN(1), withdrawalDeadlineCycles: new BN(1), configModificationDeadlineCycles: new BN(1),
+    spenderLimitExecutionMode: { thresholdMet: {} }, withdrawalExecutionMode: { onDeadline: {} },
+    configModificationExecutionMode: { onDeadline: {} },
+  }).accounts({
+    global, pool, vault, usdcMint: mint, creator: creator.wallet, creatorMember: creator.member,
+    creatorUsdc: creator.usdc, treasuryUsdc: config.treasuryUsdc,
+  }).signers([creator.signer]).rpc()
+
+  const state = () => program.account.pool.fetch(pool)
+  const deposit = (member, amount = 10) => program.methods.deposit(units(amount)).accounts({
+    global, pool, vault, member: member.member, memberWallet: member.wallet, sourceUsdc: member.usdc,
+  }).signers([member.signer]).rpc()
+  const roll = async members => {
+    const cycleElectorate = pda(seed('cycle-electorate'), pool.toBuffer(), number((await state()).currentCycle))
+    await program.methods.testRollCycle().accounts({ pool, cranker: payer.publicKey, cycleElectorate })
+      .remainingAccounts(members.map(member => meta(member.member, true))).rpc()
+  }
+  const propose = async action => {
+    const proposal = pda(seed('proposal'), pool.toBuffer(), number((await state()).nextProposalId))
+    await program.methods.createProposal(action).accounts({
+      pool, proposal, proposer: creator.member, proposerWallet: creator.wallet,
+    }).signers([creator.signer]).rpc()
+    return proposal
+  }
+  const pass = async (proposal, voters) => {
+    for (const voter of voters) {
+      const receipt = pda(seed('vote'), proposal.toBuffer(), voter.member.toBuffer())
+      await program.methods.vote(true).accounts({
+        pool, proposal, receipt, voter: voter.member, voterWallet: voter.wallet,
+      }).signers([voter.signer]).rpc()
+    }
+    await program.methods.testFinalizeProposal().accounts({ pool, proposal }).rpc()
+  }
+
+  const leaverAdmission = await propose({ admitMember: { candidateWallet: leaver.wallet, vouchedBy: creator.wallet } })
+  const smallAdmission = await propose({ admitMember: { candidateWallet: small.wallet, vouchedBy: creator.wallet } })
+  await deposit(creator)
+  await roll([creator])
+  await pass(leaverAdmission, [creator])
+  await pass(smallAdmission, [creator])
+  await deposit(creator)
+  await roll([creator])
+  for (const [candidate, proposal] of [[leaver, leaverAdmission], [small, smallAdmission]]) {
+    await program.methods.executeAdmitMember().accounts({
+      global, pool, proposal, payer: payer.publicKey, inviterMember: creator.member, candidateMember: candidate.member,
+    }).rpc()
+  }
+  const request = pda(seed('request'), pool.toBuffer(), number(0))
+  await program.methods.requestWithdrawal({
+    recipient: creator.usdc, amount: units(45), justificationHash: zeros, requiresProposal: true,
+  }).accounts({ pool, request, member: creator.member, memberWallet: creator.wallet }).signers([creator.signer]).rpc()
+  const spend = await propose({ approveWithdrawal: { request } })
+  const close = await propose({ closePool: {} })
+  await deposit(creator)
+  await deposit(leaver)
+  await roll([small, leaver, creator])
+  await pass(spend, [creator])
+  await pass(close, [creator, leaver])
+  for (const member of [creator, leaver, small]) await deposit(member)
+  await roll([small, leaver, creator])
+  await program.methods.spend().accounts({
+    global, pool, vault, request, executor: creator.wallet, executorMember: creator.member,
+    requesterMember: creator.member, recipientUsdc: creator.usdc, proposal: spend, spenderCycle: null,
+  }).signers([creator.signer]).rpc()
+  await deposit(small, 2)
+  await program.methods.leavePool().accounts({
+    global, pool, vault, member: leaver.member, user: leaver.wallet, userUsdc: leaver.usdc, prevMember: null,
+  }).signers([leaver.signer]).rpc()
+  await roll([small, leaver, creator])
+  assert.deepEqual((await program.account.member.fetch(leaver.member)).status, { exited: {} })
+  await program.methods.executeClosePool().accounts({ caller: payer.publicKey, global, pool, proposal: close, vault }).rpc()
+  assert.equal(await balance(vault), 37_000_000n)
+
+  if (mode === 'prepare-legacy') {
+    await claim(pool, vault, small)
+    assert.equal(await balance(vault), 35_000_000n)
+    await writeFile(legacyFixturePath, JSON.stringify({
+      pool: pool.toBase58(),
+      signers: signers.map(signer => Array.from(signer.secretKey)),
+    }), { mode: 0o600 })
+    return
+  }
+
+  await assert.rejects(() => tally(pool, vault, [creator]), /IncompleteMemberList/)
+  await tally(pool, vault, [small])
+  await assert.rejects(() => claim(pool, vault, leaver), /ClosureClaimsNotTallied/)
+  await assert.rejects(() => tally(pool, vault, [small]), /IncompleteMemberList/)
+  await prepare(pool, vault, small, creator)
+
+  // Conferred principal is 50, 20, and 10. The approved spend attributes
+  // 15 to each, leaving positive weights of 35 and 5 against a junior balance of 35.
+  const claims = [[creator, 30_625_000n], [leaver, 4_375_000n], [small, 2_000_000n]]
+  for (const index of order) {
+    const [member, expected] = claims[index]
+    const before = await balance(member.usdc)
+    await claim(pool, vault, member)
+    assert.equal(await balance(member.usdc) - before, expected)
+  }
+  assert.equal(await balance(vault), 0n)
+  await assert.rejects(() => claim(pool, vault, leaver), /ClosureRefundAlreadyClaimed/)
+}
+
+if (mode === 'verify-migration') {
+  const legacy = await load(legacyFixturePath)
+  const pool = new PublicKey(legacy.pool)
+  const vault = getAssociatedTokenAddressSync(mint, pool, true)
+  const [creator, leaver, small] = membersForPool(pool, legacy.signers.map(key => Keypair.fromSecretKey(Uint8Array.from(key))))
+  await assert.rejects(() => tally(pool, vault, [small, creator]), /ClosureClaimsMigrationRequired/)
+  const loader = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111')
+  const [programData] = PublicKey.findProgramAddressSync([program.programId.toBuffer()], loader)
+  const migrate = authority => program.methods.migrateClosureClaims(units(5)).accounts({
+    pool, programData, upgradeAuthority: authority.publicKey,
+  }).signers([authority]).rpc()
+  await assert.rejects(() => migrate(leaver.signer), /Unauthorized/)
+  await migrate(payer)
+  await assert.rejects(() => migrate(payer), /ClosureClaimsAlreadyInitialized/)
+  await prepare(pool, vault, small, creator)
+  await assert.rejects(() => claim(pool, vault, small), /ClosureRefundAlreadyClaimed/)
+  for (const [member, expected] of [[leaver, 4_375_000n], [creator, 30_625_000n]]) {
+    const before = await balance(member.usdc)
+    await claim(pool, vault, member)
+    assert.equal(await balance(member.usdc) - before, expected)
+  }
+  assert.equal(await balance(vault), 0n)
+  console.log('Localnet upgrade preserved the completed senior refund and paid the remaining active and exited claims.')
+} else {
+  const signers = [Keypair.generate(), Keypair.generate(), Keypair.generate()]
+  for (const signer of signers) {
+    const { address } = await getOrCreateAssociatedTokenAccount(connection, payer, mint, signer.publicKey)
+    await mintTo(connection, payer, mint, address, payer, 200_000_000n)
+  }
+  await provider.sendAndConfirm(new Transaction().add(...signers.map(({ publicKey }) =>
+    SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: publicKey, lamports: 100_000_000 }),
+  )))
+  await verifyRefundOrder([0, 2, 1], signers)
+  if (mode !== 'prepare-legacy') {
+    await verifyRefundOrder([1, 2, 0], signers)
+    console.log('Localnet closure SPL transfers matched in both claim orders, including the exited claim and senior-only refund.')
+  }
+}
