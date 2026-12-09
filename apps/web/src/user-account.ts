@@ -38,9 +38,10 @@ export function requireAccountWallet(network: string, endpoint: string, walletMo
   return new PublicKey(wallet)
 }
 
-export type Credential = { userId: string; credentialId: string; privateKey: JsonWebKey }
-export type EncryptedCredential = { version: 1; salt: string; iv: string; ciphertext: string }
-export type Authenticator = { privateKey: CryptoKey; publicKey: Bytes; credentialId: Bytes; registration: Bytes; userId: Bytes }
+export type Credential = { userId: string; credentialId: string; privateKey: JsonWebKey; creationNonce?: string }
+type SealedCredential = { version: 1; salt: string; iv: string; ciphertext: string }
+export type EncryptedCredential = SealedCredential & { legacy?: SealedCredential }
+export type Authenticator = { privateKey: CryptoKey; publicKey: Bytes; credentialId: Bytes; registration: Bytes; userId: Bytes; creationNonce?: Bytes }
 export function credentialStorageKey(genesis: string, wallet: PublicKey): string {
   return `comfi:user-account:v1:${USER_ACCOUNT_PROGRAM.toBase58()}:${genesis}:${wallet.toBase58()}`
 }
@@ -58,12 +59,16 @@ export async function sealCredential(credential: Credential, passcode: string, c
   const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: encoder.encode(context) }, key, encoder.encode(JSON.stringify(credential)))
   return { version: 1, salt: hex(salt), iv: hex(iv), ciphertext: hex(new Uint8Array(ciphertext)) }
 }
-export function parseCredentialRecord(raw: string): EncryptedCredential {
-  const record = JSON.parse(raw) as EncryptedCredential
+function validateSealedCredential(record: SealedCredential) {
   if (record?.version !== 1) throw new Error('Unsupported account credential. The saved credential has been preserved.')
   unhex(record.salt, 16); unhex(record.iv, 12)
   const ciphertext = unhex(record.ciphertext)
   if (ciphertext.length < 16 || ciphertext.length > 4096) throw new Error('Invalid encrypted account credential.')
+}
+export function parseCredentialRecord(raw: string): EncryptedCredential {
+  const record = JSON.parse(raw) as EncryptedCredential
+  validateSealedCredential(record)
+  if (record.legacy !== undefined) validateSealedCredential(record.legacy)
   return record
 }
 export function parseCredentialBackup(raw: string, context: string): EncryptedCredential {
@@ -83,12 +88,13 @@ export async function openCredential(record: EncryptedCredential, passcode: stri
   }
   const credential = JSON.parse(new TextDecoder().decode(plaintext)) as Credential
   unhex(credential.userId, 32); unhex(credential.credentialId, 32)
+  if (credential.creationNonce !== undefined) unhex(credential.creationNonce, 32)
   if (!credential.privateKey?.d || credential.privateKey.crv !== 'P-256' || credential.privateKey.kty !== 'EC') throw new Error('Invalid saved authenticator key.')
   return credential
 }
-export async function newCredential(): Promise<Credential> {
+export async function newCredential(wallet: PublicKey): Promise<Credential> {
   const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
-  return { userId: hex(random(32)), credentialId: hex(random(32)), privateKey: await crypto.subtle.exportKey('jwk', pair.privateKey) }
+  return bindCreationCredential({ userId: hex(random(32)), credentialId: hex(random(32)), privateKey: await crypto.subtle.exportKey('jwk', pair.privateKey) }, wallet)
 }
 export async function authenticator(credential: Credential): Promise<Authenticator> {
   const privateKey = await crypto.subtle.importKey('jwk', credential.privateKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign'])
@@ -98,8 +104,20 @@ export async function authenticator(credential: Credential): Promise<Authenticat
   const publicKey = concat(bytes([2 | (y[31] & 1)]), x)
   const cose = concat(bytes([0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 0x20]), x, bytes([0x22, 0x58, 0x20]), y)
   const registration = concat(await sha256(encoder.encode('localhost')), bytes([0x45]), new Uint8Array(20), bytes([0, 32]), credentialId, cose)
-  return { privateKey, publicKey, credentialId, registration, userId: unhex(credential.userId, 32) }
+  const creationNonce = credential.creationNonce === undefined ? undefined : unhex(credential.creationNonce, 32)
+  return { privateKey, publicKey, credentialId, registration, userId: unhex(credential.userId, 32), creationNonce }
 }
+const bootstrapUserId = (wallet: PublicKey, nonce: Bytes, registration: Bytes) =>
+  sha256(concat(encoder.encode('comfi:user-account:id:v2\0'), wallet.toBytes(), nonce, registration))
+
+export async function bindCreationCredential(credential: Credential, wallet: PublicKey): Promise<Credential> {
+  if (credential.creationNonce !== undefined) throw new Error('The saved credential already has a bound creation ID.')
+  const auth = await authenticator(credential)
+  // Reuse the previous ID as a nonce so recovery from a pre-upgrade backup finds the same address.
+  const userId = await bootstrapUserId(wallet, auth.userId, auth.registration)
+  return { ...credential, userId: hex(userId), creationNonce: credential.userId }
+}
+
 export async function accountAddresses(auth: Authenticator, wallet: PublicKey) {
   const credentialHash = await sha256(auth.credentialId)
   const [user] = PublicKey.findProgramAddressSync([encoder.encode('user'), auth.userId], USER_ACCOUNT_PROGRAM)
@@ -122,8 +140,8 @@ export async function assertion(auth: Authenticator, challenge: Bytes) {
   ;[16, 65535, 80, 65535, 113, message.length, 65535].forEach((value, index) => view.setUint16(2 + index * 2, value, true))
   return { json, data, proof: new TransactionInstruction({ programId: R1_PROGRAM, keys: [], data: Buffer.from(concat(header, signature, auth.publicKey, message)) }) }
 }
-async function domain(action: string): Promise<Bytes> {
-  return concat(encoder.encode(`comfi:user-account:${action}:v1\0`), USER_ACCOUNT_PROGRAM.toBytes(), await sha256(encoder.encode('comfi:standalone:localnet:v1')))
+async function domain(action: 'create:v2' | 'update-profile:v1'): Promise<Bytes> {
+  return concat(encoder.encode(`comfi:user-account:${action}\0`), USER_ACCOUNT_PROGRAM.toBytes(), await sha256(encoder.encode('comfi:standalone:localnet:v1')))
 }
 const vector = (value: Bytes): Bytes => {
   const length = new Uint8Array(4); new DataView(length.buffer).setUint32(0, value.length, true)
@@ -131,8 +149,11 @@ const vector = (value: Bytes): Bytes => {
 }
 const discriminator = async (name: string): Promise<Bytes> => (await sha256(encoder.encode(`global:${name}`))).slice(0, 8)
 export async function creationTransaction(auth: Authenticator, wallet: PublicKey, expiresAt: bigint): Promise<Transaction> {
+  const nonce = auth.creationNonce
+  if (!nonce) throw new Error('Recover the saved credential before creating a UserAccount.')
+  if (!equal(auth.userId, await bootstrapUserId(wallet, nonce, auth.registration))) throw new Error('Creation wallet or authenticator does not match the saved UserAccount ID.')
   const { user, walletLink, passkey, credentialHash } = await accountAddresses(auth, wallet)
-  const payload = concat(await domain('create'), user.toBytes(), wallet.toBytes(), wallet.toBytes(), auth.userId, auth.publicKey, credentialHash,
+  const payload = concat(await domain('create:v2'), user.toBytes(), wallet.toBytes(), wallet.toBytes(), nonce, auth.publicKey, credentialHash,
     await sha256(encoder.encode('localhost')), await sha256(encoder.encode('http://localhost:5173')), bytes([1, 0]), new Uint8Array(16), u64(expiresAt))
   const registrationClient = await clientData('webauthn.create', await sha256(payload))
   const challenge = await sha256(concat(encoder.encode('comfi:user-account:possession:v1\0'), payload, await sha256(auth.registration), await sha256(registrationClient)))
@@ -143,7 +164,7 @@ export async function creationTransaction(auth: Authenticator, wallet: PublicKey
       { pubkey: user, isSigner: false, isWritable: true }, { pubkey: walletLink, isSigner: false, isWritable: true },
       { pubkey: passkey, isSigner: false, isWritable: true }, { pubkey: SYSVAR_INSTRUCTIONS_PUBKEY, isSigner: false, isWritable: false },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
-    ], data: Buffer.from(concat(await discriminator('create_user'), auth.userId, u64(expiresAt), credentialHash, auth.registration, signed.data, vector(signed.json))),
+    ], data: Buffer.from(concat(await discriminator('create_user'), nonce, u64(expiresAt), credentialHash, auth.registration, signed.data, vector(signed.json))),
   }))
 }
 export type AccountState = { address: string; nextSequence: bigint; authorityRevision: bigint; profileReference: string }
@@ -151,7 +172,7 @@ export async function profileTransaction(auth: Authenticator, wallet: PublicKey,
   if (reference.length !== 32) throw new Error('Profile reference must be 32 bytes.')
   const { user, walletLink, passkey, credentialHash } = await accountAddresses(auth, wallet)
   if (state.address !== user.toBase58()) throw new Error('UserAccount does not match the unlocked credential.')
-  const payload = concat(await domain('update-profile'), user.toBytes(), wallet.toBytes(), credentialHash, reference,
+  const payload = concat(await domain('update-profile:v1'), user.toBytes(), wallet.toBytes(), credentialHash, reference,
     u64(state.authorityRevision), u64(state.nextSequence), u64(expiresAt))
   const signed = await assertion(auth, await sha256(payload))
   return new Transaction().add(signed.proof, new TransactionInstruction({ programId: USER_ACCOUNT_PROGRAM,
@@ -162,19 +183,30 @@ export async function profileTransaction(auth: Authenticator, wallet: PublicKey,
   }))
 }
 export async function fetchUserAccount(connection: Connection, auth: Authenticator, wallet: PublicKey): Promise<AccountState | null> {
+  const account = await lookupUserAccount(connection, auth, wallet)
+  if (account === 'link-mismatch') throw new Error('Base wallet or authenticator does not match the active account links.')
+  return account
+}
+
+export async function lookupUserAccount(connection: Connection, auth: Authenticator, wallet: PublicKey): Promise<AccountState | 'link-mismatch' | null> {
   const { user, walletLink, passkey, credentialHash } = await accountAddresses(auth, wallet)
-  const [account, link, key] = await connection.getMultipleAccountsInfo([user, walletLink, passkey], 'confirmed')
+  const accounts = await connection.getMultipleAccountsInfo([user, walletLink, passkey], 'confirmed')
+  // Anchor init can allocate a prefunded, empty system account.
+  const [account, link, key] = accounts.map(value => value?.owner.equals(SystemProgram.programId) && !value.executable && value.data.length === 0 ? null : value)
   if (!account && !link && !key) return null
-  if (!account || !link || !key || ![account, link, key].every(value => value.owner.equals(USER_ACCOUNT_PROGRAM))) throw new Error('UserAccount or credential links are missing or have an invalid owner.')
+  if (!account || [account, link, key].some(value => value && !value.owner.equals(USER_ACCOUNT_PROGRAM))) throw new Error('UserAccount or credential links are missing or have an invalid owner.')
   const accountTag = (await sha256(encoder.encode('account:UserAccount'))).subarray(0, 8)
   if (account.data.length !== 102 || !equal(account.data.subarray(0, 8), accountTag) || account.data[8] !== 1 ||
     !equal(account.data.subarray(9, 41), auth.userId)) throw new Error('Unsupported UserAccount layout.')
   const walletTag = (await sha256(encoder.encode('account:WalletLink'))).subarray(0, 8)
   const passkeyTag = (await sha256(encoder.encode('account:PasskeyLink'))).subarray(0, 8)
-  if (link.data.length !== 74 || !equal(link.data.subarray(0, 8), walletTag) || !equal(link.data.subarray(8, 40), user.toBytes()) ||
-    !equal(link.data.subarray(40, 72), wallet.toBytes()) || link.data[72] !== 1 || key.data.length !== 107 ||
+  if (link && (link.data.length !== 74 || !equal(link.data.subarray(0, 8), walletTag) || !equal(link.data.subarray(8, 40), user.toBytes()) ||
+    !equal(link.data.subarray(40, 72), wallet.toBytes()))) throw new Error('Invalid UserAccount wallet link.')
+  if (key && (key.data.length !== 107 ||
     !equal(key.data.subarray(0, 8), passkeyTag) || !equal(key.data.subarray(8, 40), user.toBytes()) ||
-    !equal(key.data.subarray(40, 72), credentialHash) || !equal(key.data.subarray(72, 105), auth.publicKey) || key.data[105] !== 1) throw new Error('Base wallet or authenticator does not match the active account links.')
+    !equal(key.data.subarray(40, 72), credentialHash))) throw new Error('Invalid UserAccount authenticator link.')
+  if ((link && link.data[72] !== 1) || (key && key.data[105] !== 1)) throw new Error('Base wallet or authenticator does not match the active account links.')
+  if (!link || !key || !equal(key.data.subarray(72, 105), auth.publicKey)) return 'link-mismatch'
   return { address: user.toBase58(), nextSequence: new DataView(bytes(account.data).buffer).getBigUint64(61, true), authorityRevision: new DataView(bytes(account.data).buffer).getBigUint64(45, true), profileReference: hex(account.data.subarray(69, 101)) }
 }
 export async function accountChainContext(connection: Connection, wallet: PublicKey): Promise<string> {

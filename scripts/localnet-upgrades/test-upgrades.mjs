@@ -130,7 +130,7 @@ const deposit = () => comfi.methods.deposit(number(1_000_000)).accounts({
   memberWallet: creator, global, pool, member, sourceUsdc: source.address, vault,
 }).rpc();
 
-const auth = await authenticator(await newCredential());
+const auth = await authenticator(await newCredential(creator));
 const { user, walletLink, passkey } = await accountAddresses(auth, creator);
 await send(await creationTransaction(auth, creator, await approvalExpiry(connection)));
 let profile = await fetchUserAccount(connection, auth, creator);
@@ -205,7 +205,7 @@ await probe(comfi.programId, pool, 42n);
 await probe(userProgram, user, 42n);
 
 const newPool = await createPool(1);
-const newAuth = await authenticator(await newCredential());
+const newAuth = await authenticator(await newCredential(creator));
 const newAddresses = await accountAddresses(newAuth, creator);
 await send(await creationTransaction(newAuth, creator, await approvalExpiry(connection)));
 await probe(comfi.programId, newPool.pool, 42n);

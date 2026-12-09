@@ -49,7 +49,6 @@ The Vite development middleware accepts unauthenticated JSON requests to its act
 | ID | Severity | Impact |
 | --- | --- | --- |
 | [COMFI-AUD-10](#comfi-aud-10--sponsor-quotes-cannot-currently-be-consumed-by-the-program) | Medium | Sponsor service has no working on-chain quote format/signing adapter. |
-| [UA-AUD-01](#ua-aud-01--bootstrap-identifiers-are-not-bound-to-their-intended-initial-authority) | Medium, localnet | A disclosed creation ID can be reserved by another authenticator/wallet. |
 
 ### COMFI-AUD-10 — Sponsor quotes cannot currently be consumed by the program
 
@@ -61,16 +60,12 @@ Separately, the advertised `actionDigest` and program binding are absent from th
 
 **Required fix/check:** Define a shared, versioned signing payload with action-argument/domain binding, canonical binary encoding, Ed25519 signing, explicit ID/expiry conversion, and transaction construction. Test one API-issued quote through the real instruction, plus altered arguments, wrong authority/program, expiry, and replay rejection. Keep enrollment/capacity quotes documented as unsupported until corresponding program instructions exist.
 
+## Resolved findings
+
 ### UA-AUD-01 — Bootstrap identifiers are not bound to their intended initial authority
 
-**Locations:** [`CreateUser`](programs/user-account/src/lib.rs#L199), [`creation_payload`](programs/user-account/src/lib.rs#L293), [persist-before-submit/retry](apps/web/src/UserAccountPanel.tsx#L49), [`fetchUserAccount`](apps/web/src/user-account.ts#L164).
-
-The UserAccount PDA is derived only from a caller-selected `user_id`. The wallet and authenticator must authorize the contents of their own request, but there is no ownership proof for the identifier itself. A different wallet/authenticator can submit an independently valid bootstrap using the same disclosed ID before the intended creation is included.
-
-**Impact/conditions:** This is a targeted denial of signup/recovery once a pending creation ID becomes observable (for example to the submitting RPC or transaction processor). It is **not** a takeover of an already-created identity or a claim of a production passkey exploit; current account operations are test-build-only. Random 256-bit IDs prevent blind guessing, but do not prevent this disclosed-ID race.
-
-**Required fix/check:** Bind initial identifier allocation to an authenticated immutable creation authority/commitment while keeping later wallet rotations independent of that immutable seed. Provide an explicit, safe conflict recovery path that preserves existing encrypted material. Test two independently signed requests for the same disclosed ID and verify the intended authority cannot be displaced by transaction ordering.
+The previous localnet bootstrap used a caller-selected identifier, so another valid creation could reserve the address associated with that ID. The program now derives the creation ID from the signing wallet, registered authenticator data, and a nonce. The browser can recover a pending legacy credential at the bound address using the original key and credential ID, while retaining the original encrypted record. The localnet regression confirms that independently signed requests sharing a nonce initialize distinct accounts. [UserAccount bootstrap and recovery](programs/user-account/README.md#accounts-and-initial-policy).
 
 ## Verification
 
-The new findings are based on source tracing against the checked-out code, the locked Anchor implementation, and the upstream SPL ATA processor. Existing suites passed with `npm test`, `npm run typecheck`, and `cargo test --locked` (150 Rust tests) at `763b5e9`. The new scenarios have no transaction-level verification in this review. No deployment or live-cluster state was checked.
+The December 1 findings are based on source tracing against the checked-out code, the locked Anchor implementation, and the upstream SPL ATA processor. Existing suites passed with `npm test`, `npm run typecheck`, and `cargo test --locked` (150 Rust tests) at `763b5e9`. That review did not verify the new findings at the transaction level or inspect live-cluster state.

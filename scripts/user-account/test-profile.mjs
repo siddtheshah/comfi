@@ -58,7 +58,7 @@ async function send(transaction, signers = [wallet]) {
   assert(transaction.serialize().length <= 1232, 'Account transaction exceeds packet budget');
   return confirm(await connection.sendRawTransaction(transaction.serialize(), { preflightCommitment: 'confirmed' }), latest);
 }
-const credential = await newCredential();
+const credential = await newCredential(wallet.publicKey);
 const encrypted = await sealCredential(credential, 'test browser passcode', 'profile-workflow');
 await assert.rejects(() => openCredential(encrypted, 'incorrect passcode', 'profile-workflow'), /Incorrect passcode/);
 const auth = await authenticator(await openCredential(encrypted, 'test browser passcode', 'profile-workflow'));
@@ -83,7 +83,7 @@ await reject('expired approval', await profileTransaction(auth, wallet.publicKey
 await reject('wrong sequence', await profileTransaction(auth, wallet.publicKey, { ...before, nextSequence: 0n }, reference, approvalTime), /InvalidSequence/);
 const damaged = await update(); damaged.instructions[0].data[16] ^= 1;
 await reject('invalid P-256 signature', damaged, /custom program error|signature|Signature|Verification|verify/);
-const other = await authenticator({ ...await newCredential(), userId: credential.userId, credentialId: credential.credentialId });
+const other = await authenticator({ ...await newCredential(wallet.publicKey), userId: credential.userId, credentialId: credential.credentialId });
 await reject('unrelated authenticator', await profileTransaction(other, wallet.publicKey, before, reference, approvalTime), /InvalidPasskeyProof/);
 const differentWallet = Keypair.generate();
 const wrongWallet = await update(); wrongWallet.instructions[1].keys[0].pubkey = differentWallet.publicKey;

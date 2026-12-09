@@ -46,7 +46,7 @@ const mock = createPasskeyMock();
 const slot = await connection.getSlot();
 const chainTime = await connection.getBlockTime(slot);
 assert.notEqual(chainTime, null, 'Localnet block time unavailable');
-const input = { userId: randomBytes(32), wallet: wallet.publicKey, payer: payer.publicKey, mock, expiresAt: chainTime + 240 };
+const input = { nonce: randomBytes(32), wallet: wallet.publicKey, payer: payer.publicKey, mock, expiresAt: chainTime + 240 };
 const prepared = prepareCreation(input);
 const checks = [];
 let transactionSequence = 0;
@@ -61,7 +61,7 @@ async function send(candidate = prepared, proofKey = mock.publicKey, signers = [
   const latest = await connection.getLatestBlockhash('confirmed');
   tx.recentBlockhash = latest.blockhash;
   tx.sign(...signers);
-  if (signers.some((signer) => signer.publicKey.equals(wallet.publicKey))) {
+  if (signers.some((signer) => signer.publicKey.equals(targetWallet))) {
     assert(tx.serialize().length <= 1232, 'Bootstrap exceeds Solana packet budget');
   }
   lastTransactionBytes = tx.serialize().length;
@@ -80,14 +80,14 @@ async function send(candidate = prepared, proofKey = mock.publicKey, signers = [
   }
   throw new Error(`Transaction confirmation timed out: ${signature}`);
 }
-async function unchanged() {
-  const state = await connection.getMultipleAccountsInfo([prepared.user, prepared.walletLink, prepared.passkey]);
+async function unchanged(candidate = prepared) {
+  const state = await connection.getMultipleAccountsInfo([candidate.user, candidate.walletLink, candidate.passkey]);
   assert.deepEqual(state, [null, null, null], 'Rejected creation must not initialize any account');
 }
 async function rejectCreation(name, candidate, pattern, ...rest) {
   if (allowDevnet) await new Promise((resolve) => setTimeout(resolve, 750));
   await assert.rejects(() => send(candidate, ...rest), pattern);
-  await unchanged();
+  await unchanged(candidate);
   checks.push(name);
   console.log(`Rejected as expected: ${name}`);
 }
@@ -114,9 +114,10 @@ if (options.get('negative-tests')) {
   const wrongRp = [...prepared.args.assertionAuthenticatorData]; wrongRp[0] ^= 1;
   await rejectCreation('wrong RP ID', withArgs({ assertionAuthenticatorData: wrongRp }), /InvalidRpId/);
   const registration = [...prepared.args.registrationAuthenticatorData]; registration[89] = 3;
-  await rejectCreation('unsupported registration algorithm', withArgs({ registrationAuthenticatorData: registration }), /InvalidRegistration/);
+  const withRegistration = (data) => prepareCreation({ ...input, mock: { ...mock, registrationAuthenticatorData: Buffer.from(data) } });
+  await rejectCreation('unsupported registration algorithm', withRegistration(registration), /InvalidRegistration/);
   const malformedPoint = [...prepared.args.registrationAuthenticatorData]; malformedPoint.fill(0, 97, 129); malformedPoint.fill(0, 132, 164);
-  await rejectCreation('invalid registration curve point', withArgs({ registrationAuthenticatorData: malformedPoint }), /InvalidRegistration/);
+  await rejectCreation('invalid registration curve point', withRegistration(malformedPoint), /InvalidRegistration/);
   for (const [name, change] of [
     ['wrong origin', { origin: 'https://evil.example' }], ['wrong challenge', { challenge: Buffer.alloc(32).toString('base64url') }],
     ['wrong WebAuthn type', { type: 'webauthn.create' }], ['cross-origin assertion', { crossOrigin: true }],
@@ -133,6 +134,17 @@ if (options.get('negative-tests')) {
   await rejectCreation('unrelated valid signature', { ...prepared, assertion: otherProof }, /InvalidPasskeyProof/, otherMock.publicKey);
   const damaged = Buffer.from(prepared.assertion.signature); damaged[0] ^= 1;
   await rejectCreation('invalid cryptographic signature', { ...prepared, assertion: { ...prepared.assertion, signature: damaged } }, /custom program error: 0x2|precompile|signature|Signature|Verification|verify/);
+
+  // Submit a second, independently signed creation with the same nonce first.
+  // Both requests must initialize only their own authority-bound accounts.
+  const independent = prepareCreation({ ...input, wallet: otherWallet.publicKey, mock: otherMock });
+  assert(!independent.user.equals(prepared.user));
+  await send(independent, otherMock.publicKey, [payer, otherWallet], true, otherWallet.publicKey);
+  const independentLink = await program.account.walletLink.fetch(independent.walletLink);
+  assert(independentLink.user.equals(independent.user) && independentLink.wallet.equals(otherWallet.publicKey));
+  const independentPasskey = await program.account.passkeyLink.fetch(independent.passkey);
+  assert.deepEqual(Buffer.from(independentPasskey.publicKey), otherMock.publicKey);
+  await unchanged();
 }
 
 const signature = await send();
@@ -144,7 +156,7 @@ const user = await program.account.userAccount.fetch(prepared.user);
 const link = await program.account.walletLink.fetch(prepared.walletLink);
 const passkey = await program.account.passkeyLink.fetch(prepared.passkey);
 assert.equal(user.version, 1);
-assert.deepEqual(Buffer.from(user.userId), input.userId);
+assert.deepEqual(Buffer.from(user.userId), prepared.userId);
 assert.equal(user.walletCount, 1);
 assert.equal(user.passkeyCount, 1);
 assert.equal(user.authorityRevision.toString(), '0');

@@ -3,8 +3,8 @@ import { useEffect, useRef, useState } from 'react'
 import { Connection } from '@solana/web3.js'
 import { useWallet } from './wallet'
 import {
-  accountAddresses, accountChainContext, approvalExpiry, authenticator, creationTransaction,
-  fetchUserAccount, hex, newCredential, openCredential, parseCredentialBackup, parseCredentialRecord, profileTransaction,
+  accountAddresses, accountChainContext, approvalExpiry, authenticator, bindCreationCredential, creationTransaction,
+  fetchUserAccount, hex, lookupUserAccount, newCredential, openCredential, parseCredentialBackup, parseCredentialRecord, profileTransaction,
   requireAccountWallet, sealCredential, sha256, type AccountState,
 } from './user-account'
 
@@ -16,6 +16,7 @@ export function UserAccountPanel() {
   const [storageKey, setStorageKey] = useState<string>()
   const [saved, setSaved] = useState(false)
   const [account, setAccount] = useState<AccountState | null>(null)
+  const [canRecover, setCanRecover] = useState(false)
   const [busy, setBusy] = useState(false)
   const [checking, setChecking] = useState(true)
   const [error, setError] = useState('')
@@ -52,7 +53,7 @@ export function UserAccountPanel() {
     setNotice('Logged out of UserAccount.')
   }
 
-  const run = async (action: 'load' | 'create' | 'update') => {
+  const run = async (action: 'load' | 'create' | 'recover' | 'update') => {
     if (operation.current) return
     operation.current = true
     setBusy(true); setError(''); setNotice(''); setSignature('')
@@ -64,34 +65,50 @@ export function UserAccountPanel() {
       if (!saved && suppliedPasscode !== confirmation) throw new Error('Passcodes do not match.')
       const raw = localStorage.getItem(storageKey)
       if (!raw && action !== 'create') throw new Error('Create a UserAccount first.')
-      const credential = raw
-        ? await openCredential(parseCredentialRecord(raw), suppliedPasscode, storageKey)
-        : await newCredential()
-      if (!raw) {
+      const record = raw === null ? undefined : parseCredentialRecord(raw)
+      let credential = record ? await openCredential(record, suppliedPasscode, storageKey) : await newCredential(base)
+      let auth = await authenticator(credential)
+      const lookup = auth.creationNonce ? await fetchUserAccount(connection, auth, base) : await lookupUserAccount(connection, auth, base)
+      const oldIdConflict = lookup === 'link-mismatch'
+      let current = oldIdConflict ? null : lookup
+      if (!alive.current) throw new Error('Wallet or network changed. Retry with the selected base wallet.')
+      const legacy = !auth.creationNonce && !current ? record : undefined
+      if (legacy && action !== 'recover') {
+        setCanRecover(true)
+        setAccount(null)
+        setNotice(oldIdConflict
+          ? 'The old UserAccount ID is occupied and its links do not match the saved credential. Enter your passcode and choose Recover with saved key to create a bound address.'
+          : 'This credential uses the old creation format. Enter your passcode and choose Recover with saved key to use a bound address.')
+        return
+      }
+      if (legacy) {
+        credential = await bindCreationCredential(credential, base)
+        auth = await authenticator(credential)
+        current = await fetchUserAccount(connection, auth, base)
+      }
+      if (!record || legacy) {
+        // Save before signing so uncertain submissions can be retried at the same address.
         const encrypted = await sealCredential(credential, suppliedPasscode, storageKey)
         if (!alive.current) throw new Error('Wallet or network changed. Retry with the selected base wallet.')
-        // Persist before signing so a rejected or uncertain transaction can be retried
-        // with the SAME identity and authenticator, instead of orphaning an account.
-        if (localStorage.getItem(storageKey)) throw new Error('An account credential was created in another tab. Reopen User account.')
-        localStorage.setItem(storageKey, JSON.stringify(encrypted))
+        if (localStorage.getItem(storageKey) !== raw) throw new Error('The saved credential changed in another tab. Reopen User account.')
+        localStorage.setItem(storageKey, JSON.stringify(legacy ? { ...encrypted, legacy } : encrypted))
         setSaved(true)
       }
-      const auth = await authenticator(credential)
-      const current = await fetchUserAccount(connection, auth, base)
       if (!alive.current) throw new Error('Wallet or network changed. Retry with the selected base wallet.')
+      setCanRecover(false)
       setAccount(current)
       if (action === 'load') {
         setNotice(current ? 'Account loaded. Enter your passcode again to authorize a profile update.' : 'Credential saved; creation has not been confirmed. You can retry creation.')
         return
       }
-      if (action === 'create' && current) { setNotice('This UserAccount already exists. You can update its profile reference.'); return }
+      if (action !== 'update' && current) { setNotice('This UserAccount already exists. You can update its profile reference.'); return }
       if (action === 'update' && !current) throw new Error('Create the UserAccount before updating its profile.')
       if (action === 'update' && (!profile.trim() || new TextEncoder().encode(profile).length > 256)) throw new Error('Enter a profile label of 1–256 UTF-8 bytes.')
       const reference = action === 'update' ? await sha256(new TextEncoder().encode(profile)) : undefined
       const expires = await approvalExpiry(connection)
-      const transaction = action === 'create'
-        ? await creationTransaction(auth, base, expires)
-        : await profileTransaction(auth, base, current!, reference!, expires)
+      const transaction = action === 'update'
+        ? await profileTransaction(auth, base, current!, reference!, expires)
+        : await creationTransaction(auth, base, expires)
       if (!alive.current) throw new Error('Wallet or network changed. Retry with the selected base wallet.')
       setNotice('Approve the transaction with your base wallet…')
       const txSignature = await wallet.sendTransaction(transaction)
@@ -104,7 +121,7 @@ export function UserAccountPanel() {
       if (updated.address !== user.toBase58()) throw new Error('Confirmed account address does not match the saved credential.')
       if (alive.current) {
         setAccount(updated)
-        setNotice(action === 'create' ? 'UserAccount created and verified on localnet.' : 'Profile reference updated and verified on localnet.')
+        setNotice(action === 'update' ? 'Profile reference updated and verified on localnet.' : 'UserAccount created and verified on localnet.')
         setProfile('')
       }
     } catch (value) {
@@ -150,7 +167,7 @@ export function UserAccountPanel() {
         <h2>{account ? 'Update your profile' : saved ? 'Your saved account' : 'Create a UserAccount'}</h2>
         <p className="account-base">Base wallet: {wallet.publicKey ? <CopyAddress address={wallet.publicKey} label="base wallet address" /> : 'Disconnected'}</p>
         {wallet.walletMode === 'mock' && <button className="primary" onClick={() => wallet.setWalletMode('in-browser')}>Use ComFi base wallet</button>}
-        <form onSubmit={event => { event.preventDefault(); void run(account ? 'update' : 'create') }}>
+        <form onSubmit={event => { event.preventDefault(); void run(account ? 'update' : canRecover ? 'recover' : 'create') }}>
           {account && <label>Profile label
             <input value={profile} onChange={event => setProfile(event.target.value)} placeholder="e.g. My first ComFi profile" disabled={busy} required />
           </label>}
@@ -165,7 +182,7 @@ export function UserAccountPanel() {
           <p className="form-note">Use at least 8 characters. Your passcode encrypts a separate authenticator key in this browser and is required for every account transaction. Keep your passcode and encrypted backup; there is no passcode reset yet.</p>
           <div className="account-actions">
             <button className="primary" type="submit" disabled={busy || checking || !storageKey}>
-              {busy ? 'Working…' : account ? 'Send test update' : saved ? 'Create or recover account' : 'Create UserAccount'}
+              {busy ? 'Working…' : account ? 'Send test update' : canRecover ? 'Recover with saved key' : saved ? 'Create or recover account' : 'Create UserAccount'}
             </button>
             {saved && !account && <button className="ghost" type="button" onClick={() => void run('load')} disabled={busy || !storageKey || !passcode}>Load account</button>}
             {account && <button className="ghost" type="button" onClick={logout} disabled={busy}>Log out</button>}

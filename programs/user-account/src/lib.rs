@@ -1,7 +1,7 @@
 use anchor_lang::prelude::*;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use solana_instructions_sysvar::{load_current_index_checked, load_instruction_at_checked};
-use solana_sha256_hasher::hash;
+use solana_sha256_hasher::{hash, hashv};
 
 declare_id!("7FHwv2r8R8avPiqq7ZaAUx3XYozt36F1zFfoNMHZeJ57");
 
@@ -37,7 +37,7 @@ pub mod user_account {
             ctx.accounts.user.key(),
             ctx.accounts.wallet.key(),
             ctx.accounts.payer.key(),
-            &args.user_id,
+            &args.nonce,
             &key,
             &credential,
             args.expires_at,
@@ -67,7 +67,12 @@ pub mod user_account {
 
         let user = &mut ctx.accounts.user;
         user.version = 1;
-        user.user_id = args.user_id;
+        // Keep the creation commitment as the seed for every subsequent operation.
+        user.user_id = bootstrap_user_id(
+            ctx.accounts.wallet.key(),
+            &args.nonce,
+            &args.registration_authenticator_data,
+        );
         user.wallet_count = 1;
         user.passkey_count = 1;
         user.authority_revision = 0;
@@ -184,7 +189,7 @@ pub struct ProfileUpdated {
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
 pub struct CreateUserArgs {
-    pub user_id: [u8; 32],
+    pub nonce: [u8; 32],
     pub expires_at: i64,
     pub credential_hash: [u8; 32],
     // Fixed registration policy: attestation none, 32-byte credential ID,
@@ -201,7 +206,7 @@ pub struct CreateUser<'info> {
     pub payer: Signer<'info>,
     pub wallet: Signer<'info>,
     #[account(init, payer = payer, space = 8 + UserAccount::INIT_SPACE,
-        seeds = [b"user", args.user_id.as_ref()], bump)]
+        seeds = [b"user".as_slice(), &bootstrap_user_id(wallet.key(), &args.nonce, &args.registration_authenticator_data)], bump)]
     pub user: Account<'info, UserAccount>,
     #[account(init, payer = payer, space = 8 + WalletLink::INIT_SPACE,
         seeds = [b"wallet", user.key().as_ref(), wallet.key().as_ref()], bump)]
@@ -256,6 +261,20 @@ pub struct UserCreated {
     pub payer: Pubkey,
 }
 
+fn bootstrap_user_id(
+    wallet: Pubkey,
+    nonce: &[u8; 32],
+    registration: &[u8; REGISTRATION_SIZE],
+) -> [u8; 32] {
+    hashv(&[
+        b"comfi:user-account:id:v2\0",
+        wallet.as_ref(),
+        nonce,
+        registration,
+    ])
+    .to_bytes()
+}
+
 pub fn credential_hash(registration: &[u8; REGISTRATION_SIZE]) -> [u8; 32] {
     hash(&registration[55..87]).to_bytes()
 }
@@ -294,18 +313,18 @@ pub fn creation_payload(
     user: Pubkey,
     wallet: Pubkey,
     payer: Pubkey,
-    user_id: &[u8; 32],
+    nonce: &[u8; 32],
     key: &[u8; 33],
     credential: &[u8; 32],
     expires_at: i64,
 ) -> Vec<u8> {
-    let mut payload = b"comfi:user-account:create:v1\0".to_vec();
+    let mut payload = b"comfi:user-account:create:v2\0".to_vec();
     payload.extend_from_slice(ID.as_ref());
     payload.extend_from_slice(&hash(CLUSTER_DOMAIN).to_bytes());
     payload.extend_from_slice(user.as_ref());
     payload.extend_from_slice(wallet.as_ref());
     payload.extend_from_slice(payer.as_ref());
-    payload.extend_from_slice(user_id);
+    payload.extend_from_slice(nonce);
     payload.extend_from_slice(key);
     payload.extend_from_slice(credential);
     payload.extend_from_slice(&hash(RP_ID.as_bytes()).to_bytes());
@@ -468,10 +487,20 @@ mod tests {
     }
     #[test]
     fn canonical_payload_matches_javascript_vector() {
-        let (user, _) = Pubkey::find_program_address(&[b"user", &[5; 32]], &ID);
+        let wallet = Pubkey::new_from_array([3; 32]);
+        let user_id = bootstrap_user_id(wallet, &[5; 32], &[8; REGISTRATION_SIZE]);
+        assert_eq!(
+            user_id,
+            [
+                0xc7, 0x4f, 0x21, 0x2f, 0x2d, 0x4c, 0x8a, 0xe7, 0xa6, 0x2d, 0x3c, 0xd3, 0xd5, 0x70,
+                0x57, 0x54, 0xc3, 0xe6, 0x55, 0x47, 0x5a, 0xbc, 0x0d, 0x54, 0xf1, 0xc4, 0x0e, 0x2d,
+                0xd0, 0x9c, 0x09, 0x94,
+            ]
+        );
+        let (user, _) = Pubkey::find_program_address(&[b"user", &user_id], &ID);
         let payload = creation_payload(
             user,
-            Pubkey::new_from_array([3; 32]),
+            wallet,
             Pubkey::new_from_array([4; 32]),
             &[5; 32],
             &[6; 33],
@@ -481,9 +510,9 @@ mod tests {
         assert_eq!(
             hash(&payload).to_bytes(),
             [
-                0x8f, 0xab, 0x4f, 0xcf, 0x9f, 0xf8, 0x2d, 0xa0, 0x83, 0x1b, 0x6b, 0x25, 0x02, 0x08,
-                0xb8, 0x7f, 0x73, 0xe0, 0xce, 0x45, 0x01, 0x9c, 0x8d, 0x35, 0x44, 0x7f, 0x83, 0x09,
-                0x15, 0x55, 0xd5, 0x8b
+                0x8b, 0xee, 0x05, 0xf4, 0x76, 0xda, 0x11, 0x3b, 0xf5, 0x58, 0x34, 0x5c, 0xbd, 0x7d,
+                0x4e, 0xa8, 0xff, 0x65, 0xae, 0x45, 0xac, 0x69, 0xb6, 0x79, 0x87, 0xbd, 0x08, 0xd6,
+                0x3d, 0x65, 0xe0, 0x3f,
             ]
         );
     }

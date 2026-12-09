@@ -37,14 +37,25 @@ export function addresses(userId, wallet, credentialId) {
   return { user, walletLink, passkey };
 }
 
-export function creationPayload({ userId, wallet, payer, mock, expiresAt }) {
+export function bootstrapUserId({ nonce, wallet, mock }) {
+  if (!Buffer.isBuffer(nonce) || nonce.length !== 32) throw new Error('Creation nonce must be 32 bytes');
+  if (!Buffer.isBuffer(mock.registrationAuthenticatorData) || mock.registrationAuthenticatorData.length !== 164) {
+    throw new Error('Registration authenticator data must be 164 bytes');
+  }
+  return sha256(Buffer.concat([
+    Buffer.from('comfi:user-account:id:v2\0'), wallet.toBuffer(), nonce, mock.registrationAuthenticatorData,
+  ]));
+}
+
+export function creationPayload({ nonce, wallet, payer, mock, expiresAt }) {
   if (!Number.isSafeInteger(expiresAt) || expiresAt < 0) throw new Error('Expiry must be a nonnegative integer timestamp');
+  const userId = bootstrapUserId({ nonce, wallet, mock });
   const { user } = addresses(userId, wallet, mock.credentialId);
   const expiry = Buffer.alloc(8);
   expiry.writeBigInt64LE(BigInt(expiresAt));
   return Buffer.concat([
-    Buffer.from('comfi:user-account:create:v1\0'), PROGRAM_ID.toBuffer(), sha256(CLUSTER_DOMAIN),
-    user.toBuffer(), wallet.toBuffer(), payer.toBuffer(), userId, mock.publicKey, sha256(mock.credentialId),
+    Buffer.from('comfi:user-account:create:v2\0'), PROGRAM_ID.toBuffer(), sha256(CLUSTER_DOMAIN),
+    user.toBuffer(), wallet.toBuffer(), payer.toBuffer(), nonce, mock.publicKey, sha256(mock.credentialId),
     sha256(Buffer.from(RP_ID)), sha256(Buffer.from(ORIGIN)), Buffer.from([1, 0]), Buffer.alloc(16), expiry,
   ]);
 }
@@ -57,11 +68,13 @@ export function prepareCreation(input) {
     sha256(input.mock.registrationAuthenticatorData), sha256(registrationClientData),
   ]));
   const assertion = input.mock.assert(challenge);
+  const userId = bootstrapUserId(input);
   return {
-    ...addresses(input.userId, input.wallet, input.mock.credentialId),
+    ...addresses(userId, input.wallet, input.mock.credentialId),
+    userId,
     assertion,
     args: {
-      userId: [...input.userId], expiresAt: new BN(input.expiresAt), credentialHash: [...sha256(input.mock.credentialId)],
+      nonce: [...input.nonce], expiresAt: new BN(input.expiresAt), credentialHash: [...sha256(input.mock.credentialId)],
       registrationAuthenticatorData: [...input.mock.registrationAuthenticatorData],
       assertionAuthenticatorData: [...assertion.authenticatorData],
       clientDataJson: assertion.clientDataJson,

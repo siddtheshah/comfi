@@ -42,7 +42,7 @@ The payer must already hold local SOL. The workflow generates a disposable unfun
 | `WalletLink` | `wallet`, UserAccount, wallet public key | Active initial wallet, no primary role |
 | `PasskeyLink` | `passkey`, UserAccount, SHA-256(credential ID) | Active compressed P-256 public key |
 
-Links are separate fixed-size accounts; no unbounded credential arrays exist in the UserAccount. Reserved implementation limits are eight wallets and eight passkeys, for the later lifecycle slice. This version only creates one of each. A wallet may bootstrap multiple identities. Identical creation IDs resolve to the same identity regardless of wallet/passkey selection.
+Links are separate fixed-size accounts with reserved limits of eight wallets and eight passkeys. This version creates one of each. The program computes the creation ID as SHA-256 over `comfi:user-account:id:v2`, a zero byte, the signing wallet public key, a 32-byte nonce, and the canonical 164-byte registration authenticator data. Two creations that share a nonce but use different wallets or authenticator registrations derive separate addresses. The stored ID remains the PDA seed for later operations, including after future changes to wallet or passkey links. Previously created accounts still use their original stored IDs.
 
 ## Create and update from the browser
 
@@ -58,9 +58,11 @@ Open **User account** in the sidebar. Select **Use ComFi base wallet**, or conne
 
 Choose and confirm a browser passcode of 8–128 characters, then select **Create UserAccount**. The UI verifies the resulting account and both active links from confirmed chain state. Enter a profile label and your passcode, then select **Send test update**. This writes `SHA-256(UTF-8(label))` to the existing `profile_reference` field and increments `next_sequence`. The UI displays the account address, reference, sequence, and confirmed transaction signature. After reloading, choose the same base wallet and **Load account** with your passcode.
 
-The browser generates a random P-256 signing key and encrypts its private JWK, credential ID, and stable user ID with AES-256-GCM. A random 16-byte salt, random 12-byte IV, and PBKDF2-SHA-256 with 600,000 iterations protect the encrypted record. Authenticated associated data binds it to the program, localnet genesis hash, and exact base-wallet address. Only the encrypted record is saved to localStorage. The passcode is cleared after each action, and decrypted keys are scoped to the action. No passcode or authenticator private key is sent to the RPC or Vite server. The pre-existing in-browser base wallet's separate storage policy is unchanged.
+The browser generates a random P-256 signing key and encrypts its private JWK, credential ID, creation nonce, and stable user ID with AES-256-GCM. A random 16-byte salt, random 12-byte IV, and PBKDF2-SHA-256 with 600,000 iterations protect the encrypted record. Authenticated associated data binds it to the program, localnet genesis hash, and exact base-wallet address. Only the encrypted record is saved to localStorage. The passcode is cleared after each action, and decrypted keys are scoped to the action.
 
 The encrypted credential is saved **before** submission. A rejected transaction or uncertain confirmation retains it, so retrying uses the same identity. Existing chain state is checked before retrying creation. Corrupt credentials and wrong passcodes produce errors without replacement. Download the encrypted backup and keep the passcode. In a browser without a saved credential, use **Restore encrypted backup** with the same base wallet/localnet, then load it with its passcode. Restore validates the record and its context and never overwrites an existing credential. There is no passcode reset, credential rotation, or hardware recovery in this slice. A validator reset has a new genesis and therefore a separate account-storage namespace.
+
+For a saved credential in the old format, **Load account** first checks the original address and its links. If the old account is absent or belongs to a different credential, **Recover with saved key** derives a bound address using the saved authenticator and original ID as the nonce. The browser retains the original encrypted record inside the updated backup and saves the bound credential before requesting a wallet signature. Restoring a pre-recovery backup derives the same bound address and can load an account already recovered there.
 
 This authenticator uses the localnet fixture's exact P-256 proof format. Its WebAuthn-shaped data is software-generated: it does **not** establish a real WebAuthn ceremony, browser-origin verification, hardware possession, or device-level UV. It remains gated by the contract's `testing` feature and the UI's loopback/localnet restriction.
 
@@ -95,11 +97,11 @@ The runtime's native `Secp256r1SigVerify1111111111111111111111111` precompile ve
 
 All integers are little-endian, amounts/timestamps use explicit units, and all hashes are SHA-256. Concatenate these fields in order:
 
-1. UTF-8 `comfi:user-account:create:v1` followed by a zero byte.
+1. UTF-8 `comfi:user-account:create:v2` followed by a zero byte.
 2. Program public key (32 bytes).
 3. Hash of UTF-8 `comfi:standalone:localnet:v1` (32 bytes): an explicit test cluster domain.
 4. UserAccount, signing wallet, fee payer public keys (32 bytes each).
-5. Immutable user ID (32 bytes), compressed credential key (33 bytes), hash of credential ID (32 bytes).
+5. Creation nonce (32 bytes), compressed credential key (33 bytes), hash of credential ID (32 bytes).
 6. RP ID hash and origin hash (32 bytes each).
 7. Enrollment policy version (`u16`, 1), authority revision (`u64`, 0), bootstrap sequence (`u64`, 0), expiry (`i64`, Unix seconds).
 

@@ -3,9 +3,9 @@ import test from 'node:test';
 import { randomBytes } from 'node:crypto';
 import { Keypair, PublicKey } from '@solana/web3.js';
 import { createPasskeyMock, clientData, sha256 } from './passkey-mock.mjs';
-import { addresses, creationPayload, prepareCreation, passkeyInstruction, requireLocalnet, requireTestRpc, createInstruction } from './client.mjs';
+import { addresses, bootstrapUserId, creationPayload, prepareCreation, passkeyInstruction, requireLocalnet, requireTestRpc, createInstruction } from './client.mjs';
 
-const fixture = () => ({ userId: randomBytes(32), wallet: Keypair.generate().publicKey, payer: Keypair.generate().publicKey, mock: createPasskeyMock(), expiresAt: 1800000000 });
+const fixture = () => ({ nonce: randomBytes(32), wallet: Keypair.generate().publicKey, payer: Keypair.generate().publicKey, mock: createPasskeyMock(), expiresAt: 1800000000 });
 
 test('mock generates valid WebAuthn ES256 proof and rejects tampered bytes', () => {
   const mock = createPasskeyMock();
@@ -19,7 +19,7 @@ test('mock generates valid WebAuthn ES256 proof and rejects tampered bytes', () 
 test('canonical bootstrap binds wallet, sponsor, identity, key, credential and expiry', () => {
   const input = fixture();
   const original = creationPayload(input);
-  for (const change of [{ wallet: Keypair.generate().publicKey }, { payer: Keypair.generate().publicKey }, { userId: randomBytes(32) }, { mock: createPasskeyMock() }, { expiresAt: input.expiresAt + 1 }]) {
+  for (const change of [{ wallet: Keypair.generate().publicKey }, { payer: Keypair.generate().publicKey }, { nonce: randomBytes(32) }, { mock: createPasskeyMock() }, { expiresAt: input.expiresAt + 1 }]) {
     assert.notDeepEqual(creationPayload({ ...input, ...change }), original);
   }
   const prepared = prepareCreation(input);
@@ -29,9 +29,15 @@ test('canonical bootstrap binds wallet, sponsor, identity, key, credential and e
   assert.equal(instruction.data.readUInt16LE(4), 0xffff);
   assert.deepEqual(instruction.data.subarray(113), prepared.assertion.message);
 });
-test('stable identity survives wallet and credential selection', () => {
+test('creation binds the wallet and authenticator while stored IDs survive link changes', () => {
   const input = fixture();
-  assert(addresses(input.userId, input.wallet, input.mock.credentialId).user.equals(addresses(input.userId, Keypair.generate().publicKey, randomBytes(32)).user));
+  const nextWallet = Keypair.generate().publicKey;
+  const nextMock = createPasskeyMock();
+  const { user, userId } = prepareCreation(input);
+  assert(!user.equals(prepareCreation({ ...input, wallet: nextWallet }).user));
+  assert(!user.equals(prepareCreation({ ...input, mock: nextMock }).user));
+  assert(user.equals(prepareCreation({ ...input, payer: nextWallet }).user));
+  assert(user.equals(addresses(userId, nextWallet, nextMock.credentialId).user));
 });
 test('reject unsupported RPCs and malformed proof inputs explicitly', async () => {
   for (const url of ['https://api.devnet.solana.com', 'http://localhost.evil.com', 'http://user:secret@localhost:8899', 'file:///tmp/rpc']) {
@@ -48,6 +54,8 @@ test('reject unsupported RPCs and malformed proof inputs explicitly', async () =
   assert.throws(() => addresses(Buffer.alloc(31), fixture().wallet, Buffer.alloc(32)), /User ID must be 32 bytes/);
   assert.throws(() => addresses(Buffer.alloc(32), fixture().wallet, Buffer.alloc(31)), /Credential ID must be 32 bytes/);
   assert.throws(() => creationPayload({ ...fixture(), expiresAt: NaN }), /Expiry must/);
+  assert.throws(() => bootstrapUserId({ ...fixture(), nonce: Buffer.alloc(31) }), /Creation nonce must be 32 bytes/);
+  assert.throws(() => bootstrapUserId({ ...fixture(), mock: { registrationAuthenticatorData: Buffer.alloc(163) } }), /Registration authenticator data must be 164 bytes/);
   assert.throws(() => clientData('invalid', Buffer.alloc(32)), /Unsupported WebAuthn type/);
   assert.throws(() => clientData('webauthn.get', Buffer.alloc(0)), /Challenge must/);
   assert.throws(() => passkeyInstruction(Buffer.alloc(33), {}), /compressed P-256/);
@@ -57,6 +65,7 @@ test('reject unsupported RPCs and malformed proof inputs explicitly', async () =
 });
 
 test('canonical payload matches Rust vector', () => {
-  const input = { userId: Buffer.alloc(32, 5), wallet: new PublicKey(Buffer.alloc(32, 3)), payer: new PublicKey(Buffer.alloc(32, 4)), mock: { credentialId: Buffer.alloc(32, 7), publicKey: Buffer.alloc(33, 6) }, expiresAt: 1800000000 };
-  assert.equal(sha256(creationPayload(input)).toString('hex'), '8fab4fcf9ff82da0831b6b250208b87f73e0ce45019c8d35447f83091555d58b');
+  const input = { nonce: Buffer.alloc(32, 5), wallet: new PublicKey(Buffer.alloc(32, 3)), payer: new PublicKey(Buffer.alloc(32, 4)), mock: { credentialId: Buffer.alloc(32, 7), publicKey: Buffer.alloc(33, 6), registrationAuthenticatorData: Buffer.alloc(164, 8) }, expiresAt: 1800000000 };
+  assert.equal(bootstrapUserId(input).toString('hex'), 'c74f212f2d4c8ae7a62d3cd3d5705754c3e655475abc0d54f1c40e2dd09c0994');
+  assert.equal(sha256(creationPayload(input)).toString('hex'), '8bee05f476da113bf558345cbd7d4ea8ff65ae45ac69b67987bd08d63d65e03f');
 });

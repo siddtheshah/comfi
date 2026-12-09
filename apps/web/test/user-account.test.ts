@@ -4,14 +4,15 @@ import { createPublicKey, verify } from 'node:crypto'
 import { Keypair, PublicKey } from '@solana/web3.js'
 import { confirmWalletTransaction } from '../src/transaction-confirmation.ts'
 import {
-  accountAddresses, accountChainContext, approvalExpiry, authenticator, bytes, creationTransaction, credentialStorageKey, fetchUserAccount,
-  hex, newCredential, openCredential, parseCredentialBackup, parseCredentialRecord, profileTransaction, requireAccountWallet,
+  accountAddresses, accountChainContext, approvalExpiry, authenticator, bindCreationCredential, bytes, creationTransaction, credentialStorageKey, fetchUserAccount,
+  hex, lookupUserAccount, newCredential, openCredential, parseCredentialBackup, parseCredentialRecord, profileTransaction, requireAccountWallet,
   sealCredential, sha256, unhex, USER_ACCOUNT_PROGRAM,
 } from '../src/user-account.ts'
 
 test('passcode encrypts an authenticator and binds it to the wallet and chain', async () => {
-  const credential = await newCredential()
-  const context = credentialStorageKey('test-genesis', Keypair.generate().publicKey)
+  const wallet = Keypair.generate().publicKey
+  const credential = await newCredential(wallet)
+  const context = credentialStorageKey('test-genesis', wallet)
   const sealed = await sealCredential(credential, 'correct passcode', context)
   assert(!JSON.stringify(sealed).includes(credential.privateKey.d!))
   assert(!JSON.stringify(sealed).includes('correct passcode'))
@@ -41,11 +42,12 @@ test('account actions require a connected real wallet on localnet', () => {
 })
 
 test('browser authenticator signs real low-S P-256 proofs and fits the transaction budget', async () => {
-  const credential = await newCredential()
-  const auth = await authenticator(credential)
   const wallet = Keypair.generate()
+  const credential = await newCredential(wallet.publicKey)
+  const auth = await authenticator(credential)
   const addresses = await accountAddresses(auth, wallet.publicKey)
   const create = await creationTransaction(auth, wallet.publicKey, 1800000000n)
+  await assert.rejects(() => creationTransaction(auth, Keypair.generate().publicKey, 1800000000n), /does not match the saved UserAccount ID/)
   await assert.rejects(() => creationTransaction(auth, wallet.publicKey, -1n), /sequence or expiry/)
   const proof = create.instructions[0].data
   const key = createPublicKey({ key: { ...credential.privateKey, d: undefined }, format: 'jwk' })
@@ -59,6 +61,7 @@ test('browser authenticator signs real low-S P-256 proofs and fits the transacti
   assert(create.serialize().length <= 1232)
   assert(create.instructions[1].keys[0].pubkey.equals(wallet.publicKey))
   assert(create.instructions[1].keys[1].pubkey.equals(wallet.publicKey))
+  assert.equal(hex(create.instructions[1].data.subarray(8, 40)), credential.creationNonce)
   const state = { address: addresses.user.toBase58(), nextSequence: 1n, authorityRevision: 0n, profileReference: '00'.repeat(32) }
   const reference = await sha256(new TextEncoder().encode('new profile'))
   const update = await profileTransaction(auth, wallet.publicKey, state, reference, 1800000000n)
@@ -71,9 +74,29 @@ test('browser authenticator signs real low-S P-256 proofs and fits the transacti
   await assert.rejects(() => profileTransaction(auth, wallet.publicKey, { ...state, nextSequence: -1n }, reference, 1800000000n), /sequence or expiry/)
 })
 
-test('on-chain readback rejects missing, unrelated, or inactive account links', async () => {
-  const auth = await authenticator(await newCredential())
+test('legacy recovery preserves the key and credential ID and deterministically binds a new address', async () => {
   const wallet = Keypair.generate().publicKey
+  const { creationNonce, ...legacy } = await newCredential(wallet)
+  legacy.userId = creationNonce!
+  const legacyAuth = await authenticator(legacy)
+  await assert.rejects(() => creationTransaction(legacyAuth, wallet, 1800000000n), /Recover the saved credential/)
+  const recovered = await bindCreationCredential(legacy, wallet)
+  assert.deepEqual(await bindCreationCredential(legacy, wallet), recovered)
+  assert.notEqual(recovered.userId, legacy.userId)
+  assert.deepEqual(recovered.privateKey, legacy.privateKey)
+  assert.equal(recovered.credentialId, legacy.credentialId)
+  await assert.rejects(() => bindCreationCredential(recovered, wallet), /already has a bound creation ID/)
+  const auth = await authenticator(recovered)
+  const nextWallet = Keypair.generate().publicKey
+  const original = await accountAddresses(auth, wallet)
+  const rotated = await accountAddresses(auth, nextWallet)
+  assert(original.user.equals(rotated.user))
+  assert(!original.walletLink.equals(rotated.walletLink))
+})
+
+test('on-chain readback rejects missing, unrelated, or inactive account links', async () => {
+  const wallet = Keypair.generate().publicKey
+  const auth = await authenticator(await newCredential(wallet))
   const { user, credentialHash } = await accountAddresses(auth, wallet)
   const account = Buffer.alloc(102), link = Buffer.alloc(74), passkey = Buffer.alloc(107)
   for (const [name, data] of [['UserAccount', account], ['WalletLink', link], ['PasskeyLink', passkey]] as const) Buffer.from(await sha256(new TextEncoder().encode(`account:${name}`))).copy(data, 0, 0, 8)
@@ -87,9 +110,18 @@ test('on-chain readback rejects missing, unrelated, or inactive account links', 
   await assert.rejects(() => fetchUserAccount(connection, auth, wallet), /active account links/)
   link[72] = 1; passkey[72] ^= 1
   await assert.rejects(() => fetchUserAccount(connection, auth, wallet), /active account links/)
+  link[40] ^= 1
+  await assert.rejects(() => lookupUserAccount(connection, auth, wallet), /Invalid UserAccount wallet link/)
+  link[40] ^= 1; passkey[0] ^= 1
+  await assert.rejects(() => lookupUserAccount(connection, auth, wallet), /Invalid UserAccount authenticator link/)
+  response = [{ data: account, owner: USER_ACCOUNT_PROGRAM }, null, null]
+  assert.equal(await lookupUserAccount(connection, auth, wallet), 'link-mismatch')
+  await assert.rejects(() => fetchUserAccount(connection, auth, wallet), /active account links/)
   response = [{ data: account, owner: SystemProgramId() }, null, null]
-  await assert.rejects(() => fetchUserAccount(connection, auth, wallet), /invalid owner/)
+  await assert.rejects(() => lookupUserAccount(connection, auth, wallet), /invalid owner/)
   response = [null, null, null]
+  assert.equal(await fetchUserAccount(connection, auth, wallet), null)
+  response = Array.from({ length: 3 }, () => ({ data: Buffer.alloc(0), owner: SystemProgramId(), executable: false }))
   assert.equal(await fetchUserAccount(connection, auth, wallet), null)
 })
 function SystemProgramId() { return new PublicKey('11111111111111111111111111111111') }
