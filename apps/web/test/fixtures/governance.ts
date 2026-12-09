@@ -31,11 +31,11 @@ export function proposalBytes(kind = 3, state = 0, mode = 0, targetIsVoter?: boo
   if (targetIsVoter !== undefined) w.byte(targetIsVoter ? 1 : 0)
   return w.result()
 }
-export function memberBytes({ next = false, vouch = false, lastBenefitIndex = 0n, cumulativeBenefitReceived = 0n } = {}) {
-  const w=writer('Member');w.key(poolAddress);w.key(creator);w.byte(2);w.byte(1);w.u64(25_000_000n)
+export function memberBytes({ next = false, vouch = false, lastBenefitIndex = 0n, cumulativeBenefitReceived = 0n, depositedTotal = 25_000_000n, paused = false, status = 0 } = {}) {
+  const w=writer('Member');w.key(poolAddress);w.key(creator);w.byte(2);w.byte(1);w.u64(depositedTotal)
   w.zeros(32+32);w.u32(1);w.u64(9n);w.u64(0n);w.byte(255)
-  w.u64(2_000_000n);w.u64(0n);w.byte(0);w.u64(BigInt.asUintN(64, lastBenefitIndex));w.u64(lastBenefitIndex >> 64n);w.u64(cumulativeBenefitReceived);w.u64(27_000_000n);w.u64(9n);w.u64(9n);w.byte(0)
-  w.byte(+next);if(next)w.key(proposalAddress);w.byte(0);w.u64(0n);w.byte(+vouch);if(vouch)w.key(memberAddress)
+  w.u64(2_000_000n);w.u64(0n);w.byte(0);w.u64(BigInt.asUintN(64, lastBenefitIndex));w.u64(lastBenefitIndex >> 64n);w.u64(cumulativeBenefitReceived);w.u64(27_000_000n);w.u64(9n);w.u64(9n);w.byte(+paused)
+  w.byte(+next);if(next)w.key(proposalAddress);w.byte(status);w.u64(0n);w.byte(+vouch);if(vouch)w.key(memberAddress)
   w.u32(1);w.u32(0);w.u64(2n);w.u64(3n);w.byte(1)
   return w.result()
 }

@@ -375,7 +375,7 @@ export function App() {
       {accountPoolOpen && <PoolAccountSetup key={`${poolSource}:${wallet.walletMode}`} onClose={() => setAccountPoolOpen(false)} onAccount={() => { setAccountPoolOpen(false); setView('account') }} onCreated={address => {
         setAccountPoolOpen(false)
         setView('overview')
-        setNotice(<>Pool deployed and membership verified: <CopyAddress address={address} label="pool address" short={4} />.</>)
+        setNotice(<>Pool creation verified: <CopyAddress address={address} label="pool address" short={4} />.</>)
         void loadOnChainPools(address).catch(error => setPoolError(error instanceof Error ? error.message : String(error)))
       }} />}
       <CreatePoolModal

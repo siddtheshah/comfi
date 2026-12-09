@@ -1,11 +1,10 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Route } from '@playwright/test'
 import { Connection, PublicKey } from '@solana/web3.js'
 import { getAccount } from '@solana/spl-token'
 import { linkedUserAccounts, tokenAddress, walletMemberships } from '../src/pool-setup'
 import { decodePoolAccountData } from '../src/solana'
 
-// No wallet, pool, account, funding, signing, or RPC endpoints are mocked.
-test('create a UserAccount, fund its selected wallet, deploy a pool, and reload confirmed membership', async ({ page }) => {
+test('recover a deployed pool after reload, deposit, pause and departure', async ({ page }) => {
   const rpc = process.env.COMFI_POOL_TEST_RPC ?? 'http://127.0.0.1:18899'
   const connection = new Connection(rpc, 'confirmed'), program = new PublicKey('3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP')
   await page.goto('/')
@@ -44,8 +43,17 @@ test('create a UserAccount, fund its selected wallet, deploy a pool, and reload 
   expect(await page.locator('.account-pool-setup').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
   await page.screenshot({ path: '/tmp/comfi-pool-setup-mobile.png', fullPage: true })
   await page.setViewportSize({ width: 1280, height: 900 })
+  // Delay access to the creation receipt only. The wallet submission,
+  // confirmation, and all subsequent membership changes use the real validator.
+  const hideCreationReceipt = async (route: Route) => {
+    const request = route.request().method() === 'POST' ? route.request().postDataJSON() : null
+    if (request?.method !== 'getTransaction') return route.continue()
+    await route.fulfill({ json: { jsonrpc: '2.0', id: request.id, result: null } })
+  }
+  await page.route(rpc, hideCreationReceipt)
   await page.getByRole('button', { name: 'Approve and deploy pool' }).click()
-  await expect(page.getByRole('status')).toContainText('Pool deployed and membership verified', { timeout: 30_000 })
+  await expect(page.getByRole('alert')).toContainText('The creation transaction could not be verified yet', { timeout: 30_000 })
+  await page.unroute(rpc, hideCreationReceipt)
   const accounts = await connection.getProgramAccounts(program, { filters: [{ memcmp: { offset: 0, bytes: 'hQrXeCntzbV' } }] })
   const pools = accounts.map(account => decodePoolAccountData(account.pubkey.toBase58(), account.account.data)).filter(pool => pool.creator === wallet.toBase58())
   expect(pools).toHaveLength(1)
@@ -64,6 +72,26 @@ test('create a UserAccount, fund its selected wallet, deploy a pool, and reload 
   await page.getByRole('button', { name: 'Use ComFi base wallet' }).click()
   await page.getByRole('button', { name: 'My pools', exact: true }).first().click()
   await expect(page.getByTestId(`pool-pool-${pool.id}`)).toContainText('Admin · Active')
+  await page.getByTestId(`pool-pool-${pool.id}`).click()
+  await page.getByTestId('tab-people').click()
+  await page.getByTestId('subnav-actions').click()
+  const currentMember = async () => (await walletMemberships(connection, program, [pool.address], wallet)).get(pool.address)
+  await page.getByLabel('Amount (USDC)').fill('3')
+  await page.getByRole('button', { name: 'Deposit USDC', exact: true }).click()
+  await expect.poll(async () => (await currentMember())?.depositedTotal).toBe(28_000_000n)
+  await page.getByTestId('toggle-pause-btn').click()
+  await expect.poll(async () => (await currentMember())?.isPaused).toBe(true)
+  await page.getByTestId('leave-pool-btn').click()
+  await page.getByTestId('confirm-leave-btn').click()
+  await expect.poll(async () => (await currentMember())?.status).toBe('Leaving')
+
+  await page.reload()
+  await page.getByRole('button', { name: 'User account', exact: true }).click()
+  await page.getByRole('button', { name: 'Use ComFi base wallet' }).click()
+  await page.getByTestId('start-pool').click()
+  await page.getByRole('button', { name: 'Check deployment' }).click()
+  await expect(page.getByRole('status')).toContainText('Pool creation verified')
+  await expect(page.getByTestId(`pool-pool-${pool.id}`)).toContainText('Admin · Leaving')
   expect(await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('comfi:pool-setup:v1:')))).toEqual([])
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await page.getByRole('button', { name: /1-Click New Keypair/ }).click()

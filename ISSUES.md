@@ -50,7 +50,6 @@ The Vite development middleware accepts unauthenticated JSON requests to its act
 | --- | --- | --- |
 | [COMFI-AUD-10](#comfi-aud-10--sponsor-quotes-cannot-currently-be-consumed-by-the-program) | Medium | Sponsor service has no working on-chain quote format/signing adapter. |
 | [UA-AUD-01](#ua-aud-01--bootstrap-identifiers-are-not-bound-to-their-intended-initial-authority) | Medium, localnet | A disclosed creation ID can be reserved by another authenticator/wallet. |
-| [UA-AUD-02](#ua-aud-02--recovery-verifies-mutable-live-state-as-though-it-were-the-original-creation-receipt) | Medium | Successful pool recovery is blocked by subsequent legitimate Member/Pool changes. |
 
 ### COMFI-AUD-10 — Sponsor quotes cannot currently be consumed by the program
 
@@ -71,16 +70,6 @@ The UserAccount PDA is derived only from a caller-selected `user_id`. The wallet
 **Impact/conditions:** This is a targeted denial of signup/recovery once a pending creation ID becomes observable (for example to the submitting RPC or transaction processor). It is **not** a takeover of an already-created identity or a claim of a production passkey exploit; current account operations are test-build-only. Random 256-bit IDs prevent blind guessing, but do not prevent this disclosed-ID race.
 
 **Required fix/check:** Bind initial identifier allocation to an authenticated immutable creation authority/commitment while keeping later wallet rotations independent of that immutable seed. Provide an explicit, safe conflict recovery path that preserves existing encrypted material. Test two independently signed requests for the same disclosed ID and verify the intended authority cannot be displaced by transaction ordering.
-
-### UA-AUD-02 — Recovery verifies mutable live state as though it were the original creation receipt
-
-**Locations:** [`checkPoolSetup`](apps/web/src/pool-setup.ts#L121), [`verifyPoolSetup`](apps/web/src/pool-setup.ts#L107), [pending deployment UI](apps/web/src/PoolAccountSetup.tsx#L42).
-
-A saved deployment with a confirmed successful signature is reconciled by comparing the current Member deposit total/status and current Pool configuration with the original form. These fields can legitimately change after creation. There is no historical transaction verification or reconciliation path distinguishing a valid subsequent change from a failed/mismatched deployment.
-
-**Impact:** `PoolAccountSetup` retains the pending record on this error and disables new form input. Every retry re-enters the same failing verification; neither successful recovery nor a deliberate new deployment is available through the form.
-
-**Required fix/check:** Reconcile the recorded successful transaction and its immutable creation identity/arguments separately from current mutable state. Continue to reject substituted accounts and preserve genuinely pending receipts. Test successful creation followed by deposit, governance modification, pause/exit, reload, and recovery, plus a conflicting creator taking the same pool ID.
 
 ## Verification
 

@@ -1,5 +1,5 @@
 import { Buffer } from 'buffer'
-import { Connection, PublicKey, SystemProgram, SYSVAR_RENT_PUBKEY, Transaction, TransactionInstruction } from '@solana/web3.js'
+import { Connection, PublicKey, SystemProgram, SYSVAR_RENT_PUBKEY, Transaction, TransactionInstruction, TransactionMessage } from '@solana/web3.js'
 import { USER_ACCOUNT_PROGRAM, sha256 } from './user-account.ts'
 import { decodeVotingMember, type VotingMember } from './governance.ts'
 import { decodePoolAccountData } from './solana.ts'
@@ -9,6 +9,7 @@ export const ASSOCIATED_TOKEN_PROGRAM = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiq
 const seed = (value: string) => Buffer.from(value)
 const tag = async (name: string) => Buffer.from((await sha256(seed(name))).slice(0, 8))
 const same = (a: Uint8Array, b: Uint8Array) => Buffer.from(a).equals(Buffer.from(b))
+const enrollmentFee = 1_000_000n
 function integer(value: bigint, size = 8): Buffer {
   const result = Buffer.alloc(size)
   if (size === 4) result.writeUInt32LE(Number(value), 0); else new DataView(result.buffer, result.byteOffset, result.byteLength).setBigUint64(0, value, true)
@@ -78,8 +79,30 @@ export async function walletMemberships(connection: Connection, program: PublicK
   }
   return result
 }
+
+function creatorMember(program: PublicKey, pool: PublicKey, wallet: PublicKey): PublicKey {
+  return PublicKey.findProgramAddressSync([seed('member'), pool.toBuffer(), wallet.toBuffer()], program)[0]
+}
+
+async function poolCreationInstruction(
+  program: PublicKey,
+  receipt: PoolSetupReceipt,
+  treasury: PublicKey,
+  { minimum, obligation, deposit }: ReturnType<typeof validatePoolSetup>,
+) {
+  const { wallet, pool, mint, source, member, params } = receipt
+  const [global] = PublicKey.findProgramAddressSync([seed('global')], program)
+  const vault = tokenAddress(pool, mint)
+  const data = Buffer.concat([await tag('global:create_pool'), integer(BigInt(params.memberCap), 4), integer(minimum), integer(obligation), integer(deposit), integer(enrollmentFee),
+    integer(BigInt(params.voteThreshold), 4), integer(604800n), integer(86400n), integer(BigInt(params.cycleDays) * 86400n), integer(5_000_000n), integer(1_000_000n),
+    Buffer.alloc(64), Buffer.from([0]), integer(1n), integer(1n), integer(2n), Buffer.from([0, 0, 0])])
+  const keys = [wallet, global, source, treasury, pool, vault, mint, member, TOKEN_PROGRAM, ASSOCIATED_TOKEN_PROGRAM, SystemProgram.programId, SYSVAR_RENT_PUBKEY]
+    .map((pubkey, i) => ({ pubkey, isSigner: i === 0, isWritable: [0, 1, 2, 3, 4, 5, 7].includes(i) }))
+  return new TransactionInstruction({ programId: program, keys, data })
+}
+
 export async function poolSetupTransaction(connection: Connection, program: PublicKey, user: PublicKey, wallet: PublicKey, params: PoolSetupParams) {
-  const { minimum, obligation, deposit } = validatePoolSetup(params)
+  const amounts = validatePoolSetup(params)
   await requireWalletLink(connection, user, wallet)
   const [global] = PublicKey.findProgramAddressSync([seed('global')], program)
   const [deployment, config] = await connection.getMultipleAccountsInfo([program, global], 'confirmed')
@@ -89,56 +112,79 @@ export async function poolSetupTransaction(connection: Connection, program: Publ
   const mint = new PublicKey(config.data.subarray(40, 72)), treasury = new PublicKey(config.data.subarray(72, 104))
   const id = new DataView(config.data.buffer, config.data.byteOffset, config.data.byteLength).getBigUint64(137, true)
   const [pool] = PublicKey.findProgramAddressSync([seed('pool'), integer(id)], program)
-  const vault = tokenAddress(pool, mint), source = tokenAddress(wallet, mint)
-  const [member] = PublicKey.findProgramAddressSync([seed('member'), pool.toBuffer(), wallet.toBuffer()], program)
+  const source = tokenAddress(wallet, mint)
+  const member = creatorMember(program, pool, wallet)
   const token = await connection.getAccountInfo(source, 'confirmed')
   if (!token || !token.owner.equals(TOKEN_PROGRAM) || token.data.length !== 165 || !same(token.data.subarray(0, 32), mint.toBytes()) ||
     !same(token.data.subarray(32, 64), wallet.toBytes()) || token.data[108] !== 1) throw new Error('Fund the selected wallet with the deployment test USDC before creating a pool.')
-  const enrollmentFee = 1_000_000n
-  if (new DataView(token.data.buffer, token.data.byteOffset, token.data.byteLength).getBigUint64(64, true) < deposit + enrollmentFee) throw new Error('Insufficient deployment USDC for the initial deposit and 1 USDC enrollment fee.')
-  const data = Buffer.concat([await tag('global:create_pool'), integer(BigInt(params.memberCap), 4), integer(minimum), integer(obligation), integer(deposit), integer(enrollmentFee),
-    integer(BigInt(params.voteThreshold), 4), integer(604800n), integer(86400n), integer(BigInt(params.cycleDays) * 86400n), integer(5_000_000n), integer(1_000_000n),
-    Buffer.alloc(64), Buffer.from([0]), integer(1n), integer(1n), integer(2n), Buffer.from([0, 0, 0])])
-  const keys = [wallet, global, source, treasury, pool, vault, mint, member, TOKEN_PROGRAM, ASSOCIATED_TOKEN_PROGRAM, SystemProgram.programId, SYSVAR_RENT_PUBKEY]
-    .map((pubkey, i) => ({ pubkey, isSigner: i === 0, isWritable: [0, 1, 2, 3, 4, 5, 7].includes(i) }))
-  const transaction = new Transaction().add(new TransactionInstruction({ programId: program, keys, data }))
-  return { transaction, pool, member, mint, source, user, wallet, params, deposit, enrollmentFee }
-}
-export async function verifyPoolSetup(connection: Connection, program: PublicKey, plan: PoolSetupReceipt) {
-  await requireWalletLink(connection, plan.user, plan.wallet)
-  const info = await connection.getAccountInfo(plan.pool, 'confirmed')
-  if (!info || !info.owner.equals(program)) throw new Error('Pool creation has not been verified on-chain. Check the transaction before retrying.')
-  const pool = decodePoolAccountData(plan.pool.toBase58(), info.data)
-  const member = (await walletMemberships(connection, program, [plan.pool.toBase58()], plan.wallet)).get(plan.pool.toBase58())
-  if (pool.creator !== plan.wallet.toBase58() || pool.vault !== tokenAddress(plan.pool, plan.mint).toBase58() || !member || member.role !== 'Admin' || member.status !== 'Active' ||
-    member.depositedTotal !== plan.deposit || pool.minimumDepositAtomic !== usdcAmount(plan.params.minimumDeposit) || pool.memberObligationAmountAtomic !== usdcAmount(plan.params.obligation) ||
-    pool.memberCap !== plan.params.memberCap || pool.voteThreshold !== plan.params.voteThreshold || pool.cycleDurationSeconds !== BigInt(plan.params.cycleDays) * 86400n) throw new Error('Pool or Member state does not match the approved setup.')
-  return member
+  if (new DataView(token.data.buffer, token.data.byteOffset, token.data.byteLength).getBigUint64(64, true) < amounts.deposit + enrollmentFee) throw new Error('Insufficient deployment USDC for the initial deposit and 1 USDC enrollment fee.')
+  const receipt = { pool, member, mint, source, treasury, user, wallet, params, deposit: amounts.deposit, enrollmentFee }
+  const transaction = new Transaction().add(await poolCreationInstruction(program, receipt, treasury, amounts))
+  return { transaction, ...receipt }
 }
 
 // Only public transaction expectations are stored; no wallet or authenticator secrets.
-export type PoolSetupReceipt = Omit<Awaited<ReturnType<typeof poolSetupTransaction>>, 'transaction'>
+export type PoolSetupReceipt = {
+  pool: PublicKey
+  member: PublicKey
+  mint: PublicKey
+  source: PublicKey
+  treasury?: PublicKey
+  user: PublicKey
+  wallet: PublicKey
+  params: PoolSetupParams
+  deposit: bigint
+  enrollmentFee: bigint
+}
+
 export async function checkPoolSetup(connection: Connection, program: PublicKey, receipt: PoolSetupReceipt, signature: string, expiry: number): Promise<'verified' | 'pending' | 'retryable'> {
   if (!signature || !Number.isSafeInteger(expiry) || expiry <= 0) throw new Error('Invalid pending pool transaction.')
+  const amounts = validatePoolSetup(receipt.params)
+  if (receipt.deposit !== amounts.deposit || receipt.enrollmentFee !== enrollmentFee ||
+      !receipt.source.equals(tokenAddress(receipt.wallet, receipt.mint)) ||
+      !receipt.member.equals(creatorMember(program, receipt.pool, receipt.wallet))) {
+    throw new Error('Saved deployment does not match the approved accounts or payment.')
+  }
+
   const status = (await connection.getSignatureStatuses([signature], { searchTransactionHistory: true })).value[0]
-  // Another creator can occupy this pool ID after our transaction fails.
-  if (status?.err) return 'retryable'
-  if (status?.confirmationStatus === 'confirmed' || status?.confirmationStatus === 'finalized') {
-    await verifyPoolSetup(connection, program, receipt)
+  if (status?.confirmationStatus === 'processed') return 'pending'
+  const confirmed = status?.confirmationStatus === 'confirmed' || status?.confirmationStatus === 'finalized'
+  if (confirmed && status.err) return 'retryable'
+
+  // The wallet submits an unchanged legacy message. Anchor validates the pool
+  // PDA and initializes the creator's Member in the same atomic instruction.
+  const transaction = await connection.getTransaction(signature, { commitment: 'confirmed' })
+  if (transaction) {
+    if (transaction.transaction.signatures[0] !== signature) throw new Error('Transaction signature does not match the saved deployment.')
+    if (!transaction.meta) return 'pending'
+    if (transaction.meta.err) {
+      if (confirmed) throw new Error('RPC returned conflicting results for the saved deployment.')
+      return 'retryable'
+    }
+
+    const { payerKey, instructions } = TransactionMessage.decompile(transaction.transaction.message)
+    const [creation] = instructions
+    if (!payerKey.equals(receipt.wallet) || instructions.length !== 1 || !creation.programId.equals(program) || creation.keys.length !== 12) {
+      throw new Error('Confirmed transaction does not match the approved pool creation.')
+    }
+    // Old receipts omitted the treasury. The program enforced the treasury
+    // configured at execution, which can change after the transaction.
+    const expected = await poolCreationInstruction(program, receipt, receipt.treasury ?? creation.keys[3].pubkey, amounts)
+    if (!same(creation.data, expected.data) || expected.keys.some((key, index) =>
+      !key.pubkey.equals(creation.keys[index].pubkey) || key.isSigner !== creation.keys[index].isSigner || key.isWritable !== creation.keys[index].isWritable
+    )) {
+      throw new Error('Confirmed transaction does not match the approved pool creation.')
+    }
     return 'verified'
   }
-  if (status) return 'pending'
-  if (await connection.getBlockHeight('confirmed') <= expiry) return 'pending'
-  // An expired, absent signature must not trigger a second deployment if its
-  // matching pool exists. Read back the approved state before deciding.
-  const pool = await connection.getAccountInfo(receipt.pool, 'confirmed')
-  if (pool) {
-    const decoded = decodePoolAccountData(receipt.pool.toBase58(), pool.data)
-    if (decoded.creator === receipt.wallet.toBase58()) {
-      await verifyPoolSetup(connection, program, receipt)
-      return 'verified'
-    }
-  }
+  if (status || await connection.getBlockHeight('finalized') <= expiry) return 'pending'
+
+  // History may be missing even after expiry. Preserve the receipt if this
+  // wallet created the pool, since live state cannot prove the saved signature.
+  const pool = await connection.getAccountInfo(receipt.pool, 'finalized')
+  if (!pool) return 'retryable'
+  if (!pool.owner.equals(program)) throw new Error('Pool account has an invalid owner.')
+  if (decodePoolAccountData(receipt.pool.toBase58(), pool.data).creator === receipt.wallet.toBase58()) return 'pending'
   return 'retryable'
 }
 export function savePoolSetup(receipt: PoolSetupReceipt, signature: string, expiry: number): string {
@@ -150,10 +196,11 @@ export function loadPoolSetup(raw: string, wallet: PublicKey) {
   if (value?.version !== 1 || typeof value.signature !== 'string' || !value.signature || !Number.isSafeInteger(value.expiry) || value.expiry <= 0) throw new Error('Invalid saved pool deployment. The record was preserved.')
   const receipt: PoolSetupReceipt = {
     pool: new PublicKey(value.pool), member: new PublicKey(value.member), mint: new PublicKey(value.mint), source: new PublicKey(value.source),
+    treasury: value.treasury === undefined ? undefined : new PublicKey(value.treasury),
     user: new PublicKey(value.user), wallet: new PublicKey(value.wallet), params: value.params,
     deposit: BigInt(value.deposit), enrollmentFee: BigInt(value.enrollmentFee),
   }
   const amounts = validatePoolSetup(receipt.params)
-  if (!receipt.wallet.equals(wallet) || receipt.deposit !== amounts.deposit || receipt.enrollmentFee !== 1_000_000n || !receipt.source.equals(tokenAddress(wallet, receipt.mint))) throw new Error('Saved deployment does not match the selected wallet or payment.')
+  if (!receipt.wallet.equals(wallet) || receipt.deposit !== amounts.deposit || receipt.enrollmentFee !== enrollmentFee || !receipt.source.equals(tokenAddress(wallet, receipt.mint))) throw new Error('Saved deployment does not match the selected wallet or payment.')
   return { receipt, signature: value.signature as string, expiry: value.expiry as number }
 }

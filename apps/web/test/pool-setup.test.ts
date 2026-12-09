@@ -1,29 +1,57 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
-import { Connection, Keypair, PublicKey } from '@solana/web3.js'
-import { checkPoolSetup, defaultPoolSetup, linkedUserAccounts, loadPoolSetup, poolSetupTransaction, requireWalletLink, savePoolSetup, tokenAddress, TOKEN_PROGRAM, usdcAmount, validatePoolSetup, verifyPoolSetup, walletMemberships } from '../src/pool-setup.ts'
+import { Connection, Keypair, PublicKey, Transaction, TransactionInstruction, type SignatureStatus, type TransactionResponse } from '@solana/web3.js'
+import { checkPoolSetup, defaultPoolSetup, linkedUserAccounts, loadPoolSetup, poolSetupTransaction, requireWalletLink, savePoolSetup, tokenAddress, TOKEN_PROGRAM, usdcAmount, validatePoolSetup, walletMemberships } from '../src/pool-setup.ts'
+import { decodePoolAccountData, toBase58 } from '../src/solana.ts'
+import { decodeVotingMember } from '../src/governance.ts'
 import { USER_ACCOUNT_PROGRAM } from '../src/user-account.ts'
 import { memberBytes } from './fixtures/governance.ts'
 import { creator, poolAddress, poolBytes } from './fixtures/pool.ts'
 const tag = (name: string) => createHash('sha256').update(name).digest().subarray(0, 8)
 const program = new PublicKey('3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP')
 function fixture() {
-  const wallet = Keypair.generate().publicKey, userId = Buffer.alloc(32, 3)
+  const signer = Keypair.generate(), wallet = signer.publicKey, userId = Buffer.alloc(32, 3)
   const user = PublicKey.findProgramAddressSync([Buffer.from('user'), userId], USER_ACCOUNT_PROGRAM)[0]
   const linkAddress = PublicKey.findProgramAddressSync([Buffer.from('wallet'), user.toBuffer(), wallet.toBuffer()], USER_ACCOUNT_PROGRAM)[0]
   const userData = Buffer.alloc(102); tag('account:UserAccount').copy(userData); userData[8] = 1; userId.copy(userData, 9)
   const linkData = Buffer.concat([tag('account:WalletLink'), user.toBuffer(), wallet.toBuffer(), Buffer.from([1, 255])])
   const account = { owner: USER_ACCOUNT_PROGRAM, data: userData }, link = { owner: USER_ACCOUNT_PROGRAM, data: linkData }
   const config = { owner: program, data: Buffer.alloc(146) }; tag('account:GlobalConfig').copy(config.data)
-  const mint = Keypair.generate().publicKey; mint.toBuffer().copy(config.data, 40); wallet.toBuffer().copy(config.data, 72)
+  const mint = Keypair.generate().publicKey; mint.toBuffer().copy(config.data, 40); Keypair.generate().publicKey.toBuffer().copy(config.data, 72)
   const token = { owner: TOKEN_PROGRAM, data: Buffer.alloc(165) }; mint.toBuffer().copy(token.data); wallet.toBuffer().copy(token.data, 32); token.data.writeBigUInt64LE(50_000_000n, 64); token.data[108] = 1
   const connection = {
     getMultipleAccountsInfo: async (keys: PublicKey[]) => keys[0].equals(program) ? [{ executable: true }, config] : [account, link],
     getAccountInfo: async () => token,
     getProgramAccounts: async () => [{ pubkey: linkAddress, account: link }],
   } as unknown as Connection
-  return { wallet, user, linkAddress, account, link, config, token, mint, connection }
+  return { signer, wallet, user, linkAddress, account, link, config, token, mint, connection }
+}
+
+async function recoveryFixture() {
+  const f = fixture()
+  const { transaction, ...receipt } = await poolSetupTransaction(f.connection, program, f.user, f.wallet, defaultPoolSetup)
+  transaction.feePayer = f.wallet
+  transaction.recentBlockhash = Keypair.generate().publicKey.toBase58()
+  transaction.sign(f.signer)
+  const signature = toBase58(transaction.signature!)
+  const status: SignatureStatus = { slot: 1, confirmations: 1, confirmationStatus: 'confirmed', err: null }
+  const response: TransactionResponse = {
+    slot: 1,
+    transaction: { message: transaction.compileMessage(), signatures: [signature] },
+    meta: { err: null, fee: 5000, preBalances: [], postBalances: [] },
+  }
+  f.connection.getSignatureStatuses = async (signatures, config) => {
+    assert.deepEqual(signatures, [signature])
+    assert.equal(config?.searchTransactionHistory, true)
+    return { context: { slot: 1 }, value: [status] }
+  }
+  f.connection.getTransaction = async (requestedSignature, config) => {
+    assert.equal(requestedSignature, signature)
+    assert.equal(config?.commitment, 'confirmed')
+    return response
+  }
+  return { ...f, receipt, transaction, signature, status, response }
 }
 test('pool amounts preserve atomic precision and reject invalid settings', () => {
   assert.equal(usdcAmount('9007199254.740993'), 9_007_199_254_740_993n)
@@ -70,19 +98,12 @@ test('wallet membership comes from Member state and rejects wrong ownership and 
   account.owner = USER_ACCOUNT_PROGRAM
   await assert.rejects(() => walletMemberships(connection, program, [poolAddress], wallet), /invalid owner/)
 })
-test('pool verification never treats a saved account link as deployment success', async () => {
-  const f = fixture(), plan = await poolSetupTransaction(f.connection, program, f.user, f.wallet, defaultPoolSetup)
-  f.connection.getAccountInfo = async () => null
-  await assert.rejects(() => verifyPoolSetup(f.connection, program, plan), /not been verified on-chain/)
-  f.link.data[72] = 0
-  await assert.rejects(() => verifyPoolSetup(f.connection, program, plan), /no active link/)
-})
-
 test('pool receipts round trip exact payments and reject corrupt or substituted records', async () => {
   const f = fixture(), { transaction: _, ...receipt } = await poolSetupTransaction(f.connection, program, f.user, f.wallet, defaultPoolSetup)
   const raw = savePoolSetup(receipt, 'signature', 100)
   const loaded = loadPoolSetup(raw, f.wallet)
   assert(loaded.receipt.pool.equals(receipt.pool))
+  assert(loaded.receipt.treasury?.equals(receipt.treasury))
   assert.equal(loaded.receipt.deposit, 10_000_000n)
   assert.equal(loaded.signature, 'signature')
   assert.throws(() => loadPoolSetup('{', f.wallet), SyntaxError)
@@ -94,50 +115,127 @@ test('pool receipts round trip exact payments and reject corrupt or substituted 
   assert.throws(() => savePoolSetup(receipt, 'signature', NaN), /Invalid pending/)
 })
 
-test('pool readback checks approved parameters, creator and active Admin membership', async () => {
-  const f = fixture(), plan = await poolSetupTransaction(f.connection, program, f.user, f.wallet, defaultPoolSetup)
+test('reloaded receipts recover after deposits, governance changes, pause and exit', async t => {
+  const f = await recoveryFixture()
+  const { receipt, signature } = f
   const pool = poolBytes()
-  f.wallet.toBuffer().copy(pool, 48); tokenAddress(plan.pool, plan.mint).toBuffer().copy(pool, 80)
+  f.wallet.toBuffer().copy(pool, 48); tokenAddress(receipt.pool, receipt.mint).toBuffer().copy(pool, 80)
   pool.writeBigUInt64LE(10_000_000n, 128); pool.writeUInt32LE(5001, 136)
-  const member = memberBytes()
-  plan.pool.toBuffer().copy(member, 8); f.wallet.toBuffer().copy(member, 40); member.writeBigUInt64LE(plan.deposit, 74)
-  const original = f.connection.getMultipleAccountsInfo.bind(f.connection)
-  f.connection.getAccountInfo = async () => ({ owner: program, data: pool }) as never
-  f.connection.getMultipleAccountsInfo = async (addresses) => addresses.length === 1 ? [{ owner: program, data: member }] as never : original(addresses)
-  assert.equal((await verifyPoolSetup(f.connection, program, plan)).role, 'Admin')
-  f.connection.getSignatureStatuses = async () => ({ value: [{ err: null, confirmationStatus: 'confirmed' }] }) as never
-  assert.equal(await checkPoolSetup(f.connection, program, plan, 'signature', 100), 'verified')
-  f.connection.getSignatureStatuses = async () => ({ value: [null] }) as never
-  f.connection.getBlockHeight = async () => 101
-  assert.equal(await checkPoolSetup(f.connection, program, plan, 'signature', 100), 'verified')
-  member[72] = 0
-  await assert.rejects(() => verifyPoolSetup(f.connection, program, plan), /does not match/)
-  member[72] = 2; pool.writeUInt32LE(6000, 136)
-  await assert.rejects(() => verifyPoolSetup(f.connection, program, plan), /does not match/)
+  const memberState = (options: Parameters<typeof memberBytes>[0]) => {
+    const data = memberBytes(options)
+    receipt.pool.toBuffer().copy(data, 8)
+    f.wallet.toBuffer().copy(data, 40)
+    return data
+  }
+  let member = memberState({ depositedTotal: receipt.deposit })
+  const getAccountInfo = t.mock.method(f.connection, 'getAccountInfo', async () => ({ owner: program, data: pool }))
+  const getMultipleAccountsInfo = t.mock.method(f.connection, 'getMultipleAccountsInfo', async () => [{ owner: program, data: member }])
+  const recover = (raw: string) => {
+    const saved = loadPoolSetup(raw, f.wallet)
+    return checkPoolSetup(f.connection, program, saved.receipt, saved.signature, saved.expiry)
+  }
+  const raw = savePoolSetup(receipt, signature, 100)
+  assert.equal(await recover(raw), 'verified')
+
+  member = memberState({ depositedTotal: 12_000_000n, paused: true, status: 2 })
+  pool.writeBigUInt64LE(15_000_000n, 128)
+  pool.writeUInt32LE(6000, 136)
+  pool.writeBigInt64LE(60n * 86400n, 164)
+  const livePool = decodePoolAccountData(receipt.pool.toBase58(), pool)
+  const liveMember = decodeVotingMember(receipt.member.toBase58(), member)
+  assert.equal(livePool.voteThreshold, 6000)
+  assert.equal(livePool.memberObligationAmountAtomic, 15_000_000n)
+  assert.equal(livePool.cycleDurationSeconds, 60n * 86400n)
+  assert.equal(liveMember.depositedTotal, 12_000_000n)
+  assert.equal(liveMember.isPaused, true)
+  assert.equal(liveMember.status, 'Exited')
+  assert.equal(await recover(raw), 'verified')
+  // A previously saved v1 receipt has no treasury, and the live treasury can change.
+  Keypair.generate().publicKey.toBuffer().copy(f.config.data, 72)
+  assert.equal(await recover(savePoolSetup({ ...receipt, treasury: undefined }, signature, 100)), 'verified')
+  assert.equal(getAccountInfo.mock.callCount(), 0)
+  assert.equal(getMultipleAccountsInfo.mock.callCount(), 0)
 })
 
-test('pending recovery preserves unconfirmed transactions and permits retries after definite failure', async () => {
-  const f = fixture(), plan = await poolSetupTransaction(f.connection, program, f.user, f.wallet, defaultPoolSetup)
-  let status: { err: unknown; confirmationStatus: string } | null = null
+test('recovery rejects substituted transaction signatures, programs, arguments and accounts', async () => {
+  const f = await recoveryFixture()
+  const { receipt, response, signature, transaction } = f
+  const recover = (saved = receipt) => checkPoolSetup(f.connection, program, saved, signature, 100)
+  for (const field of ['source', 'member', 'mint', 'wallet', 'pool', 'treasury'] as const) {
+    await assert.rejects(() => recover({ ...receipt, [field]: Keypair.generate().publicKey }), /does not match the approved/)
+  }
+  for (const params of [{ memberCap: 36 }, { voteThreshold: 6000 }, { obligation: '12' }, { minimumDeposit: '9' }, { cycleDays: 14 }]) {
+    await assert.rejects(() => recover({ ...receipt, params: { ...receipt.params, ...params } }), /Confirmed transaction does not match/)
+  }
+  response.transaction.signatures[0] = 'different'
+  await assert.rejects(() => recover(), /Transaction signature does not match/)
+  response.transaction.signatures[0] = signature
+
+  const [creation] = transaction.instructions
+  const compile = (...instructions: TransactionInstruction[]) => new Transaction({
+    feePayer: f.wallet, recentBlockhash: transaction.recentBlockhash,
+  }).add(...instructions).compileMessage()
+  for (const index of [1, 3, 5, 7, 8]) {
+    const keys = creation.keys.map((key, i) => i === index ? { ...key, pubkey: Keypair.generate().publicKey } : key)
+    response.transaction.message = compile(new TransactionInstruction({ ...creation, keys }))
+    await assert.rejects(() => recover(), /Confirmed transaction does not match/)
+  }
+  const wrongData = Buffer.from(creation.data)
+  wrongData[0] ^= 1
+  for (const instructions of [
+    [new TransactionInstruction({ ...creation, programId: Keypair.generate().publicKey })],
+    [new TransactionInstruction({ ...creation, data: wrongData })],
+    [creation, creation],
+  ]) {
+    response.transaction.message = compile(...instructions)
+    await assert.rejects(() => recover(), /Confirmed transaction does not match/)
+  }
+})
+
+test('pending recovery retains uncertain receipts and permits retries after definite failure or expiry', async () => {
+  const f = await recoveryFixture()
+  const { receipt, signature, response } = f
+  let status: SignatureStatus | null = null
+  let transaction: TransactionResponse | null = null
   let height = 50
-  f.connection.getSignatureStatuses = async () => ({ value: [status] }) as never
-  f.connection.getBlockHeight = async () => height
-  const original = f.connection.getMultipleAccountsInfo.bind(f.connection)
-  f.connection.getMultipleAccountsInfo = async addresses => addresses.length === 1 ? [null] : original(addresses)
+  f.connection.getSignatureStatuses = async () => ({ context: { slot: 1 }, value: [status] })
+  f.connection.getTransaction = async () => transaction
+  f.connection.getBlockHeight = async commitment => { assert.equal(commitment, 'finalized'); return height }
   f.connection.getAccountInfo = async () => null
-  assert.equal(await checkPoolSetup(f.connection, program, plan, 'signature', 100), 'pending')
+  const recover = () => checkPoolSetup(f.connection, program, receipt, signature, 100)
+  assert.equal(await recover(), 'pending')
   height = 101
-  status = { err: null, confirmationStatus: 'processed' }
-  assert.equal(await checkPoolSetup(f.connection, program, plan, 'signature', 100), 'pending')
+  const err = { InstructionError: [0, 'Custom'] }
+  status = { ...f.status, err, confirmationStatus: 'processed' }
+  assert.equal(await recover(), 'pending')
+  status.confirmationStatus = 'confirmed'
+  assert.equal(await recover(), 'retryable')
+  status = f.status
+  assert.equal(await recover(), 'pending')
+  transaction = { ...response, meta: null }
+  assert.equal(await recover(), 'pending')
+
   status = null
-  assert.equal(await checkPoolSetup(f.connection, program, plan, 'signature', 100), 'retryable')
-  // A concurrent creator took the same pool ID. A definite failed signature is
-  // enough to allow retry without mistaking their pool for our deployment.
-  f.connection.getAccountInfo = async () => ({ owner: program, data: poolBytes() }) as never
-  assert.equal(await checkPoolSetup(f.connection, program, plan, 'signature', 100), 'retryable')
-  status = { err: { InstructionError: [0, 'Custom'] }, confirmationStatus: 'confirmed' }
-  assert.equal(await checkPoolSetup(f.connection, program, plan, 'signature', 100), 'retryable')
-  status = { err: null, confirmationStatus: 'confirmed' }
-  await assert.rejects(() => checkPoolSetup(f.connection, program, plan, 'signature', 100), /does not match/)
-  await assert.rejects(() => checkPoolSetup(f.connection, program, plan, '', 0), /Invalid pending/)
+  transaction = null
+  assert.equal(await recover(), 'retryable')
+  const pool = { owner: program, data: poolBytes(), executable: false, lamports: 1 }
+  f.connection.getAccountInfo = async (address, commitment) => {
+    assert(address.equals(receipt.pool))
+    assert.equal(commitment, 'finalized')
+    return pool
+  }
+  assert.equal(await recover(), 'retryable', 'a conflicting creator took the expected pool ID')
+  f.wallet.toBuffer().copy(pool.data, 48)
+  assert.equal(await recover(), 'pending', 'a matching live creator alone cannot verify the saved transaction')
+  pool.owner = USER_ACCOUNT_PROGRAM
+  await assert.rejects(recover, /Pool account has an invalid owner/)
+
+  transaction = { ...response, meta: { ...response.meta!, err } }
+  assert.equal(await recover(), 'retryable')
+  status = f.status
+  await assert.rejects(recover, /RPC returned conflicting results/)
+  status = null
+  transaction = response
+  assert.equal(await recover(), 'verified', 'transaction history is sufficient when the signature index is missing')
+  await assert.rejects(() => checkPoolSetup(f.connection, program, receipt, '', 0), /Invalid pending/)
 })
