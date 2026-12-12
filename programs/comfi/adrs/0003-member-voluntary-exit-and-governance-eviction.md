@@ -216,6 +216,10 @@ To maintain chunked multi-transaction cycle rollovers ([`roll_cycle`](file:///c:
    Neither `leave_pool` nor `execute_evict_member` can debit surplus into collective pool capital.
 
 2. **Non-Conferred Capital Conservation**:
+   Unpaid eviction escrow is a subset of `total_non_conferred_capital`. During closure, reserve the outstanding non-conferred total once before paying junior claims. Paying escrow reduces the vault and both live counters by the same amount, leaving the closure basis unchanged.
+
+   To verify both payout orders on an isolated localnet with the testing build and `COMFI_LOCALNET_STATE_DIR` configured, run `node --experimental-strip-types scripts/test-closure-claims.mjs http://127.0.0.1:8899 escrow`.
+
    $$\text{pool.total\_non\_conferred\_capital} = \sum_{m \in \text{Active}} m.\text{non\_conferred\_amount()} + \text{pool.total\_escrowed\_surplus}$$
 
 3. **Target Disenfranchisement**:

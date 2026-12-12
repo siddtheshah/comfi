@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 import anchor from '@coral-xyz/anchor'
 import BN from 'bn.js'
 import { getAssociatedTokenAddressSync, getOrCreateAssociatedTokenAccount, mintTo } from '@solana/spl-token'
-import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
+import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
 import { prepareClosureClaims } from '../apps/shared/closure-claims.ts'
 import { requireTestRpc } from './user-account/client.mjs'
 
@@ -13,7 +13,7 @@ const connection = new Connection(requireTestRpc(process.argv[2]), 'confirmed')
 const fixture = process.env.COMFI_LOCALNET_STATE_DIR
 assert(fixture, 'Set COMFI_LOCALNET_STATE_DIR to an isolated fixture directory')
 const mode = process.argv[3]
-assert([undefined, 'prepare-legacy', 'verify-migration'].includes(mode), 'Unknown closure test mode')
+assert([undefined, 'prepare-legacy', 'verify-migration', 'escrow'].includes(mode), 'Unknown closure test mode')
 const legacyFixturePath = resolve(fixture, 'closure-upgrade.json')
 const load = async path => JSON.parse(await readFile(path, 'utf8'))
 const payer = Keypair.fromSecretKey(Uint8Array.from(await load(resolve(fixture, 'administrator.json'))))
@@ -72,11 +72,11 @@ async function verifyRefundOrder(order, signers) {
     await program.methods.testRollCycle().accounts({ pool, cranker: payer.publicKey, cycleElectorate })
       .remainingAccounts(members.map(member => meta(member.member, true))).rpc()
   }
-  const propose = async action => {
+  const propose = async (action, remaining = []) => {
     const proposal = pda(seed('proposal'), pool.toBuffer(), number((await state()).nextProposalId))
     await program.methods.createProposal(action).accounts({
       pool, proposal, proposer: creator.member, proposerWallet: creator.wallet,
-    }).signers([creator.signer]).rpc()
+    }).remainingAccounts(remaining).signers([creator.signer]).rpc()
     return proposal
   }
   const pass = async (proposal, voters) => {
@@ -108,11 +108,15 @@ async function verifyRefundOrder(order, signers) {
   }).accounts({ pool, request, member: creator.member, memberWallet: creator.wallet }).signers([creator.signer]).rpc()
   const spend = await propose({ approveWithdrawal: { request } })
   const close = await propose({ closePool: {} })
+  const eviction = mode === 'escrow'
+    ? await propose({ evictMember: { member: small.member } }, [meta(small.member)])
+    : null
   await deposit(creator)
   await deposit(leaver)
   await roll([small, leaver, creator])
   await pass(spend, [creator])
   await pass(close, [creator, leaver])
+  if (eviction) await pass(eviction, [creator])
   for (const member of [creator, leaver, small]) await deposit(member)
   await roll([small, leaver, creator])
   await program.methods.spend().accounts({
@@ -120,11 +124,20 @@ async function verifyRefundOrder(order, signers) {
     requesterMember: creator.member, recipientUsdc: creator.usdc, proposal: spend, spenderCycle: null,
   }).signers([creator.signer]).rpc()
   await deposit(small, 2)
-  await program.methods.leavePool().accounts({
-    global, pool, vault, member: leaver.member, user: leaver.wallet, userUsdc: leaver.usdc, prevMember: null,
-  }).signers([leaver.signer]).rpc()
-  await roll([small, leaver, creator])
-  assert.deepEqual((await program.account.member.fetch(leaver.member)).status, { exited: {} })
+  if (eviction) {
+    // Omit the destination to force escrow through the actual eviction handler.
+    await program.methods.executeEvictMember().accounts({
+      caller: payer.publicKey, global, pool, vault, proposal: eviction, targetMember: small.member,
+      prevMember: null, targetUsdc: null,
+    }).rpc()
+    assert.deepEqual((await program.account.member.fetch(small.member)).status, { evicted: {} })
+  } else {
+    await program.methods.leavePool().accounts({
+      global, pool, vault, member: leaver.member, user: leaver.wallet, userUsdc: leaver.usdc, prevMember: null,
+    }).signers([leaver.signer]).rpc()
+    await roll([small, leaver, creator])
+    assert.deepEqual((await program.account.member.fetch(leaver.member)).status, { exited: {} })
+  }
   await program.methods.executeClosePool().accounts({ caller: payer.publicKey, global, pool, proposal: close, vault }).rpc()
   assert.equal(await balance(vault), 37_000_000n)
 
@@ -138,11 +151,30 @@ async function verifyRefundOrder(order, signers) {
     return
   }
 
-  await assert.rejects(() => tally(pool, vault, [creator]), /IncompleteMemberList/)
-  await tally(pool, vault, [small])
-  await assert.rejects(() => claim(pool, vault, leaver), /ClosureClaimsNotTallied/)
-  await assert.rejects(() => tally(pool, vault, [small]), /IncompleteMemberList/)
-  await prepare(pool, vault, small, creator)
+  const checkEscrow = async amount => {
+    const snapshot = await state()
+    const target = await program.account.member.fetch(small.member)
+    assert.equal(target.claimableSurplusEscrow.toNumber(), amount)
+    assert.equal(snapshot.totalEscrowedSurplus.toNumber(), amount)
+    assert.equal(snapshot.totalNonConferredCapital.toNumber(), amount)
+    assert.equal(snapshot.closingNonConferredBasis.toNumber(), 2_000_000)
+  }
+  // Make a second claim distinct even when the validator returns the same blockhash.
+  const release = (retry = false) => program.methods.claimEvictionRefund().accounts({
+    global, pool, vault, member: small.member, memberWallet: small.wallet, userUsdc: small.usdc,
+  }).preInstructions(retry ? [ComputeBudgetProgram.setComputeUnitLimit({ units: 200_000 })] : [])
+    .signers([small.signer]).rpc()
+  if (eviction) {
+    await checkEscrow(2_000_000)
+    await tally(pool, vault, [leaver, creator])
+    await assert.rejects(() => claim(pool, vault, small), /MemberNotActive/)
+  } else {
+    await assert.rejects(() => tally(pool, vault, [creator]), /IncompleteMemberList/)
+    await tally(pool, vault, [small])
+    await assert.rejects(() => claim(pool, vault, leaver), /ClosureClaimsNotTallied/)
+    await assert.rejects(() => tally(pool, vault, [small]), /IncompleteMemberList/)
+    await prepare(pool, vault, small, creator)
+  }
 
   // Conferred principal is 50, 20, and 10. The approved spend attributes
   // 15 to each, leaving positive weights of 35 and 5 against a junior balance of 35.
@@ -150,10 +182,16 @@ async function verifyRefundOrder(order, signers) {
   for (const index of order) {
     const [member, expected] = claims[index]
     const before = await balance(member.usdc)
-    await claim(pool, vault, member)
+    if (eviction && member === small) {
+      await release()
+      await checkEscrow(0)
+    } else {
+      await claim(pool, vault, member)
+    }
     assert.equal(await balance(member.usdc) - before, expected)
   }
   assert.equal(await balance(vault), 0n)
+  if (eviction) await assert.rejects(() => release(true), /NoRefundOwed/)
   await assert.rejects(() => claim(pool, vault, leaver), /ClosureRefundAlreadyClaimed/)
 }
 
@@ -189,9 +227,15 @@ if (mode === 'verify-migration') {
   await provider.sendAndConfirm(new Transaction().add(...signers.map(({ publicKey }) =>
     SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: publicKey, lamports: 100_000_000 }),
   )))
-  await verifyRefundOrder([0, 2, 1], signers)
-  if (mode !== 'prepare-legacy') {
-    await verifyRefundOrder([1, 2, 0], signers)
-    console.log('Localnet closure SPL transfers matched in both claim orders, including the exited claim and senior-only refund.')
+  if (mode === 'escrow') {
+    await verifyRefundOrder([0, 1, 2], signers)
+    await verifyRefundOrder([2, 1, 0], signers)
+    console.log('Eviction escrow and both junior claims paid in full in either order.')
+  } else {
+    await verifyRefundOrder([0, 2, 1], signers)
+    if (mode !== 'prepare-legacy') {
+      await verifyRefundOrder([1, 2, 0], signers)
+      console.log('Localnet closure SPL transfers matched in both claim orders, including the exited claim and senior-only refund.')
+    }
   }
 }

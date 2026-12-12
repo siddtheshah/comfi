@@ -6,16 +6,9 @@ Open findings are listed first. Original December 1 audit details are available 
 
 | ID | Severity | Impact |
 | --- | --- | --- |
-| [COMFI-AUD-17](#comfi-aud-17--closure-reserves-eviction-escrow-twice) | Medium | Valid junior refunds can be permanently underpaid while escrow is outstanding *(re-verify after `ae37b39`)*. |
 | [COMFI-AUD-18](#comfi-aud-18--an-accepted-duration-can-freeze-pool-operations) | High | A stored cycle duration can block rollover, voluntary exit, and governance recovery. |
 
 ## New findings
-
-### COMFI-AUD-17 — Closure reserves eviction escrow twice
-
-An escrowed eviction refund stays inside `total_non_conferred_capital` and is also tracked in `total_escrowed_surplus`. Both counters decrease on escrow payout. At baseline `763b5e9`, the junior closure clamp added the escrow counter to the non-conferred balance, reserving the same liability twice. *(Note: `ae37b39` subsequently updated `closure_conferred_refund` to reserve unpaid eviction escrow once as part of `total_non_conferred_capital` and added `test_audit_03_eviction_escrow_and_junior_refund_pay_in_either_order`; re-verify against an actual escrowed eviction flow before closing.)* [ADR invariant](programs/comfi/adrs/0003-member-voluntary-exit-and-governance-eviction.md#L219).
-
-**Fix and regression** — Reserve each liability once and document whether the escrow counter is a subset of non-conferred capital. Use state produced by an actual escrowed eviction in the regression. Check junior and escrow payouts in either order.
 
 ### COMFI-AUD-18 — An accepted duration can freeze pool operations
 
@@ -40,6 +33,10 @@ Separately, the advertised `actionDigest` and program binding are absent from th
 **Required fix/check:** Define a shared, versioned signing payload with action-argument/domain binding, canonical binary encoding, Ed25519 signing, explicit ID/expiry conversion, and transaction construction. Test one API-issued quote through the real instruction, plus altered arguments, wrong authority/program, expiry, and replay rejection. Keep enrollment/capacity quotes documented as unsupported until corresponding program instructions exist.
 
 ## Resolved findings
+
+### COMFI-AUD-17 — Closure reserves eviction escrow twice
+
+The [escrow regression](scripts/test-closure-claims.mjs) executes an eviction without a payout destination, then verifies both junior claims and the escrow transfer in either order. [ADR 0003](programs/comfi/adrs/0003-member-voluntary-exit-and-governance-eviction.md) documents why escrow is already included in non-conferred capital.
 
 ### COMFI-AUD-16 — Closure can replace an in-use refund snapshot
 
