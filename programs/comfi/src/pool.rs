@@ -975,6 +975,10 @@ impl Pool {
     }
 
     pub fn enter_closure(&mut self) {
+        // Settlement reduces live capital. Never rebase the remaining claims.
+        if self.is_closing {
+            return;
+        }
         self.is_closing = true;
         self.is_locked = false;
         self.closing_non_conferred_basis = self.total_non_conferred_capital;
@@ -2715,19 +2719,29 @@ pub fn finalize_proposal(ctx: Context<FinalizeProposal>) -> Result<()> {
 }
 
 pub fn execute_close_pool(ctx: Context<ExecuteClosePool>) -> Result<()> {
-    let pool = &mut ctx.accounts.pool;
+    execute_close_proposal(
+        &mut ctx.accounts.pool,
+        &mut ctx.accounts.proposal,
+        ctx.accounts.vault.as_ref().map(|vault| vault.amount),
+    )
+}
+
+pub(super) fn execute_close_proposal(
+    pool: &mut Pool,
+    proposal: &mut Proposal,
+    vault_balance: Option<u64>,
+) -> Result<()> {
     pool.ensure_not_closing()?;
     require!(pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
     pool.ensure_cycle_current()?;
-    let proposal = &mut ctx.accounts.proposal;
     assert_executable(proposal, pool)?;
     match proposal.action {
         ProposalAction::ClosePool => {}
         _ => return err!(ComfiError::WrongProposalAction),
     }
     pool.enter_closure();
-    if let Some(vault) = &ctx.accounts.vault {
-        pool.snapshot_closure_vault(vault.amount);
+    if let Some(balance) = vault_balance {
+        pool.snapshot_closure_vault(balance);
     }
     proposal.state = ProposalState::Executed;
     Ok(())
@@ -10020,6 +10034,46 @@ mod tests {
         // Vault is cleanly settled down to member A's remaining 50 share in both cases
         assert_eq!(v1, 50);
         assert_eq!(v2, 50);
+    }
+
+    #[test]
+    fn repeat_closure_preserves_unpaid_claims_after_partial_settlement() {
+        for automatic in [false, true] {
+            let mut pool = create_test_pool();
+            pool.total_non_conferred_capital = 200;
+            pool.total_conferred_capital = 50;
+            if automatic {
+                pool.min_quorum_members = 2;
+                pool.funded_member_count = 1;
+                pool.auto_close_cycles_threshold = 1;
+                pool.evaluate_lock_and_auto_close(Pubkey::new_unique());
+            } else {
+                pool.enter_closure();
+            }
+            assert!(pool.is_closing);
+            pool.snapshot_closure_vault(100);
+
+            // The first senior claim of 80 receives 40. The two unpaid
+            // senior claims must still divide the remaining 60 at 50%.
+            pool.total_non_conferred_capital -= 40;
+            let mut second = deadline_proposal(pool.global, pool.current_cycle, 1);
+            second.action = ProposalAction::ClosePool;
+            second.state = ProposalState::Executable;
+            assert_eq!(
+                pool_handlers::execute_close_proposal(&mut pool, &mut second, Some(60)).unwrap_err(),
+                ComfiError::PoolIsClosing.into()
+            );
+            assert!(second.state == ProposalState::Executable);
+            pool.enter_closure();
+            pool.snapshot_closure_vault(60);
+            assert_eq!(pool.closing_vault_basis, 100);
+            assert_eq!(pool.closing_non_conferred_basis, 200);
+            assert_eq!(pool.closing_conferred_pool_capital, 50);
+            let refunds = [70, 50].map(|share| {
+                share * pool.closing_vault_basis / pool.closing_non_conferred_basis
+            });
+            assert_eq!(refunds, [35, 25]);
+        }
     }
 
     #[test]

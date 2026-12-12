@@ -99,7 +99,7 @@
 - [ ] [Claimed: Codex-Duration | Deadline: 2026-12-12T16:16:00Z] COMFI-AUD-18: Bound cycle durations on create and update and recover invalid legacy cycles.
 - [x] [Completed: Codex-Vault] COMFI-AUD-15: Accept existing canonical pool vaults and reject mismatched accounts.
 - [ ] [Claimed: Codex-Escrow | Deadline: 2026-12-12T16:16:00Z] COMFI-AUD-17: Verify both payout orders from a real escrowed eviction and document accounting.
-- [ ] [Claimed: Codex-Closure | Deadline: 2026-12-12T16:16:00Z] COMFI-AUD-16: Preserve the first closure basis and reject repeat closure after partial settlement.
+- [x] [Completed: Codex-Closure] COMFI-AUD-16: Preserve the first closure basis and reject repeat closure after partial settlement.
 - [x] [Completed: Subagent-AUD-04] COMFI-AUD-04: Enforce refund idempotency and reject post-closure eviction
 - [x] [Completed: Subagent-AUD-03] COMFI-AUD-03: Attribute authorized withdrawals to group benefit and reserve senior liabilities in closure
 - [x] [Completed: Subagent-aud03] COMFI-AUD-03: Share spend benefits across funded members, exempt capped spenders, and reserve escrow once.

@@ -6,17 +6,10 @@ Open findings are listed first. Original December 1 audit details are available 
 
 | ID | Severity | Impact |
 | --- | --- | --- |
-| [COMFI-AUD-16](#comfi-aud-16--closure-can-replace-an-in-use-refund-snapshot) | High | A second approved closure can overwrite closure basis state after settlement begins. |
 | [COMFI-AUD-17](#comfi-aud-17--closure-reserves-eviction-escrow-twice) | Medium | Valid junior refunds can be permanently underpaid while escrow is outstanding *(re-verify after `ae37b39`)*. |
 | [COMFI-AUD-18](#comfi-aud-18--an-accepted-duration-can-freeze-pool-operations) | High | A stored cycle duration can block rollover, voluntary exit, and governance recovery. |
 
 ## New findings
-
-### COMFI-AUD-16 — Closure can replace an in-use refund snapshot
-
-`execute_close_pool` checks the individual proposal's execution state and timing. A pool that is already closing passes the cycle check, and the handler has no separate open-pool check. While `ae37b39` guarded `snapshot_closure_vault` with `has_snapshotted_closure`, `enter_closure` still unconditionally overwrites `closing_non_conferred_basis` and `closing_conferred_pool_capital` on a second approved closure execution after settlement has begun. Each member can claim only once. [Cycle guard](programs/comfi/src/pool.rs#L923), [closure basis](programs/comfi/src/pool.rs#L931), [closure execution](programs/comfi/src/pool.rs#L2486), [claim accounting](programs/comfi/src/pool.rs#L2792).
-
-**Fix and regression** — Make closing a one-way transition and preserve the first settlement basis after manual or automatic closure. Verify that a second approved closure leaves the basis and every unpaid member's entitlement intact after a partial settlement.
 
 ### COMFI-AUD-17 — Closure reserves eviction escrow twice
 
@@ -47,6 +40,10 @@ Separately, the advertised `actionDigest` and program binding are absent from th
 **Required fix/check:** Define a shared, versioned signing payload with action-argument/domain binding, canonical binary encoding, Ed25519 signing, explicit ID/expiry conversion, and transaction construction. Test one API-issued quote through the real instruction, plus altered arguments, wrong authority/program, expiry, and replay rejection. Keep enrollment/capacity quotes documented as unsupported until corresponding program instructions exist.
 
 ## Resolved findings
+
+### COMFI-AUD-16 — Closure can replace an in-use refund snapshot
+
+[Closure](programs/comfi/src/pool.rs) now preserves its original basis even if the shared transition is called repeatedly. The handler already rejected repeated proposal execution. A regression verifies both manual and automatic closure after partial settlement.
 
 ### COMFI-AUD-15 — An existing vault can block all new pools
 
