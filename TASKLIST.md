@@ -96,7 +96,7 @@
 
 ## 9. Backend Audit Remediation
 - [x] [Completed: Codex-AUD-19] [COMFI-AUD-19](ISSUES.md#comfi-aud-19--the-testing-api-delegates-local-signers-to-http-callers): Restrict the signing API to authenticated fixture use on the intended local validator. Enforce a request-origin policy and a body-size limit at the route. Verify that unauthenticated and cross-origin requests are rejected before loading keys or reaching the RPC.
-- [ ] [Claimed: Codex-Duration | Deadline: 2026-12-12T16:16:00Z] COMFI-AUD-18: Bound cycle durations on create and update and recover invalid legacy cycles.
+- [x] [Completed: Codex-Duration] COMFI-AUD-18: Bound cycle durations on create and update and recover invalid legacy cycles.
 - [x] [Completed: Codex-Vault] COMFI-AUD-15: Accept existing canonical pool vaults and reject mismatched accounts.
 - [x] [Completed: Codex-Escrow] COMFI-AUD-17: Verify both payout orders from a real escrowed eviction and document accounting.
 - [x] [Completed: Codex-Closure] COMFI-AUD-16: Preserve the first closure basis and reject repeat closure after partial settlement.

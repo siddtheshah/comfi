@@ -840,7 +840,26 @@ pub struct PoolAutoClosedEvent {
     pub consecutive_locked_cycles: u64,
 }
 
+const MAX_CYCLE_SECONDS: i64 = 366 * 86_400;
+
+pub(crate) fn validate_cycle_duration(seconds: i64) -> Result<()> {
+    require!((1..=MAX_CYCLE_SECONDS).contains(&seconds), ComfiError::InvalidCycleDuration);
+    Ok(())
+}
+
 impl Pool {
+    // Older programs accepted any positive i64. Use the same bounded period
+    // for freshness, rollover and proposals until rollover persists the repair.
+    pub(crate) fn effective_cycle_duration(&self) -> i64 {
+        self.cycle_duration_seconds.min(MAX_CYCLE_SECONDS)
+    }
+
+    fn next_cycle_start(&self) -> Result<i64> {
+        self.cycle_started_at
+            .checked_add(self.effective_cycle_duration())
+            .ok_or_else(|| error!(ComfiError::MathOverflow))
+    }
+
     pub const BASE_SPACE: usize = 8 + 567;
     pub const SPACE: usize = Self::BASE_SPACE + ClosureClaims::SPACE;
 
@@ -954,10 +973,7 @@ impl Pool {
                 self.rollover_cursor.is_none(),
                 ComfiError::CycleRollRequired
             );
-            let next_start = self
-                .cycle_started_at
-                .checked_add(self.cycle_duration_seconds)
-                .ok_or(ComfiError::MathOverflow)?;
+            let next_start = self.next_cycle_start()?;
             require!(
                 current_timestamp < next_start,
                 ComfiError::CycleRollRequired
@@ -1045,9 +1061,10 @@ impl Pool {
     }
 
     pub fn apply_pending_config(&mut self) {
+        self.cycle_duration_seconds = self.effective_cycle_duration();
         if self.has_pending_config {
             self.vote_threshold = self.pending_vote_threshold;
-            self.cycle_duration_seconds = self.pending_cycle_duration_seconds;
+            self.cycle_duration_seconds = self.pending_cycle_duration_seconds.min(MAX_CYCLE_SECONDS);
             self.member_obligation_amount = self.pending_member_obligation_amount;
             self.spender_limit_deadline_cycles = self.pending_spender_limit_deadline_cycles;
             self.withdrawal_deadline_cycles = self.pending_withdrawal_deadline_cycles;
@@ -1574,6 +1591,31 @@ pub enum ProposalAction {
 }
 
 impl ProposalAction {
+    fn validate_configuration(&self) -> Result<()> {
+        if let ProposalAction::ConfigurationModification {
+            vote_threshold,
+            cycle_duration_seconds,
+            spender_limit_deadline_cycles,
+            withdrawal_deadline_cycles,
+            config_modification_deadline_cycles,
+            ..
+        } = *self
+        {
+            validate_cycle_duration(cycle_duration_seconds)?;
+            require!(
+                vote_threshold >= 5001 && vote_threshold <= 10_000,
+                ComfiError::InvalidVoteThreshold
+            );
+            require!(
+                spender_limit_deadline_cycles > 0
+                    && withdrawal_deadline_cycles > 0
+                    && config_modification_deadline_cycles > 0,
+                ComfiError::InvalidProposalDeadline
+            );
+        }
+        Ok(())
+    }
+
     pub fn is_automation_action(&self) -> bool {
         matches!(
             self,
@@ -2217,10 +2259,7 @@ pub fn roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
 
     let ending_cycle = pool.rollover_ending_cycle();
     if pool.rollover_cursor.is_none() {
-        let next_start = pool
-            .cycle_started_at
-            .checked_add(pool.cycle_duration_seconds)
-            .ok_or(ComfiError::MathOverflow)?;
+        let next_start = pool.next_cycle_start()?;
         require!(
             pool.testing_enabled || Clock::get()?.unix_timestamp >= next_start,
             ComfiError::CycleNotReady
@@ -2505,25 +2544,7 @@ pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> 
             )
         };
     require!(deadline_cycles > 0, ComfiError::InvalidProposalDeadline);
-    if let ProposalAction::ConfigurationModification {
-        vote_threshold,
-        spender_limit_deadline_cycles,
-        withdrawal_deadline_cycles,
-        config_modification_deadline_cycles,
-        ..
-    } = action
-    {
-        require!(
-            vote_threshold >= 5001 && vote_threshold <= 10_000,
-            ComfiError::InvalidVoteThreshold
-        );
-        require!(
-            spender_limit_deadline_cycles > 0
-                && withdrawal_deadline_cycles > 0
-                && config_modification_deadline_cycles > 0,
-            ComfiError::InvalidProposalDeadline
-        );
-    }
+    action.validate_configuration()?;
     let clock = Clock::get()?;
     let pool = &mut ctx.accounts.pool;
     let next_voting_cycle = pool
@@ -2536,7 +2557,7 @@ pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> 
         .checked_sub(1)
         .ok_or(ComfiError::MathOverflow)?;
     let duration_seconds = (deadline_cycles as i64)
-        .checked_mul(pool.cycle_duration_seconds)
+        .checked_mul(pool.effective_cycle_duration())
         .ok_or(ComfiError::MathOverflow)?;
 
     let proposal = &mut ctx.accounts.proposal;
@@ -2819,20 +2840,7 @@ pub fn execute_configuration_modification(
         ),
         _ => return err!(ComfiError::WrongProposalAction),
     };
-    require!(
-        vote_threshold >= 5001 && vote_threshold <= 10_000,
-        ComfiError::InvalidVoteThreshold
-    );
-    require!(
-        cycle_duration_seconds > 0,
-        ComfiError::InvalidCycleDuration
-    );
-    require!(
-        spender_limit_deadline_cycles > 0
-            && withdrawal_deadline_cycles > 0
-            && config_modification_deadline_cycles > 0,
-        ComfiError::InvalidProposalDeadline
-    );
+    proposal.action.validate_configuration()?;
 
     pool.pending_vote_threshold = vote_threshold;
     pool.pending_cycle_duration_seconds = cycle_duration_seconds;
@@ -4103,6 +4111,43 @@ mod tests {
         let mut pool_cycle_3 = pool_cycle_2.clone();
         pool_cycle_3.current_cycle = 3;
         assert!(pool_cycle_3.current_cycle > proposal.deadline_cycle);
+    }
+
+    #[test]
+    fn proposed_and_executable_configuration_reject_invalid_durations() {
+        for seconds in [-1, 0, MAX_CYCLE_SECONDS + 1, i64::MAX] {
+            let action = ProposalAction::ConfigurationModification {
+                vote_threshold: 5001,
+                cycle_duration_seconds: seconds,
+                member_obligation_amount: 10,
+                spender_limit_deadline_cycles: 1,
+                withdrawal_deadline_cycles: 1,
+                config_modification_deadline_cycles: 1,
+                spender_limit_execution_mode: ExecutionMode::OnDeadline,
+                withdrawal_execution_mode: ExecutionMode::OnDeadline,
+                config_modification_execution_mode: ExecutionMode::OnDeadline,
+            };
+            assert_eq!(action.validate_configuration().unwrap_err(), ComfiError::InvalidCycleDuration.into());
+        }
+    }
+
+    #[test]
+    fn legacy_cycle_duration_recovers_at_the_bounded_boundary() {
+        let mut pool = create_test_pool();
+        pool.cycle_started_at = 100;
+        pool.cycle_duration_seconds = i64::MAX;
+        let end = 100 + MAX_CYCLE_SECONDS;
+        assert_eq!(pool.next_cycle_start().unwrap(), end);
+        pool.ensure_cycle_current_at(end - 1).unwrap();
+        assert_eq!(pool.ensure_cycle_current_at(end).unwrap_err(), ComfiError::CycleRollRequired.into());
+        pool.apply_pending_config();
+        assert_eq!(pool.cycle_duration_seconds, MAX_CYCLE_SECONDS);
+        pool.has_pending_config = true;
+        pool.pending_cycle_duration_seconds = i64::MAX;
+        pool.apply_pending_config();
+        assert_eq!(pool.cycle_duration_seconds, MAX_CYCLE_SECONDS);
+        pool.cycle_started_at = i64::MAX;
+        assert_eq!(pool.next_cycle_start().unwrap_err(), ComfiError::MathOverflow.into());
     }
 
     #[test]

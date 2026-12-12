@@ -1572,7 +1572,7 @@ pub fn create_automation_proposal(
         .checked_sub(1)
         .ok_or(ComfiError::MathOverflow)?;
     let duration_seconds = (deadline_cycles as i64)
-        .checked_mul(pool.cycle_duration_seconds)
+        .checked_mul(pool.effective_cycle_duration())
         .ok_or(ComfiError::MathOverflow)?;
 
     let proposal = &mut ctx.accounts.proposal;

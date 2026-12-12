@@ -330,7 +330,7 @@ pub enum ComfiError {
     WrongCycle,
     #[msg("Invalid spender cycle.")]
     InvalidSpendCycle,
-    #[msg("Funding cycle duration must be positive.")]
+    #[msg("Funding cycle duration must be between 1 second and 366 days.")]
     InvalidCycleDuration,
     #[msg("The current funding cycle has not ended.")]
     CycleNotReady,

@@ -4,17 +4,19 @@
 
 Open findings are listed first. Original December 1 audit details are available at `7976e88:ISSUES.md`.
 
-| ID | Severity | Impact |
-| --- | --- | --- |
-| [COMFI-AUD-18](#comfi-aud-18--an-accepted-duration-can-freeze-pool-operations) | High | A stored cycle duration can block rollover, voluntary exit, and governance recovery. |
+## Open findings
 
-## New findings
+### COMFI-AUD-20 — Oversized proposal deadlines can disable governance
 
-### COMFI-AUD-18 — An accepted duration can freeze pool operations
+**High · source verified.** [Creation](programs/comfi/src/deployer.rs) and [configuration changes](programs/comfi/src/pool.rs) accept any positive deadline count. Proposal creation adds that count to the voting cycle and multiplies its signed conversion by the cycle duration. A configuration deadline of `u64::MAX` overflows the cycle addition, preventing subsequent configuration proposals, including repairs. [Automation proposals](programs/comfi/src/automation.rs) also use signed conversion.
 
-Pool creation and governance configuration updates accept any positive `i64` cycle duration. Both rollover and the cycle freshness guard later add that duration to the cycle start using checked arithmetic. If the sum overflows after initialization or after an approved update takes effect, rollover and the operations that depend on a current cycle fail. Those operations include voluntary exit, executing closure, and proposing or executing a corrective configuration change. A faulty update can therefore strand an existing pool's funds. Staging an update requires governance approval. [Creation validation](programs/comfi/src/deployer.rs#L48), [cycle guard](programs/comfi/src/pool.rs#L897), [rollover](programs/comfi/src/pool.rs#L1952), [configuration execution](programs/comfi/src/pool.rs#L2498), [voluntary exit](programs/comfi/src/pool.rs#L2820).
+Bound deadlines at every input, use checked conversion, and provide recovery for existing values. Test proposal creation and corrective governance at and above each limit.
 
-**Fix and regression** — Define a practical upper bound and use shared validation on creation and configuration updates. Cover overflow at the rollover boundary and a migration or recovery path for pools that already store invalid durations.
+### COMFI-AUD-21 — Escrow and ordinary refunds use different shortfall rules
+
+**Conditional · reachability unverified.** In [pool settlement](programs/comfi/src/pool.rs), ordinary senior claims share a shortfall proportionally while eviction escrow requests its full face value. With a vault of 50 and senior claims of 60 plus 40 escrow, the ordinary claim calculates 30. Paying escrow first leaves only 10. Paying the ordinary claim first leaves too little to transfer 40. The funded eviction regression for AUD-17 does not cover this state.
+
+Establish whether a supported flow or legacy pool can enter this state. Define one priority rule for both handlers and check both claim orders against that rule.
 
 ## Continuing security findings
 
@@ -33,6 +35,10 @@ Separately, the advertised `actionDigest` and program binding are absent from th
 **Required fix/check:** Define a shared, versioned signing payload with action-argument/domain binding, canonical binary encoding, Ed25519 signing, explicit ID/expiry conversion, and transaction construction. Test one API-issued quote through the real instruction, plus altered arguments, wrong authority/program, expiry, and replay rejection. Keep enrollment/capacity quotes documented as unsupported until corresponding program instructions exist.
 
 ## Resolved findings
+
+### COMFI-AUD-18 — An accepted duration can freeze pool operations
+
+[Creation](programs/comfi/src/deployer.rs) and [governance](programs/comfi/src/pool.rs) accept 1 second through 366 days. The program and keeper treat oversized legacy periods as 366 days from the original start. Rollover persists the bounded duration and caps previously staged values.
 
 ### COMFI-AUD-17 — Closure reserves eviction escrow twice
 

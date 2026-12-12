@@ -51,7 +51,10 @@ export function getPoolTiming(pool: any): PoolTiming {
   if (rawDuration === undefined || rawDuration === null) {
     throw new Error('Pool missing cycleDurationSeconds / cycleDuration')
   }
-  const cycleDurationSeconds = new BN(rawDuration.toString())
+  const duration = new BN(rawDuration.toString())
+  if (duration.lten(0)) throw new Error('Cycle duration must be positive')
+  // Match the program's recovery boundary for oversized legacy cycles.
+  const cycleDurationSeconds = BN.min(duration, new BN(366 * 86400))
 
   const rawStart = pool.cycleStartedAt ?? pool.cycle_started_at ?? pool.startTime ?? pool.start_time
   if (rawStart === undefined || rawStart === null) {

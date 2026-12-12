@@ -56,10 +56,7 @@ pub fn validate_create_pool(paused_new_pools: bool, args: &CreatePoolArgs) -> Re
         args.vote_threshold >= 5001 && args.vote_threshold <= 10_000,
         ComfiError::InvalidVoteThreshold
     );
-    require!(
-        args.cycle_duration_seconds > 0,
-        ComfiError::InvalidCycleDuration
-    );
+    crate::pool::validate_cycle_duration(args.cycle_duration_seconds)?;
     require!(
         args.spender_limit_deadline_cycles > 0,
         ComfiError::InvalidProposalDeadline
@@ -499,6 +496,17 @@ mod tests {
         args.vote_threshold = 10_001;
         let err = validate_create_pool(false, &args).unwrap_err();
         assert_eq!(err, ComfiError::InvalidVoteThreshold.into());
+    }
+
+    #[test]
+    fn create_pool_limits_cycles_to_one_leap_year() {
+        let mut args = valid_args();
+        args.cycle_duration_seconds = 366 * 86400;
+        validate_create_pool(false, &args).unwrap();
+        for invalid in [366 * 86400 + 1, i64::MAX] {
+            args.cycle_duration_seconds = invalid;
+            assert_eq!(validate_create_pool(false, &args).unwrap_err(), ComfiError::InvalidCycleDuration.into());
+        }
     }
 
     #[test]

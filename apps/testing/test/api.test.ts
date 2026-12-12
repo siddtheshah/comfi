@@ -329,6 +329,12 @@ test('getPoolTiming correctly decodes real on-chain account shape with cycleDura
   assert.equal(snakeTiming.nextStart.toNumber(), 4600)
 })
 
+test('keeper uses the program recovery boundary for legacy cycle durations', () => {
+  const pool = { currentCycle: 1, cycleStartedAt: 100, cycleDurationSeconds: '9223372036854775807' }
+  assert.equal(getPoolTiming(pool).nextStart.toNumber(), 100 + 366 * 86400)
+  assert.throws(() => getPoolTiming({ ...pool, cycleDurationSeconds: 0 }), /Cycle duration must be positive/)
+})
+
 test('getPoolTiming supports backward-compatible legacy account shape', () => {
   const legacyPool = {
     currentCycle: 1,
