@@ -96,6 +96,7 @@
 
 ## 9. Backend Audit Remediation
 - [x] [Completed: Codex-AUD-19] [COMFI-AUD-19](ISSUES.md#comfi-aud-19--the-testing-api-delegates-local-signers-to-http-callers): Restrict the signing API to authenticated fixture use on the intended local validator. Enforce a request-origin policy and a body-size limit at the route. Verify that unauthenticated and cross-origin requests are rejected before loading keys or reaching the RPC.
+- [ ] [Claimed: Codex-Escrow | Deadline: 2026-12-12T16:16:00Z] COMFI-AUD-17: Verify both payout orders from a real escrowed eviction and document accounting.
 - [ ] [Claimed: Codex-Closure | Deadline: 2026-12-12T16:16:00Z] COMFI-AUD-16: Preserve the first closure basis and reject repeat closure after partial settlement.
 - [x] [Completed: Subagent-AUD-04] COMFI-AUD-04: Enforce refund idempotency and reject post-closure eviction
 - [x] [Completed: Subagent-AUD-03] COMFI-AUD-03: Attribute authorized withdrawals to group benefit and reserve senior liabilities in closure
