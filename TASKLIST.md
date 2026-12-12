@@ -95,6 +95,7 @@
 - [x] [Completed: Codex-Backend-Audit] Audit current ComFi and UserAccount setup on next-release; leave verified findings in ISSUES.md and clear resolved issues.
 
 ## 9. Backend Audit Remediation
+- [ ] [Claimed: Codex-Deadlines | Deadline: 2026-12-12T21:06:23Z] COMFI-AUD-20: Bound proposal deadlines and recover governance for legacy pools.
 - [x] [Completed: Codex-AUD-19] [COMFI-AUD-19](https://github.com/siddtheshah/comfi/blob/2ea98b2ce97b95abddbc1c63a7f1e468a9940793/ISSUES.md#comfi-aud-19--the-testing-api-delegates-local-signers-to-http-callers): Restrict the signing API to authenticated fixture use on the intended local validator. Enforce a request-origin policy and a body-size limit at the route. Verify that unauthenticated and cross-origin requests are rejected before loading keys or reaching the RPC.
 - [x] [Completed: Codex-Issues] Keep only open findings in ISSUES.md and preserve historical task links.
 - [x] [Completed: Codex-Duration] COMFI-AUD-18: Bound cycle durations on create and update and recover invalid legacy cycles.
