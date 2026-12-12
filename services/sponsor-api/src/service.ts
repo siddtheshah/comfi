@@ -23,6 +23,37 @@ const address = (value: string, field: string): void => {
   if (!BASE58_ADDRESS.test(value)) throw new SponsorError("INVALID_REQUEST", `${field} must be a Solana base58 address`);
 };
 
+function parseEnrollmentRequest(body: unknown): EnrollmentQuoteRequest {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    throw new SponsorError("INVALID_REQUEST", "enrollment request must be an object");
+  }
+  const fields = body as Record<string, unknown>;
+  const { operation, pool } = fields;
+  if (typeof pool !== "string") throw new SponsorError("INVALID_REQUEST", "pool must be a string");
+  address(pool, "pool");
+
+  if (operation === "join_pool") {
+    const { member, proposedDepositAtomic, createUsdcAta, invitationId } = fields;
+    if (typeof member !== "string" || typeof proposedDepositAtomic !== "string" || typeof createUsdcAta !== "boolean") {
+      throw new SponsorError("INVALID_REQUEST", "joining requires a member, atomic deposit string and boolean createUsdcAta");
+    }
+    address(member, "member");
+    if (invitationId !== undefined && (typeof invitationId !== "string" || !invitationId.trim())) {
+      throw new SponsorError("INVALID_REQUEST", "invitationId must be a nonempty string");
+    }
+    return { operation, pool, member, proposedDepositAtomic, createUsdcAta, invitationId };
+  }
+  if (operation === "increase_member_cap") {
+    const { requestedMemberCap, additionalSponsoredSlots } = fields;
+    if (typeof requestedMemberCap !== "number" || !Number.isSafeInteger(requestedMemberCap) || requestedMemberCap < 1 ||
+        typeof additionalSponsoredSlots !== "number" || !Number.isSafeInteger(additionalSponsoredSlots) || additionalSponsoredSlots < 1) {
+      throw new SponsorError("INVALID_REQUEST", "requestedMemberCap and additionalSponsoredSlots must be positive safe integers");
+    }
+    return { operation, pool, requestedMemberCap, additionalSponsoredSlots };
+  }
+  throw new SponsorError("INVALID_REQUEST", "unsupported enrollment operation");
+}
+
 export class SponsorQuoteService {
   private readonly ttlMs: number;
   private readonly now: () => Date;
@@ -58,15 +89,14 @@ export class SponsorQuoteService {
     return this.sign(quote);
   }
 
-  async issueEnrollmentQuote(request: EnrollmentQuoteRequest): Promise<SignedQuote<JoinEnrollmentQuote | CapacityEnrollmentQuote>> {
-    address(request.pool, "pool");
+  async issueEnrollmentQuote(body: unknown): Promise<SignedQuote<JoinEnrollmentQuote | CapacityEnrollmentQuote>> {
+    const request = parseEnrollmentRequest(body);
     const policy = await this.poolOrThrow(request.pool);
     if (request.operation === "join_pool") return this.issueJoinQuote(request, policy);
     return this.issueCapacityQuote(request, policy);
   }
 
   private async issueJoinQuote(request: Extract<EnrollmentQuoteRequest, { operation: "join_pool" }>, policy: Awaited<ReturnType<SponsorQuoteService["poolOrThrow"]>>): Promise<SignedQuote<JoinEnrollmentQuote>> {
-    address(request.member, "member");
     if (policy.sponsoredEnrollmentSlots < 1 || policy.currentMemberCount >= policy.memberCap) throw new SponsorError("POLICY_DENIED", "pool has no sponsored enrollment capacity");
     const hasDeposit = atomic(request.proposedDepositAtomic, "proposedDeposit") >= atomic(policy.minimumJoinDepositAtomic, "minimumJoinDeposit");
     const invitationApproved = request.invitationId && this.options.policies.isInvitationApproved
@@ -81,8 +111,8 @@ export class SponsorQuoteService {
   }
 
   private async issueCapacityQuote(request: Extract<EnrollmentQuoteRequest, { operation: "increase_member_cap" }>, policy: Awaited<ReturnType<SponsorQuoteService["poolOrThrow"]>>): Promise<SignedQuote<CapacityEnrollmentQuote>> {
-    if (!Number.isSafeInteger(request.requestedMemberCap) || request.requestedMemberCap <= policy.memberCap) throw new SponsorError("INVALID_REQUEST", "requestedMemberCap must increase the current cap");
-    if (!Number.isSafeInteger(request.additionalSponsoredSlots) || request.additionalSponsoredSlots < 1 || request.additionalSponsoredSlots > request.requestedMemberCap - policy.memberCap) throw new SponsorError("INVALID_REQUEST", "additionalSponsoredSlots must fit the capacity increase");
+    if (request.requestedMemberCap <= policy.memberCap) throw new SponsorError("INVALID_REQUEST", "requestedMemberCap must increase the current cap");
+    if (request.additionalSponsoredSlots > request.requestedMemberCap - policy.memberCap) throw new SponsorError("INVALID_REQUEST", "additionalSponsoredSlots must fit the capacity increase");
     const enrollmentFeeAtomic = this.options.enrollmentPricing.quoteCapacityIncrease({ currentMemberCap: policy.memberCap, requestedMemberCap: request.requestedMemberCap, additionalSponsoredSlots: request.additionalSponsoredSlots });
     atomic(enrollmentFeeAtomic, "enrollmentFee");
     return this.sign({

@@ -1,4 +1,4 @@
-import { SponsorError, type ActionQuoteRequest, type EnrollmentQuoteRequest, type SignedQuote, type SponsoredActionQuote, type SponsoredActionQuoteResponse } from "./types.js";
+import { SponsorError, type ActionQuoteRequest, type SignedQuote, type SponsoredActionQuote, type SponsoredActionQuoteResponse } from "./types.js";
 import { SponsorQuoteService } from "./service.js";
 
 export interface HttpRequest { method: string; path: string; body?: unknown; }
@@ -15,7 +15,7 @@ export function createSponsorApi(service: SponsorQuoteService) {
     try {
       if (request.method !== "POST") return { status: 405, body: { error: { code: "METHOD_NOT_ALLOWED" } } };
       if (request.path === "/v1/quotes/actions") return { status: 201, body: actionQuoteResponse(await service.issueActionQuote(request.body as ActionQuoteRequest)) };
-      if (request.path === "/v1/quotes/enrollment") return { status: 201, body: await service.issueEnrollmentQuote(request.body as EnrollmentQuoteRequest) };
+      if (request.path === "/v1/quotes/enrollment") return { status: 201, body: await service.issueEnrollmentQuote(request.body) };
       return { status: 404, body: { error: { code: "NOT_FOUND" } } };
     } catch (error) {
       if (error instanceof SponsorError) return { status: error.code === "POOL_NOT_FOUND" ? 404 : 422, body: { error: { code: error.code, message: error.message } } };
