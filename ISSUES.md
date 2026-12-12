@@ -1,23 +1,16 @@
 # ComFi security audit
 
-**December 1, 2026** · `next-release` (audited at `763b5e9`, reconciled with `origin/next-release` at `e667f3a`)
+**Updated December 12, 2026** · `next-release`
 
-This review covers implemented authorization, fund custody, settlement, and availability in the ComFi and UserAccount programs and their supporting clients. Five new findings from the December 1 review are listed below, followed by the remaining open findings from the prior audit (available in Git at `517da54:ISSUES.md` and updated through `e667f3a`). Findings resolved on `origin/next-release` (`COMFI-AUD-05`, `COMFI-AUD-08`, `COMFI-AUD-09`, `COMFI-AUD-11`, `COMFI-AUD-12`, `COMFI-AUD-13`, `COMFI-SEC-03`) are omitted.
+Open findings are listed first. Original December 1 audit details are available at `7976e88:ISSUES.md`.
 
 | ID | Severity | Impact |
 | --- | --- | --- |
-| [COMFI-AUD-15](#comfi-aud-15--an-existing-vault-can-block-all-new-pools) | High | Pool creation can stall at the shared next pool ID. |
 | [COMFI-AUD-16](#comfi-aud-16--closure-can-replace-an-in-use-refund-snapshot) | High | A second approved closure can overwrite closure basis state after settlement begins. |
 | [COMFI-AUD-17](#comfi-aud-17--closure-reserves-eviction-escrow-twice) | Medium | Valid junior refunds can be permanently underpaid while escrow is outstanding *(re-verify after `ae37b39`)*. |
 | [COMFI-AUD-18](#comfi-aud-18--an-accepted-duration-can-freeze-pool-operations) | High | A stored cycle duration can block rollover, voluntary exit, and governance recovery. |
 
 ## New findings
-
-### COMFI-AUD-15 — An existing vault can block all new pools
-
-`CreatePool` derives the new pool from the shared `GlobalConfig.next_pool_id` and requires unconditional initialization of the pool's associated token account (ATA). The ATA program allows account creation without the vault authority's signature. It rejects the ordinary create operation if the correct ATA already exists. The failed ComFi transaction leaves the counter unchanged, so unrelated creators still target the same blocked pool ID. Existing pools can continue operating. [Pool and vault constraints](programs/comfi/src/deployer.rs#L187), [counter advance](programs/comfi/src/deployer.rs#L364), [SPL ATA processor](https://github.com/solana-program/associated-token-account/blob/main/program/src/processor.rs#L43-L97).
-
-**Fix and regression** — Create or validate the canonical ATA idempotently, checking its token program, mint, address, and pool authority. Keep initialization of Pool and Member accounts one-time. Verify that an existing valid ATA allows pool creation and that a mismatched token account is rejected.
 
 ### COMFI-AUD-16 — Closure can replace an in-use refund snapshot
 
@@ -54,6 +47,10 @@ Separately, the advertised `actionDigest` and program binding are absent from th
 **Required fix/check:** Define a shared, versioned signing payload with action-argument/domain binding, canonical binary encoding, Ed25519 signing, explicit ID/expiry conversion, and transaction construction. Test one API-issued quote through the real instruction, plus altered arguments, wrong authority/program, expiry, and replay rejection. Keep enrollment/capacity quotes documented as unsupported until corresponding program instructions exist.
 
 ## Resolved findings
+
+### COMFI-AUD-15 — An existing vault can block all new pools
+
+[Pool creation](programs/comfi/src/deployer.rs) now initializes only a missing canonical ATA. Pool and member initialization remain one-time. The [localnet regression](scripts/create-test-pool.mjs) with `--operation=next --test-existing-vault` rejects a different owner and creates the pool using its pre-existing vault.
 
 ### COMFI-AUD-19 — The testing API delegates local signers to HTTP callers
 

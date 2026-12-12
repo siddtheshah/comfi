@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -165,7 +166,7 @@ if (!poolAccount) {
   const parsedExecMode = argumentValue('exec-mode') ?? process.env.COMFI_EXEC_MODE ?? 'on_deadline';
   const execModeArg = parsedExecMode === 'threshold_met' ? { thresholdMet: {} } : { onDeadline: {} };
 
-  await program.methods.createPool({
+  const create = (vaultAddress) => program.methods.createPool({
     memberCap: parsedCap,
     minimumDeposit: new BN(parsedMinDeposit.toString()),
     memberObligationAmount: new BN(parsedObligation.toString()),
@@ -186,8 +187,16 @@ if (!poolAccount) {
     spenderLimitExecutionMode: execModeArg,
     withdrawalExecutionMode: execModeArg,
     configModificationExecutionMode: execModeArg,
-  }).accounts({ creator: creator.publicKey, global, creatorUsdc: creatorUsdc.address, treasuryUsdc: treasury.address, pool, vault, usdcMint: mint, creatorMember }).signers([creator]).rpc();
+  }).accounts({ creator: creator.publicKey, global, creatorUsdc: creatorUsdc.address, treasuryUsdc: treasury.address, pool, vault: vaultAddress, usdcMint: mint, creatorMember }).signers([creator]).rpc();
+  if (process.argv.includes('--test-existing-vault')) {
+    const existing = await getOrCreateAssociatedTokenAccount(connection, administrator, mint, pool, true);
+    assert(existing.address.equals(vault));
+    await assert.rejects(create(creatorUsdc.address), error => error.error?.errorCode?.code === 'ConstraintTokenOwner');
+    assert.equal(await program.account.pool.fetchNullable(pool), null);
+  }
+  await create(vault);
   poolAccount = await program.account.pool.fetch(pool);
+  assert(poolAccount.vault.equals(vault));
 }
 state = { mint: mint.toBase58(), pool: pool.toBase58() };
 await writeFile(statePath, JSON.stringify(state, null, 2), 'utf8');

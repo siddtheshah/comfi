@@ -193,7 +193,7 @@ pub struct CreatePool<'info> {
     )]
     pub pool: Box<Account<'info, Pool>>,
     #[account(
-        init,
+        init_if_needed,
         payer = creator,
         associated_token::mint = usdc_mint,
         associated_token::authority = pool
