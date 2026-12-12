@@ -24,7 +24,7 @@ This monorepo is organized into the following packages and services:
 | Package | Path | Description |
 | :--- | :--- | :--- |
 | **`@comfi/web`** | [`apps/web`](./apps/web) | Member web application (React, Vite, TypeScript) for pool exploration, multi-wallet connections, governance voting, and treasury management. |
-| **`@comfi/testing`** | [`apps/testing`](./apps/testing) | Developer test console and governance action simulator running on localnet and devnet. |
+| **`@comfi/testing`** | [`apps/testing`](./apps/testing) | Developer test console and governance action simulator for localnet fixtures. |
 | **`@comfi/sponsor-api`** | [`services/sponsor-api`](./services/sponsor-api) | Bounded, HMAC-signed transaction sponsorship and capacity-enrollment quote microservice. |
 | **`comfi`** | [`programs/comfi`](./programs/comfi) | Anchor smart contract guarding USDC vaults, member accounts, cycles, and governance proposals. |
 
@@ -45,6 +45,12 @@ The app’s **Automations** (`Automation deployers`) page allows service provide
 Each provider implements the on-chain `AutomationDeployerHeader` and `AutomationHeader` wire contract (`programs/comfi/src/automation.rs`) under its own Solana program and registers a client adapter in `AutomationDeployerFactory`. [Adapters and samples](apps/web/src/automation-deployers.ts) · [Reference provider program](programs/reference-automations/src/lib.rs) · [ADR 0007](programs/comfi/adrs/0007-pool-service-automations.md)
 
 To verify the full cross-program lifecycle on localnet—including deployer creation, per-pool instance deployment, parent-deployer slot/reviewer interaction, `PoolAutomationVault` funding, `pull_automation_sol` settlement, automation-originated `InvokeAutomation` proposals, and `UninstallAutomation`—run `npm run localnet:setup`, create a fresh cycle-zero pool with `npm run localnet:create-test-pool` (or `node scripts/create-test-pool.mjs --operation=next`), and run `node scripts/verify-automation-localnet.mjs`.
+
+## Local testing console
+
+After localnet setup, run `npm run dev:testing` and open the loopback URL printed by Vite. Sign in with username `fixture` and the random password printed in that terminal. Restarting the server rotates the password. Keep the terminal output private and avoid forwarding the port.
+
+The console uses fixture keys in `.localnet` and only accepts the local validator at `http://127.0.0.1:8899` (also accepts `localhost:8899` over HTTP). Unset remote `VITE_SOLANA_RPC` or `COMFI_LOCALNET_RPC` overrides before starting it. Action requests require the console's exact HTTP origin and a JSON body of at most 16 KiB.
 
 ## Testing & Verification
 

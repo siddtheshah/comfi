@@ -95,7 +95,7 @@
 - [x] [Completed: Codex-Backend-Audit] Audit current ComFi and UserAccount setup on next-release; leave verified findings in ISSUES.md and clear resolved issues.
 
 ## 9. Backend Audit Remediation
-- [ ] [Claimed: Codex-AUD-19 | Deadline: 2026-12-12T15:10:02Z] [COMFI-AUD-19](ISSUES.md#comfi-aud-19--the-testing-api-delegates-local-signers-to-http-callers): Restrict the signing API to authenticated fixture use on the intended local validator. Enforce a request-origin policy and a body-size limit at the route. Verify that unauthenticated and cross-origin requests are rejected before loading keys or reaching the RPC.
+- [x] [Completed: Codex-AUD-19] [COMFI-AUD-19](ISSUES.md#comfi-aud-19--the-testing-api-delegates-local-signers-to-http-callers): Restrict the signing API to authenticated fixture use on the intended local validator. Enforce a request-origin policy and a body-size limit at the route. Verify that unauthenticated and cross-origin requests are rejected before loading keys or reaching the RPC.
 - [x] [Completed: Subagent-AUD-04] COMFI-AUD-04: Enforce refund idempotency and reject post-closure eviction
 - [x] [Completed: Subagent-AUD-03] COMFI-AUD-03: Attribute authorized withdrawals to group benefit and reserve senior liabilities in closure
 - [x] [Completed: Subagent-aud03] COMFI-AUD-03: Share spend benefits across funded members, exempt capped spenders, and reserve escrow once.

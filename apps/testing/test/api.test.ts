@@ -1,3 +1,6 @@
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { consoleApi, fixtureRpcUrl } from '../src/backend/console-api.ts'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import BN from 'bn.js'
@@ -874,4 +877,65 @@ test('Negative & Escalation Tests: rejects and escalates on invalid parameters w
     () => executeAction('roll_cycle', { poolAddress: pkA.toBase58(), chunkSize: -1 }),
     /Invalid chunkSize: must be a positive integer/
   )
+})
+
+test('fixture RPC accepts only the local validator and pins localhost to IPv4', () => {
+  assert.equal(fixtureRpcUrl(), 'http://127.0.0.1:8899')
+  assert.equal(fixtureRpcUrl('http://localhost:8899/'), fixtureRpcUrl())
+  for (const url of ['https://example.org', 'http://localhost:8000', 'http://127.0.0.1:8899/proxy', '']) {
+    assert.throws(() => fixtureRpcUrl(url), { message: 'Testing console requires the local validator at http://127.0.0.1:8899' })
+  }
+})
+
+test('console protects all fixture access before loading wallets or contacting RPC', async t => {
+  const calls: unknown[] = []
+  const backend = {
+    async getSystemStatus() { calls.push('status'); throw new Error('Unexpected status call') },
+    async getPoolDetails() { calls.push('details'); throw new Error('Unexpected details call') },
+    async executeAction(action: string, payload: unknown) { calls.push([action, payload]); return 'confirmed' },
+  }
+  assert.throws(() => consoleApi('', backend), { message: 'Missing testing console password' })
+  const handler = consoleApi('test-password', backend)
+  const server = createServer((req, res) => handler(req, res, () => res.end('console')))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  const origin = 'http://127.0.0.1:' + address.port
+  const authorization = 'Basic ' + Buffer.from('fixture:test-password').toString('base64')
+  const headers = { authorization, origin, 'Content-Type': 'application/json' }
+  const body = JSON.stringify({ action: 'set_paused', payload: { paused: true } })
+  const post = (overrides: Record<string, string>, data: BodyInit = body) =>
+    fetch(origin + '/api/action', { method: 'POST', headers: { ...headers, ...overrides }, body: data, duplex: 'half' })
+
+  for (const path of ['/', '/api/status', '/api/pool-details?address=fixture']) {
+    assert.equal((await fetch(origin + path)).status, 401)
+  }
+  for (const path of ['/api/status', '/api/pool-details?address=fixture']) {
+    for (const site of ['cross-site', 'same-site']) {
+      const response = await fetch(origin + path, { headers: { authorization, 'Sec-Fetch-Site': site } })
+      assert.equal(response.status, 403)
+    }
+  }
+  const missingAddress = await fetch(origin + '/api/pool-details', {
+    headers: { authorization, 'Sec-Fetch-Site': 'same-origin' },
+  })
+  assert.equal(missingAddress.status, 400)
+  assert.equal((await post({ authorization: '' })).status, 401)
+  assert.equal((await post({ authorization: 'Basic incorrect' })).status, 401)
+  assert.equal((await post({ origin: 'https://example.org' })).status, 403)
+  assert.equal((await post({ origin: 'null' })).status, 403)
+  assert.equal((await fetch(origin + '/api/action', { method: 'POST', headers: { authorization }, body })).status, 403)
+  assert.equal((await post({ 'Content-Type': 'text/plain' })).status, 415)
+  assert.equal((await post({}, '{')).status, 400)
+  assert.equal((await post({}, '{}')).status, 400)
+  const oversized = new Blob([JSON.stringify({ action: 'set_paused', padding: 'é'.repeat(8192) })])
+  assert.equal((await post({}, oversized.stream())).status, 413)
+  assert.deepEqual(calls, [])
+
+  const response = await post({})
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), { success: true, result: 'confirmed' })
+  assert.deepEqual(calls, [['set_paused', { paused: true }]])
 })

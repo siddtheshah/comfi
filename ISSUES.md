@@ -10,7 +10,6 @@ This review covers implemented authorization, fund custody, settlement, and avai
 | [COMFI-AUD-16](#comfi-aud-16--closure-can-replace-an-in-use-refund-snapshot) | High | A second approved closure can overwrite closure basis state after settlement begins. |
 | [COMFI-AUD-17](#comfi-aud-17--closure-reserves-eviction-escrow-twice) | Medium | Valid junior refunds can be permanently underpaid while escrow is outstanding *(re-verify after `ae37b39`)*. |
 | [COMFI-AUD-18](#comfi-aud-18--an-accepted-duration-can-freeze-pool-operations) | High | A stored cycle duration can block rollover, voluntary exit, and governance recovery. |
-| [COMFI-AUD-19](#comfi-aud-19--the-testing-api-delegates-local-signers-to-http-callers) | Medium | An exposed testing server lets untrusted HTTP callers use its fixture signers. |
 
 ## New findings
 
@@ -38,12 +37,6 @@ Pool creation and governance configuration updates accept any positive `i64` cyc
 
 **Fix and regression** — Define a practical upper bound and use shared validation on creation and configuration updates. Cover overflow at the rollover boundary and a migration or recovery path for pools that already store invalid durations.
 
-### COMFI-AUD-19 — The testing API delegates local signers to HTTP callers
-
-The Vite development middleware accepts unauthenticated JSON requests to its action endpoint. It accepts requests independently of content type and origin, then uses server-held keys to sign actions such as changing the global pause flag. The scope is the testing development server and the signers and cluster configured for it. A network-exposed or forwarded instance can give untrusted callers those capabilities for the configured environment. The backend accepts a configurable RPC URL. [HTTP handler](apps/testing/vite.config.ts#L42), [RPC and signers](apps/testing/src/backend/localnet.ts#L356), [administrator action](apps/testing/src/backend/localnet.ts#L755).
-
-**Fix and regression** — Restrict the signing API to authenticated fixture use on the intended local validator. Enforce a request-origin policy and a body-size limit at the route. Verify that unauthenticated and cross-origin requests are rejected before loading keys or reaching the RPC.
-
 ## Continuing security findings
 
 | ID | Severity | Impact |
@@ -61,6 +54,10 @@ Separately, the advertised `actionDigest` and program binding are absent from th
 **Required fix/check:** Define a shared, versioned signing payload with action-argument/domain binding, canonical binary encoding, Ed25519 signing, explicit ID/expiry conversion, and transaction construction. Test one API-issued quote through the real instruction, plus altered arguments, wrong authority/program, expiry, and replay rejection. Keep enrollment/capacity quotes documented as unsupported until corresponding program instructions exist.
 
 ## Resolved findings
+
+### COMFI-AUD-19 — The testing API delegates local signers to HTTP callers
+
+The [testing console](apps/testing/vite.config.ts) now requires per-session credentials and restricts the backend to the loopback validator. The [request handler](apps/testing/src/backend/console-api.ts) checks the peer, host, origin and credentials before accessing fixtures. Actions require same-origin JSON up to 16 KiB. [HTTP regression tests](apps/testing/test/api.test.ts) verify rejected requests never invoke the backend.
 
 ### UA-AUD-01 — Bootstrap identifiers are not bound to their intended initial authority
 

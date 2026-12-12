@@ -1,3 +1,4 @@
+import { fixtureRpcUrl } from './console-api.ts'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -424,13 +425,16 @@ export function buildRolloverRemainingAccounts(
 }
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')
-const rpcUrl = process.env.VITE_SOLANA_RPC ?? process.env.COMFI_LOCALNET_RPC ?? 'http://127.0.0.1:8899'
+const rpcUrl = fixtureRpcUrl(process.env.VITE_SOLANA_RPC ?? process.env.COMFI_LOCALNET_RPC)
 const programId = new PublicKey('3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP')
 const localnetDirectory = resolve(root, '.localnet')
 const usdcDecimals = 6
 const oneUsdc = 10n ** BigInt(usdcDecimals)
 
-const connection = new Connection(rpcUrl, 'confirmed')
+const connection = new Connection(rpcUrl, {
+  commitment: 'confirmed',
+  fetch: (url, options) => fetch(url, { ...options, redirect: 'error' }),
+})
 
 async function readJsonFile(path: string): Promise<any> {
   const content = await readFile(path, 'utf8')
