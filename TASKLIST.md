@@ -95,7 +95,8 @@
 - [x] [Completed: Codex-Backend-Audit] Audit current ComFi and UserAccount setup on next-release; leave verified findings in ISSUES.md and clear resolved issues.
 
 ## 9. Backend Audit Remediation
-- [x] [Completed: Codex-AUD-19] [COMFI-AUD-19](ISSUES.md#comfi-aud-19--the-testing-api-delegates-local-signers-to-http-callers): Restrict the signing API to authenticated fixture use on the intended local validator. Enforce a request-origin policy and a body-size limit at the route. Verify that unauthenticated and cross-origin requests are rejected before loading keys or reaching the RPC.
+- [x] [Completed: Codex-AUD-19] [COMFI-AUD-19](https://github.com/siddtheshah/comfi/blob/2ea98b2ce97b95abddbc1c63a7f1e468a9940793/ISSUES.md#comfi-aud-19--the-testing-api-delegates-local-signers-to-http-callers): Restrict the signing API to authenticated fixture use on the intended local validator. Enforce a request-origin policy and a body-size limit at the route. Verify that unauthenticated and cross-origin requests are rejected before loading keys or reaching the RPC.
+- [x] [Completed: Codex-Issues] Keep only open findings in ISSUES.md and preserve historical task links.
 - [x] [Completed: Codex-Duration] COMFI-AUD-18: Bound cycle durations on create and update and recover invalid legacy cycles.
 - [x] [Completed: Codex-Vault] COMFI-AUD-15: Accept existing canonical pool vaults and reject mismatched accounts.
 - [x] [Completed: Codex-Escrow] COMFI-AUD-17: Verify both payout orders from a real escrowed eviction and document accounting.
@@ -118,9 +119,9 @@
 - [x] [Completed: Subagent-principal] COMFI-AUD-09: Include partial creator deposits in consumable surplus.
 - [x] [Completed: Subagent-aud11] COMFI-AUD-11: Require eligible active membership for sponsored alias changes.
 - [x] [Completed: Subagent-aud12] COMFI-AUD-12: Preserve invalid stored wallet keys and surface recovery.
-- [x] [Completed: Codex-Sponsor] [COMFI-AUD-10](ISSUES.md#comfi-aud-10--sponsor-quotes-cannot-currently-be-consumed-by-the-program): Implement the versioned, action-bound on-chain sponsor quote signing and client flow.
+- [x] [Completed: Codex-Sponsor] [COMFI-AUD-10](https://github.com/siddtheshah/comfi/blob/2ea98b2ce97b95abddbc1c63a7f1e468a9940793/ISSUES.md#comfi-aud-10--sponsor-quotes-cannot-currently-be-consumed-by-the-program): Implement the versioned, action-bound on-chain sponsor quote signing and client flow.
 - [x] [Completed: Subagent-Balance] COMFI-AUD-13: Filter displayed balances by the deployment USDC mint.
-- [x] [Completed: Codex-UA-AUD-01] [UA-AUD-01](ISSUES.md#ua-aud-01--bootstrap-identifiers-are-not-bound-to-their-intended-initial-authority): Bind UserAccount bootstrap identity to an immutable creation authority.
+- [x] [Completed: Codex-UA-AUD-01] [UA-AUD-01](https://github.com/siddtheshah/comfi/blob/2ea98b2ce97b95abddbc1c63a7f1e468a9940793/ISSUES.md#ua-aud-01--bootstrap-identifiers-are-not-bound-to-their-intended-initial-authority): Bind UserAccount bootstrap identity to an immutable creation authority.
 - [x] [Completed: Codex-UA-AUD-02] UA-AUD-02: Verify the confirmed creation transaction during pool setup recovery.
 
 ## Pool Automations
@@ -128,4 +129,3 @@
 - [x] [Completed: Codex-Automations] Implement ADR 0007 automation publishing, AI authoring, provider deployers, sample verification, and pool attachment proposals.
 - [x] [Completed: Subagent-Automations-Architecture] Replace manifest-only automation stubs with ADR 0007 on-chain `AutomationDeployer`, `Automation` instance, `AutomationInstallation`, SOL vault/pull settlement, CPI lifecycle hooks with parent-deployer interaction, reference provider program, and downstream client/UI revisions.
 - [x] [Completed: Subagent-Automations-Cleanup] Remove remaining manifest-authoring middleware, `default_config` deployer coupling, and legacy manifest UI/skill/test artifacts so `AutomationDeployer` is a pure provider factory and configuration is authored per pool at installation time.
-- [ ] [Claimed: Codex-Issues | Deadline: 2026-12-12T15:25:00Z] Keep only open findings in ISSUES.md and preserve historical task links.
