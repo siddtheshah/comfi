@@ -11,17 +11,33 @@ Framework-independent TypeScript quote issuer for the ComFi Solana program. It i
 - `{ operation: "join_pool", pool, member, proposedDepositAtomic, createUsdcAta, invitationId? }`
 - `{ operation: "increase_member_cap", pool, requestedMemberCap, additionalSponsoredSlots }`
 
-The join quote requires an available sponsored slot plus a qualifying deposit or approved invitation. The capacity quote binds the fee paid by `execute_member_cap_increase`. Both return `{ quote, signature }`; successful responses are `201`, policy/validation failures are `422`, and absent pools are `404`.
+The join quote requires an available sponsored slot plus a qualifying deposit or approved invitation. Both enrollment operations return `{ quote, signature }` over sorted JSON. **On-chain enrollment and capacity quotes are unsupported** until the program implements corresponding verification instructions.
 
-All USDC amounts are decimal strings in native six-decimal atomic units. In V0, `set_alias` is the sole allowlisted sponsored action because it is the sole corresponding Anchor instruction. Quotes are canonically serialized with sorted JSON keys before signing. `HmacSha256QuoteSigner` is strictly a local-development adapter: production must supply an Ed25519/Solana-compatible `QuoteSigner` whose public key exactly matches `ComFiDeployer.enrollment_quote_authority` (or its configured successor).
+## Sponsored alias v1
 
-The Anchor program verifies Borsh-serialized `SponsorQuote` bytes in an Ed25519 instruction. Before enabling the production path, the signer adapter must therefore serialize the returned fields to that exact format (including a 32-byte `quoteId`, parsed public keys, atomic `chargeUsdc`, and Unix-second expiry) and sign those bytes rather than this development JSON canonicalization. An Anchor validator integration test is required for that adapter; it cannot run in the current workspace because the Solana toolchain is not installed.
+Use `Ed25519QuoteSigner` with the 32-byte seed for `GlobalConfig.quote_authority` on the server. The detached signature uses base64url. The HMAC signer only supports local development. The v1 program and client must be upgraded together. Reissue any outstanding legacy quotes.
+
+`canonicalQuote` encodes the same 210 bytes as Anchor's `SponsorQuote`, in field order. Public keys are raw 32-byte values and integers use little-endian encoding.
+
+1. Version (u8, 1), ComFi program ID, SHA-256 of the UTF-8 quote ID.
+2. Pool PDA, member PDA, action (u8, 0 for `set_alias`), SHA-256 of the 32-byte alias hash followed by the 32-byte encryption key.
+3. Charge in atomic USDC (u64), expiry in Unix seconds rounded down (i64), treasury token account.
+
+`issuedAt` is display metadata. The immediately preceding Ed25519 instruction identifies the authority. For Node clients, compute `aliasActionDigest(aliasHash, encryptionPublicKey)` before requesting the quote. Pass the flattened response to `buildSponsoredAliasTransaction(response, { programId, quoteAuthority, memberWallet, vault }, aliasHash, encryptionPublicKey)` using independently trusted account addresses. Review the pool, charge and expiry before signing with the member wallet. Supply a fee payer and recent blockhash as usual.
 
 ## Run
 
 ```sh
 npm install
 npm test
+```
+
+To verify the real transaction on a fresh isolated ComFi validator, set `COMFI_LOCALNET_STATE_DIR` to a fixture directory containing the upgrade authority as `administrator.json`. From the workspace root run:
+
+```sh
+npm run build --workspace=@comfi/sponsor-api
+node scripts/create-test-pool.mjs --operation=initialize --rpc-url=http://127.0.0.1:8899
+node scripts/user-account/test-pool-contract.mjs --sponsor-only --rpc-url=http://127.0.0.1:8899
 ```
 
 An API host should build a `SponsorQuoteService` with an indexer/finalized-chain-backed `SponsorPolicyRepository`, a production signer, and pricing loaded from the published fee schedule. Re-read finalized pool/member state immediately before issuing; also reconcile issued enrollment sponsorships against confirmed `join_pool` events. Never treat this service's policy snapshot as a substitute for the on-chain checks.

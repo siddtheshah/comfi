@@ -118,7 +118,7 @@
 - [x] [Completed: Subagent-principal] COMFI-AUD-09: Include partial creator deposits in consumable surplus.
 - [x] [Completed: Subagent-aud11] COMFI-AUD-11: Require eligible active membership for sponsored alias changes.
 - [x] [Completed: Subagent-aud12] COMFI-AUD-12: Preserve invalid stored wallet keys and surface recovery.
-- [ ] [Claimed: Codex-Sponsor | Deadline: 2026-12-12T16:16:00Z] [COMFI-AUD-10](ISSUES.md#comfi-aud-10--sponsor-quotes-cannot-currently-be-consumed-by-the-program): Implement the versioned, action-bound on-chain sponsor quote signing and client flow.
+- [x] [Completed: Codex-Sponsor] [COMFI-AUD-10](ISSUES.md#comfi-aud-10--sponsor-quotes-cannot-currently-be-consumed-by-the-program): Implement the versioned, action-bound on-chain sponsor quote signing and client flow.
 - [x] [Completed: Subagent-Balance] COMFI-AUD-13: Filter displayed balances by the deployment USDC mint.
 - [x] [Completed: Codex-UA-AUD-01] [UA-AUD-01](ISSUES.md#ua-aud-01--bootstrap-identifiers-are-not-bound-to-their-intended-initial-authority): Bind UserAccount bootstrap identity to an immutable creation authority.
 - [x] [Completed: Codex-UA-AUD-02] UA-AUD-02: Verify the confirmed creation transaction during pool setup recovery.

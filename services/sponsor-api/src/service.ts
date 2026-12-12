@@ -39,9 +39,10 @@ export class SponsorQuoteService {
   }
 
   async issueActionQuote(request: ActionQuoteRequest): Promise<SignedQuote<SponsoredActionQuote>> {
+    if (request?.action !== "set_alias") throw new SponsorError("INVALID_REQUEST", "unsupported sponsored action");
     address(request.pool, "pool");
     address(request.member, "member");
-    if (!HEX_DIGEST.test(request.actionDigest)) throw new SponsorError("INVALID_REQUEST", "actionDigest must be a SHA-256 hex digest");
+    if (typeof request.actionDigest !== "string" || !HEX_DIGEST.test(request.actionDigest)) throw new SponsorError("INVALID_REQUEST", "actionDigest must be a SHA-256 hex digest");
     const policy = await this.poolOrThrow(request.pool);
     const cap = policy.actionChargeCapAtomicByKind[request.action];
     const remaining = policy.actionAllowanceRemainingAtomicByMember[request.member];

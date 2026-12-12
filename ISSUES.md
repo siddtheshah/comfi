@@ -18,23 +18,17 @@ Bound deadlines at every input, use checked conversion, and provide recovery for
 
 Establish whether a supported flow or legacy pool can enter this state. Define one priority rule for both handlers and check both claim orders against that rule.
 
-## Continuing security findings
+### COMFI-AUD-22 — Enrollment accepts unknown operations as capacity increases
 
-| ID | Severity | Impact |
-| --- | --- | --- |
-| [COMFI-AUD-10](#comfi-aud-10--sponsor-quotes-cannot-currently-be-consumed-by-the-program) | Medium | Sponsor service has no working on-chain quote format/signing adapter. |
+**Medium · reproduced in the HTTP adapter.** [The enrollment route](services/sponsor-api/src/http.ts) passes unchecked input to [issueEnrollmentQuote](services/sponsor-api/src/service.ts). For a registered pool with cap 10, an unknown operation with requested cap 12 and one additional sponsored slot returned HTTP 201 and a signed capacity quote. A null body returned HTTP 500. These enrollment quotes are off-chain only.
+
+Validate the request shape and operation before pricing. Assert HTTP 422 for null, missing, and unknown operations and verify the signer is never called.
+
+## Resolved findings
 
 ### COMFI-AUD-10 — Sponsor quotes cannot currently be consumed by the program
 
-**Locations:** [`SponsorQuoteService.sign`](services/sponsor-api/src/service.ts#L105), [`canonicalQuote`](services/sponsor-api/src/canonical.ts#L15), [`SponsorQuote`](programs/comfi/src/pool.rs#L1300), [`verify_preceding_ed25519_quote`](programs/comfi/src/pool.rs#L95).
-
-The service signs sorted JSON strings and ships only an HMAC signer. The program verifies an Ed25519 instruction over Borsh `SponsorQuote` bytes. The schemas also disagree: UUID/string IDs versus `[u8;32]`, ISO expiry versus Unix seconds, string action versus enum, and extra service fields. A simple switch from HMAC to signing the same JSON with Ed25519 still fails the program's byte-for-byte check. There is no production adapter or transaction-level integration test in this checkout. The service README acknowledges this outstanding gap.
-
-Separately, the advertised `actionDigest` and program binding are absent from the on-chain quote, so the verifier cannot enforce the advertised binding to alias/encryption arguments and program domain after an adapter is added.
-
-**Required fix/check:** Define a shared, versioned signing payload with action-argument/domain binding, canonical binary encoding, Ed25519 signing, explicit ID/expiry conversion, and transaction construction. Test one API-issued quote through the real instruction, plus altered arguments, wrong authority/program, expiry, and replay rejection. Keep enrollment/capacity quotes documented as unsupported until corresponding program instructions exist.
-
-## Resolved findings
+The [sponsor API](services/sponsor-api/README.md) signs versioned binary quotes bound to the program, member and alias arguments. The [transaction regression](scripts/user-account/exercise-sponsor-api.mjs) checks successful execution and rejection of altered arguments, wrong authority or program, expiry and replay. Enrollment and capacity remain off-chain.
 
 ### COMFI-AUD-18 — An accepted duration can freeze pool operations
 
@@ -62,4 +56,4 @@ The previous localnet bootstrap used a caller-selected identifier, so another va
 
 ## Verification
 
-The December 1 findings are based on source tracing against the checked-out code, the locked Anchor implementation, and the upstream SPL ATA processor. Existing suites passed with `npm test`, `npm run typecheck`, and `cargo test --locked` (150 Rust tests) at `763b5e9`. That review did not verify the new findings at the transaction level or inspect live-cluster state.
+December 12 on `next-release` — 192 Node tests and 166 Rust tests passed, along with workspace type checks and Anchor release and testing builds. An isolated validator exercised existing vaults, actual eviction escrow in both payout orders and API-issued sponsor transactions. Repeated closure and legacy duration recovery were checked in Rust tests. No live cluster was used.

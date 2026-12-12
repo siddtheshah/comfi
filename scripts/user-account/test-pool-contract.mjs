@@ -13,10 +13,12 @@ import { confirmWalletTransaction } from '../../apps/web/src/transaction-confirm
 
 let rawRpcUrl;
 let allowDevnet = false;
+let sponsorOnly = false;
 let administratorPath;
 let creatorPath;
 let quoteAuthorityPath;
 for (const arg of process.argv.slice(2)) {
+  if (arg === '--sponsor-only') { sponsorOnly = true; continue; }
   if (arg === '--allow-devnet') { allowDevnet = true; continue; }
   if (arg.startsWith('--rpc-url=')) { rawRpcUrl = arg.slice('--rpc-url='.length); continue; }
   if (arg.startsWith('--administrator=')) { administratorPath = arg.slice('--administrator='.length); continue; }
@@ -78,7 +80,15 @@ async function createPool(initialDeposit, cycleDuration = 15) {
 function deposit({ pool, member, vault }, amount) {
   return program.methods.deposit(new BN(amount)).accounts({ memberWallet: creator.publicKey, global, pool, member, sourceUsdc: source.address, vault }).rpc();
 }
-const { pool, member, vault } = await createPool(20_000_000);
+const { pool, member, vault } = await createPool(20_000_000, sponsorOnly ? 300 : 15);
+if (sponsorOnly) {
+  await testSponsoredAlias(program, {
+    quoteAuthority: await keypair('quote-authority'), memberWallet: creator.publicKey,
+    global, pool, member, vault, treasuryUsdc: config.treasuryUsdc, userUsdc: source.address,
+  });
+  console.log('ComFi sponsor API transaction checks passed.');
+  process.exit(0);
+}
 const proposal = pda(text('proposal'), pool.toBuffer(), number(0));
 await program.methods.createProposal({ setSpenderLimit: { member, cap: new BN(5_000_000) } }).accounts({ proposerWallet: creator.publicKey, pool, proposer: member, proposal }).rpc();
 const cycleAddress = cycle => pda(text('cycle'), pool.toBuffer(), member.toBuffer(), number(cycle));

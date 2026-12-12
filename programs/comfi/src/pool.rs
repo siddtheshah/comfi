@@ -1641,10 +1641,13 @@ impl ProposalAction {
 /// and replay monitoring; on-chain expiry and allowance checks are decisive.
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq)]
 pub struct SponsorQuote {
+    pub version: u8,
+    pub program_id: Pubkey,
     pub quote_id: [u8; 32],
     pub pool: Pubkey,
     pub member: Pubkey,
     pub action: SponsoredAction,
+    pub action_digest: [u8; 32],
     pub charge_usdc: u64,
     pub expires_at: i64,
     pub treasury_usdc: Pubkey,
@@ -1847,6 +1850,15 @@ pub fn run_sponsored_set_alias(
     ctx.accounts.pool.ensure_not_locked()?;
     ctx.accounts.pool.ensure_cycle_current()?;
     ctx.accounts.member.ensure_sponsored_alias_eligible(&ctx.accounts.pool)?;
+    require!(
+        quote.version == 1 && quote.program_id == crate::ID,
+        ComfiError::InvalidQuoteSignature
+    );
+    let digest = solana_sha256_hasher::hashv(&[&alias_hash, &encryption_public_key]);
+    require!(
+        quote.action_digest == digest.to_bytes(),
+        ComfiError::InvalidQuoteSignature
+    );
     require!(
         quote.action == SponsoredAction::SetAlias,
         ComfiError::WrongSponsoredAction

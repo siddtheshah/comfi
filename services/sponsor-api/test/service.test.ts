@@ -21,6 +21,17 @@ test("issues a bound, signed sponsored-action quote", async () => {
   assert.equal(await signer.verify!(canonicalQuote(signed.quote), signed.signature), true);
 });
 
+test("rejects unknown sponsored actions and non-string digests", async () => {
+  const { service } = setup();
+  const request = { pool, member, action: "set_alias" as const, actionDigest: "a".repeat(64) };
+  await assert.rejects(service.issueActionQuote({ ...request, action: "unknown" as never }), {
+    code: "INVALID_REQUEST", message: "unsupported sponsored action",
+  });
+  await assert.rejects(service.issueActionQuote({ ...request, actionDigest: [request.actionDigest] as never }), {
+    code: "INVALID_REQUEST", message: "actionDigest must be a SHA-256 hex digest",
+  });
+});
+
 test("refuses action quotes above the member allowance", async () => {
   const { service } = setup("6000");
   await assert.rejects(() => service.issueActionQuote({ pool, member, action: "set_alias", actionDigest: "b".repeat(64) }), { code: "POLICY_DENIED" });

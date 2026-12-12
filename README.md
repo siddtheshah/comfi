@@ -25,7 +25,7 @@ This monorepo is organized into the following packages and services:
 | :--- | :--- | :--- |
 | **`@comfi/web`** | [`apps/web`](./apps/web) | Member web application (React, Vite, TypeScript) for pool exploration, multi-wallet connections, governance voting, and treasury management. |
 | **`@comfi/testing`** | [`apps/testing`](./apps/testing) | Developer test console and governance action simulator for localnet fixtures. |
-| **`@comfi/sponsor-api`** | [`services/sponsor-api`](./services/sponsor-api) | Bounded, HMAC-signed transaction sponsorship and capacity-enrollment quote microservice. |
+| **`@comfi/sponsor-api`** | [`services/sponsor-api`](./services/sponsor-api) | Ed25519 quotes and transaction construction for sponsored aliases. Enrollment quotes are off-chain only. |
 | **`comfi`** | [`programs/comfi`](./programs/comfi) | Anchor smart contract guarding USDC vaults, member accounts, cycles, and governance proposals. |
 
 ---

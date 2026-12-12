@@ -105,8 +105,8 @@ export type SponsoredActionQuoteResponse = SponsoredActionQuote & { signature: s
 
 export interface QuoteSigner {
   readonly publicKey: string;
-  sign(canonicalPayload: string): Promise<string>;
-  verify?(canonicalPayload: string, signature: string): Promise<boolean>;
+  sign(canonicalPayload: Uint8Array): Promise<string>;
+  verify?(canonicalPayload: Uint8Array, signature: string): Promise<boolean>;
 }
 
 export interface SponsorPolicyRepository {

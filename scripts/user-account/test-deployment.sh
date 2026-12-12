@@ -89,6 +89,7 @@ if [[ "$MODE" == pool || "$MODE" == pool-ui ]]; then
   solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program show 3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP
   node scripts/create-test-pool.mjs --rpc-url="$RPC_URL" --operation=initialize
   if [[ "$MODE" == pool ]]; then
+    npm run build --workspace=@comfi/sponsor-api
     node scripts/user-account/create-single-account.mjs --rpc-url="$RPC_URL" --payer="$TEMP_DIR/payer.json" --negative-tests
     node scripts/user-account/test-profile.mjs "$RPC_URL"
     COMFI_POOL_TEST_RPC="$RPC_URL" npx playwright test --config playwright.pool-setup.config.ts
