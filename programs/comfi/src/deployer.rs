@@ -57,18 +57,11 @@ pub fn validate_create_pool(paused_new_pools: bool, args: &CreatePoolArgs) -> Re
         ComfiError::InvalidVoteThreshold
     );
     crate::pool::validate_cycle_duration(args.cycle_duration_seconds)?;
-    require!(
-        args.spender_limit_deadline_cycles > 0,
-        ComfiError::InvalidProposalDeadline
-    );
-    require!(
-        args.withdrawal_deadline_cycles > 0,
-        ComfiError::InvalidProposalDeadline
-    );
-    require!(
-        args.config_modification_deadline_cycles > 0,
-        ComfiError::InvalidProposalDeadline
-    );
+    crate::pool::validate_proposal_deadlines(
+        args.spender_limit_deadline_cycles,
+        args.withdrawal_deadline_cycles,
+        args.config_modification_deadline_cycles,
+    )?;
     #[cfg(not(any(test, feature = "testing")))]
     require!(!args.testing_enabled, ComfiError::TestingNotEnabled);
     if args.initial_deposit >= args.member_obligation_amount {
@@ -515,6 +508,30 @@ mod tests {
         args.cycle_duration_seconds = 0;
         let err = validate_create_pool(false, &args).unwrap_err();
         assert_eq!(err, ComfiError::InvalidCycleDuration.into());
+    }
+
+    #[test]
+    fn creation_bounds_each_deadline() {
+        let max = crate::pool::MAX_DEADLINE_CYCLES;
+        let mut args = valid_args();
+        args.spender_limit_deadline_cycles = max;
+        args.withdrawal_deadline_cycles = max;
+        args.config_modification_deadline_cycles = max;
+        validate_create_pool(false, &args).unwrap();
+        for invalid in [max + 1, u64::MAX] {
+            for field in 0..3 {
+                let mut bad = args.clone();
+                match field {
+                    0 => bad.spender_limit_deadline_cycles = invalid,
+                    1 => bad.withdrawal_deadline_cycles = invalid,
+                    _ => bad.config_modification_deadline_cycles = invalid,
+                }
+                assert_eq!(
+                    validate_create_pool(false, &bad).unwrap_err(),
+                    ComfiError::InvalidProposalDeadline.into()
+                );
+            }
+        }
     }
 
     #[test]

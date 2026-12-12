@@ -352,7 +352,7 @@ pub enum ComfiError {
     InvalidQuoteSignature,
     #[msg("This pool is not enabled for testing.")]
     TestingNotEnabled,
-    #[msg("Proposal deadline cycles must be greater than zero.")]
+    #[msg("Proposal deadline must be between 1 and 366 cycles.")]
     InvalidProposalDeadline,
     #[msg("Overfunding cap exceeded.")]
     OverfundingCapExceeded,

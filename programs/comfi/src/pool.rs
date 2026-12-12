@@ -842,6 +842,16 @@ pub struct PoolAutoClosedEvent {
 
 const MAX_CYCLE_SECONDS: i64 = 366 * 86_400;
 
+// Allow a full leap year of daily votes while bounding cycle and time arithmetic.
+pub(crate) const MAX_DEADLINE_CYCLES: u64 = 366;
+
+pub(crate) fn validate_proposal_deadlines(spender: u64, withdrawal: u64, config: u64) -> Result<()> {
+    for count in [spender, withdrawal, config] {
+        require!((1..=MAX_DEADLINE_CYCLES).contains(&count), ComfiError::InvalidProposalDeadline);
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_cycle_duration(seconds: i64) -> Result<()> {
     require!((1..=MAX_CYCLE_SECONDS).contains(&seconds), ComfiError::InvalidCycleDuration);
     Ok(())
@@ -852,6 +862,21 @@ impl Pool {
     // for freshness, rollover and proposals until rollover persists the repair.
     pub(crate) fn effective_cycle_duration(&self) -> i64 {
         self.cycle_duration_seconds.min(MAX_CYCLE_SECONDS)
+    }
+
+    // Only stored pool or installation settings reach this path. Bound legacy
+    // values on read so even a corrective proposal can open before a repair.
+    pub(crate) fn proposal_window(&self, stored_cycles: u64, now: i64) -> Result<(u64, u64, i64)> {
+        require!(stored_cycles > 0, ComfiError::InvalidProposalDeadline);
+        let cycles = stored_cycles.min(MAX_DEADLINE_CYCLES);
+        let first = self.current_cycle.checked_add(1).ok_or(ComfiError::MathOverflow)?;
+        let last = self.current_cycle.checked_add(cycles).ok_or(ComfiError::MathOverflow)?;
+        let duration = i64::try_from(cycles)
+            .map_err(|_| ComfiError::MathOverflow)?
+            .checked_mul(self.effective_cycle_duration())
+            .ok_or(ComfiError::MathOverflow)?;
+        let deadline = now.checked_add(duration).ok_or(ComfiError::MathOverflow)?;
+        Ok((first, last, deadline))
     }
 
     fn next_cycle_start(&self) -> Result<i64> {
@@ -1606,12 +1631,11 @@ impl ProposalAction {
                 vote_threshold >= 5001 && vote_threshold <= 10_000,
                 ComfiError::InvalidVoteThreshold
             );
-            require!(
-                spender_limit_deadline_cycles > 0
-                    && withdrawal_deadline_cycles > 0
-                    && config_modification_deadline_cycles > 0,
-                ComfiError::InvalidProposalDeadline
-            );
+            validate_proposal_deadlines(
+                spender_limit_deadline_cycles,
+                withdrawal_deadline_cycles,
+                config_modification_deadline_cycles,
+            )?;
         }
         Ok(())
     }
@@ -2555,22 +2579,11 @@ pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> 
                 ctx.accounts.pool.vote_threshold,
             )
         };
-    require!(deadline_cycles > 0, ComfiError::InvalidProposalDeadline);
     action.validate_configuration()?;
     let clock = Clock::get()?;
     let pool = &mut ctx.accounts.pool;
-    let next_voting_cycle = pool
-        .current_cycle
-        .checked_add(1)
-        .ok_or(ComfiError::MathOverflow)?;
-    let deadline_cycle = next_voting_cycle
-        .checked_add(deadline_cycles)
-        .ok_or(ComfiError::MathOverflow)?
-        .checked_sub(1)
-        .ok_or(ComfiError::MathOverflow)?;
-    let duration_seconds = (deadline_cycles as i64)
-        .checked_mul(pool.effective_cycle_duration())
-        .ok_or(ComfiError::MathOverflow)?;
+    let (next_voting_cycle, deadline_cycle, deadline) =
+        pool.proposal_window(deadline_cycles, clock.unix_timestamp)?;
 
     let proposal = &mut ctx.accounts.proposal;
     proposal.pool = pool.key();
@@ -2582,10 +2595,7 @@ pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> 
     proposal.voting_cycle = next_voting_cycle;
     proposal.deadline_cycle = deadline_cycle;
     proposal.executable_cycle = 0;
-    proposal.deadline = clock
-        .unix_timestamp
-        .checked_add(duration_seconds)
-        .ok_or(ComfiError::MathOverflow)?;
+    proposal.deadline = deadline;
     proposal.executable_after = 0;
     proposal.state = ProposalState::Queued;
     proposal.bump = ctx.bumps.proposal;
@@ -4141,6 +4151,48 @@ mod tests {
             };
             assert_eq!(action.validate_configuration().unwrap_err(), ComfiError::InvalidCycleDuration.into());
         }
+    }
+
+    #[test]
+    fn corrective_proposal_uses_bounded_legacy_window_and_validates_replacement() {
+        let mut pool = create_test_pool();
+        pool.current_cycle = 7;
+        pool.cycle_duration_seconds = MAX_CYCLE_SECONDS;
+        let max = MAX_DEADLINE_CYCLES;
+        let action = |spender, withdrawal, config| ProposalAction::ConfigurationModification {
+            vote_threshold: 5001,
+            cycle_duration_seconds: 100,
+            member_obligation_amount: 10,
+            spender_limit_deadline_cycles: spender,
+            withdrawal_deadline_cycles: withdrawal,
+            config_modification_deadline_cycles: config,
+            spender_limit_execution_mode: ExecutionMode::OnDeadline,
+            withdrawal_execution_mode: ExecutionMode::OnDeadline,
+            config_modification_execution_mode: ExecutionMode::OnDeadline,
+        };
+        let repair = action(max, max, max);
+        repair.validate_configuration().unwrap();
+        for stored in [max, max + 1, u64::MAX] {
+            pool.config_modification_deadline_cycles = stored;
+            let cycles = pool.get_proposal_deadline_cycles(&repair);
+            assert_eq!(
+                pool.proposal_window(cycles, 100).unwrap(),
+                (8, 7 + max, 100 + i64::try_from(max).unwrap() * MAX_CYCLE_SECONDS)
+            );
+        }
+        for bad in [0, max + 1, u64::MAX] {
+            for invalid in [action(bad, 1, 1), action(1, bad, 1), action(1, 1, bad)] {
+                assert_eq!(
+                    invalid.validate_configuration().unwrap_err(),
+                    ComfiError::InvalidProposalDeadline.into()
+                );
+            }
+        }
+        assert_eq!(pool.proposal_window(1, 0).unwrap(), (8, 8, MAX_CYCLE_SECONDS));
+        assert_eq!(pool.proposal_window(0, 0).unwrap_err(), ComfiError::InvalidProposalDeadline.into());
+        assert_eq!(pool.proposal_window(1, i64::MAX).unwrap_err(), ComfiError::MathOverflow.into());
+        pool.current_cycle = u64::MAX - 1;
+        assert_eq!(pool.proposal_window(2, 0).unwrap_err(), ComfiError::MathOverflow.into());
     }
 
     #[test]

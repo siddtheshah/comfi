@@ -377,7 +377,7 @@ impl AutomationGovernanceConfig {
         Self {
             vote_threshold: pool.vote_threshold.max(6667),
             timelock_seconds: pool.timelock_seconds,
-            deadline_cycles: pool.spender_limit_deadline_cycles,
+            deadline_cycles: pool.spender_limit_deadline_cycles.min(crate::pool::MAX_DEADLINE_CYCLES),
             execution_mode: pool.spender_limit_execution_mode,
             max_pending_proposals: 0,
             pending_proposals: 0,
@@ -675,7 +675,7 @@ impl AutomationGovernanceArgs {
         require!(
             (5001..=10_000).contains(&self.vote_threshold)
                 && self.timelock_seconds >= 0
-                && self.deadline_cycles > 0
+                && (1..=crate::pool::MAX_DEADLINE_CYCLES).contains(&self.deadline_cycles)
                 && (self.max_pending_proposals == 0
                     || self.proposal_rent_payer != Pubkey::default()),
             ComfiError::InvalidAutomationGovernance
@@ -683,8 +683,10 @@ impl AutomationGovernanceArgs {
         Ok(())
     }
 
-    pub fn into_governance(self, pending_proposals: u16) -> AutomationGovernanceConfig {
-        AutomationGovernanceConfig {
+    pub fn into_governance(self, pending_proposals: u16) -> Result<AutomationGovernanceConfig> {
+        // Stored specs may predate the deadline bound.
+        self.validate()?;
+        Ok(AutomationGovernanceConfig {
             vote_threshold: self.vote_threshold,
             timelock_seconds: self.timelock_seconds,
             deadline_cycles: self.deadline_cycles,
@@ -692,7 +694,7 @@ impl AutomationGovernanceArgs {
             max_pending_proposals: self.max_pending_proposals,
             pending_proposals,
             proposal_rent_payer: self.proposal_rent_payer,
-        }
+        })
     }
 }
 
@@ -1558,22 +1560,11 @@ pub fn create_automation_proposal(
     );
 
     let deadline_cycles = installation.governance.deadline_cycles;
-    require!(deadline_cycles > 0, ComfiError::InvalidProposalDeadline);
 
     let clock = Clock::get()?;
     let pool = &mut ctx.accounts.pool;
-    let next_voting_cycle = pool
-        .current_cycle
-        .checked_add(1)
-        .ok_or(ComfiError::MathOverflow)?;
-    let deadline_cycle = next_voting_cycle
-        .checked_add(deadline_cycles)
-        .ok_or(ComfiError::MathOverflow)?
-        .checked_sub(1)
-        .ok_or(ComfiError::MathOverflow)?;
-    let duration_seconds = (deadline_cycles as i64)
-        .checked_mul(pool.effective_cycle_duration())
-        .ok_or(ComfiError::MathOverflow)?;
+    let (next_voting_cycle, deadline_cycle, deadline) =
+        pool.proposal_window(deadline_cycles, clock.unix_timestamp)?;
 
     let proposal = &mut ctx.accounts.proposal;
     proposal.pool = pool.key();
@@ -1585,10 +1576,7 @@ pub fn create_automation_proposal(
     proposal.voting_cycle = next_voting_cycle;
     proposal.deadline_cycle = deadline_cycle;
     proposal.executable_cycle = 0;
-    proposal.deadline = clock
-        .unix_timestamp
-        .checked_add(duration_seconds)
-        .ok_or(ComfiError::MathOverflow)?;
+    proposal.deadline = deadline;
     proposal.executable_after = 0;
     proposal.state = ProposalState::Queued;
     proposal.bump = ctx.bumps.proposal;
@@ -1875,7 +1863,7 @@ pub fn execute_install<'info>(
         None => AutomationSolPolicy::disabled(),
     };
     installation.governance = match spec_acc.spec.governance {
-        Some(gov_args) => gov_args.into_governance(0),
+        Some(gov_args) => gov_args.into_governance(0)?,
         None => AutomationGovernanceConfig::default_for_pool(pool),
     };
     installation.originating_proposal = proposal.key();
@@ -1989,7 +1977,7 @@ pub fn execute_configure<'info>(
 
     if let Some(gov_args) = spec_acc.spec.governance {
         let current_pending = installation.governance.pending_proposals;
-        installation.governance = gov_args.into_governance(current_pending);
+        installation.governance = gov_args.into_governance(current_pending)?;
     }
 
     installation.approved_deployment_slot = live_slot;
@@ -2705,6 +2693,16 @@ mod tests {
             calls: vec![],
             vault_recipients: None,
         };
+        let mut governance = spec.governance.unwrap();
+        governance.deadline_cycles = crate::pool::MAX_DEADLINE_CYCLES;
+        assert_eq!(governance.into_governance(1).unwrap().pending_proposals, 1);
+        for bad in [0, crate::pool::MAX_DEADLINE_CYCLES + 1, u64::MAX] {
+            governance.deadline_cycles = bad;
+            assert_eq!(
+                governance.into_governance(0).unwrap_err(),
+                ComfiError::InvalidAutomationGovernance.into()
+            );
+        }
         let digest = spec.hash().unwrap();
         spec.validate(&pool, digest).unwrap();
 
