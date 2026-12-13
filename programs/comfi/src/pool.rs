@@ -1037,6 +1037,37 @@ impl Pool {
         }
     }
 
+    // Ordinary surplus and unpaid eviction escrow share one senior tier.
+    // Freeze the ratio, floor each payout independently and leave dust in the vault.
+    fn closure_senior_refund(&self, face: u64, vault: u64) -> u64 {
+        let basis = self.closing_non_conferred_basis;
+        let payout = if self.closing_vault_basis < basis {
+            // Two u64 factors fit in u128 and the quotient cannot exceed face.
+            (u128::from(face) * u128::from(self.closing_vault_basis) / u128::from(basis)) as u64
+        } else {
+            face
+        };
+        payout.min(vault)
+    }
+
+    fn settle_eviction_escrow(&mut self, member: &mut Member, vault: u64) -> Result<u64> {
+        require!(member.status == MemberStatus::Evicted, ComfiError::Unauthorized);
+        let face = member.claimable_surplus_escrow;
+        require!(face > 0, ComfiError::NoRefundOwed);
+        let payout = if self.is_closing {
+            self.snapshot_closure_vault(vault);
+            self.closure_senior_refund(face, vault)
+        } else {
+            // Outside closure the token transfer must succeed in full or roll back.
+            face
+        };
+        // Retire the entire claim, including any haircut, exactly once.
+        self.total_escrowed_surplus = self.total_escrowed_surplus.saturating_sub(face);
+        self.total_non_conferred_capital = self.total_non_conferred_capital.saturating_sub(face);
+        member.claimable_surplus_escrow = 0;
+        Ok(payout)
+    }
+
     pub fn get_proposal_deadline_cycles(&self, action: &ProposalAction) -> u64 {
         match action {
             ProposalAction::SetSpenderLimit { .. }
@@ -3135,18 +3166,7 @@ pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
 
     // 1. Priority 1: Non-conferred capital (unfunded deposits + surplus)
     let non_conferred_share = member.non_conferred_amount();
-    let non_conferred_refund = if pool.closing_non_conferred_basis > 0
-        && pool.closing_vault_basis < pool.closing_non_conferred_basis
-    {
-        let pro_rata = (non_conferred_share as u128)
-            .checked_mul(pool.closing_vault_basis as u128)
-            .ok_or(ComfiError::MathOverflow)?
-            .checked_div(pool.closing_non_conferred_basis as u128)
-            .ok_or(ComfiError::MathOverflow)? as u64;
-        pro_rata.min(ctx.accounts.vault.amount)
-    } else {
-        non_conferred_share.min(ctx.accounts.vault.amount)
-    };
+    let non_conferred_refund = pool.closure_senior_refund(non_conferred_share, ctx.accounts.vault.amount);
 
     // 2. Priority 2: Divide the junior balance by positive claim weight.
     let net_conferred_share = member.positive_conferred_claim();
@@ -3184,7 +3204,7 @@ pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
         )?;
     }
 
-    pool.total_non_conferred_capital = pool.total_non_conferred_capital.saturating_sub(non_conferred_refund);
+    pool.total_non_conferred_capital = pool.total_non_conferred_capital.saturating_sub(non_conferred_share);
     pool.total_settled_capital = pool.total_settled_capital
         .checked_add(conferred_refund)
         .ok_or(ComfiError::MathOverflow)?;
@@ -3345,36 +3365,17 @@ pub fn execute_evict_member(ctx: Context<ExecuteEvictMember>) -> Result<()> {
 }
 
 pub fn claim_eviction_refund(ctx: Context<ClaimEvictionRefund>) -> Result<()> {
-    let member = &mut ctx.accounts.member;
-    require!(member.status == MemberStatus::Evicted, ComfiError::Unauthorized);
-    let amount = member.claimable_surplus_escrow;
-    require!(amount > 0, ComfiError::NoRefundOwed);
-
-    if ctx.accounts.pool.is_closing {
-        ctx.accounts.pool.snapshot_closure_vault(ctx.accounts.vault.amount);
-    }
-
+    let amount = ctx.accounts.pool.settle_eviction_escrow(
+        &mut ctx.accounts.member,
+        ctx.accounts.vault.amount,
+    )?;
     transfer_from_vault_to_member(
         &ctx.accounts.token_program,
         &ctx.accounts.vault,
         &ctx.accounts.user_usdc,
         &ctx.accounts.pool,
         amount,
-    )?;
-
-    ctx.accounts.pool.total_escrowed_surplus = ctx
-        .accounts
-        .pool
-        .total_escrowed_surplus
-        .saturating_sub(amount);
-    ctx.accounts.pool.total_non_conferred_capital = ctx
-        .accounts
-        .pool
-        .total_non_conferred_capital
-        .saturating_sub(amount);
-    member.claimable_surplus_escrow = 0;
-
-    Ok(())
+    )
 }
 
 pub fn execute_admit_member(ctx: Context<ExecuteAdmitMember>) -> Result<()> {
@@ -10091,15 +10092,7 @@ mod tests {
 
             let claim_member = |p: &mut Pool, m: &mut Member, v: &mut u64| -> u64 {
                 let nc_share = m.non_conferred_amount();
-                let nc_refund = if p.closing_non_conferred_basis > 0
-                    && p.closing_vault_basis < p.closing_non_conferred_basis
-                {
-                    let pro_rata = (nc_share as u128 * p.closing_vault_basis as u128)
-                        / p.closing_non_conferred_basis as u128;
-                    (pro_rata as u64).min(*v)
-                } else {
-                    nc_share.min(*v)
-                };
+                let nc_refund = p.closure_senior_refund(nc_share, *v);
 
                 let conf_contrib = m.conferred_contribution();
                 let net_conf_share = conf_contrib.saturating_sub(m.cumulative_benefit_received);
@@ -10108,7 +10101,7 @@ mod tests {
 
                 let total = nc_refund + conf_refund;
                 *v -= total;
-                p.total_non_conferred_capital = p.total_non_conferred_capital.saturating_sub(nc_refund);
+                p.total_non_conferred_capital = p.total_non_conferred_capital.saturating_sub(nc_share);
                 p.total_settled_capital += conf_refund;
                 m.closure_claimed = true;
                 total
@@ -10183,6 +10176,65 @@ mod tests {
             });
             assert_eq!(refunds, [35, 25]);
         }
+    }
+
+    #[test]
+    fn senior_claims_share_the_frozen_ratio_in_either_order() {
+        for (balance, ordinary, escrow, dust) in [
+            (50, 30, 20, 0), (51, 30, 20, 1), (0, 0, 0, 0), (120, 60, 40, 20),
+        ] {
+            for escrow_first in [false, true] {
+                let mut pool = create_test_pool();
+                pool.total_non_conferred_capital = 100;
+                pool.total_escrowed_surplus = 40;
+                let mut member = audit_03_member(&pool, false);
+                member.status = MemberStatus::Evicted;
+                member.claimable_surplus_escrow = 40;
+                pool.enter_closure();
+                let mut vault = balance;
+                for claim_escrow in [escrow_first, !escrow_first] {
+                    if claim_escrow {
+                        let paid = pool.settle_eviction_escrow(&mut member, vault).unwrap();
+                        assert_eq!(paid, escrow);
+                        vault -= paid;
+                        assert_eq!(pool.total_escrowed_surplus, 0);
+                        assert_eq!(member.claimable_surplus_escrow, 0);
+                        assert_eq!(
+                            pool.settle_eviction_escrow(&mut member, vault).unwrap_err(),
+                            ComfiError::NoRefundOwed.into()
+                        );
+                    } else {
+                        pool.snapshot_closure_vault(vault);
+                        let paid = pool.closure_senior_refund(60, vault);
+                        assert_eq!(paid, ordinary);
+                        vault -= paid;
+                        pool.total_non_conferred_capital -= 60;
+                    }
+                }
+                assert_eq!(pool.closing_vault_basis, balance);
+                assert_eq!(pool.closing_non_conferred_basis, 100);
+                assert_eq!(pool.total_non_conferred_capital, 0);
+                assert_eq!(vault, dust);
+            }
+        }
+    }
+
+    #[test]
+    fn open_pool_escrow_requires_eviction_and_pays_face_value_without_snapshot() {
+        let mut pool = create_test_pool();
+        pool.total_non_conferred_capital = 100;
+        pool.total_escrowed_surplus = 40;
+        let mut member = audit_03_member(&pool, false);
+        member.claimable_surplus_escrow = 40;
+        assert_eq!(
+            pool.settle_eviction_escrow(&mut member, 100).unwrap_err(),
+            ComfiError::Unauthorized.into()
+        );
+        member.status = MemberStatus::Evicted;
+        assert_eq!(pool.settle_eviction_escrow(&mut member, 100).unwrap(), 40);
+        assert_eq!(pool.total_non_conferred_capital, 60);
+        assert_eq!(pool.total_escrowed_surplus, 0);
+        assert!(!pool.has_snapshotted_closure);
     }
 
     #[test]
