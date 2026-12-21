@@ -179,6 +179,12 @@ install -m 0600 "$WORKSPACE_DIR/programs/reference-automations/localnet-keypair.
 "$ANCHOR" deploy --program-name reference_automations --provider.cluster localnet --provider.wallet "$PAYER"
 
 echo "Initializing localnet state and funding test wallet..."
+LOCALNET_STATE_DIR="${COMFI_LOCALNET_STATE_DIR:-$WORKSPACE_DIR/.localnet}"
+# GlobalConfig initialization requires the ComFi BPF upgrade authority.
+mkdir -p -m 0700 "$LOCALNET_STATE_DIR"
+if [ ! "$PAYER" -ef "$LOCALNET_STATE_DIR/administrator.json" ]; then
+  install -m 0600 "$PAYER" "$LOCALNET_STATE_DIR/administrator.json"
+fi
 # Pass arguments rather than relying on environment propagation: NODE may be
 # node.exe when this script runs under WSL, and custom WSL variables are not
 # reliably inherited by Windows processes.
