@@ -1,12 +1,19 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page, type TestInfo } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { Keypair, PublicKey, Transaction } from '@solana/web3.js'
+import { STORAGE_KEY_WALLET_SECRET } from '../src/in-browser-wallet'
 import { TOKEN_PROGRAM, tokenAddress } from '../src/pool-setup'
 import { toBase58 } from '../src/solana'
 import { memberBytes, programId, writer } from '../test/fixtures/governance'
 import { creator, poolAddress, poolBytes } from '../test/fixtures/pool'
 
-test('a signing wallet can join an open pool, deposit USDC, and see both confirmed amounts in member history', async ({ page }) => {
+for (const extension of ['Phantom', 'Backpack']) {
+  test(`${extension} signs join, deposit and rollover pause without a ComFi wallet`, async ({ page }, testInfo) => {
+    await exerciseMembership(page, extension, testInfo)
+  })
+}
+
+async function exerciseMembership(page: Page, extension: string, testInfo: TestInfo) {
   const keypair = Keypair.fromSeed(new Uint8Array(32).fill(7))
   const wallet = keypair.publicKey.toBase58()
   const program = new PublicKey(programId)
@@ -26,7 +33,7 @@ test('a signing wallet can join an open pool, deposit USDC, and see both confirm
   keypair.publicKey.toBuffer().copy(tokenData, 32)
   tokenData.writeBigUInt64LE(100_000_000n, 64)
   tokenData[108] = 1
-  const memberData = memberBytes()
+  let memberData = memberBytes()
   keypair.publicKey.toBuffer().copy(memberData, 40)
   const pool = poolBytes({ open: true, locked: false })
   pool.writeUInt32LE(5001, 136)
@@ -38,21 +45,35 @@ test('a signing wallet can join an open pool, deposit USDC, and see both confirm
   const transactions = new Map<string, Transaction>()
   let joined = false
 
-  await page.addInitScript(({ address, secret }) => {
-    Object.assign(window, {
-      solana: {
-        isPhantom: true,
-        connect: async () => ({ publicKey: { toBase58: () => address } }),
-        disconnect: async () => {},
-        on: () => {},
-        removeListener: () => {},
-        signTransaction: async (transaction: Transaction) => {
-          transaction.partialSign({ publicKey: transaction.feePayer!, secretKey: new Uint8Array(secret) })
-          return transaction
-        },
+  // Keep the extension's private key outside the page.
+  let prompts = 0
+  await page.exposeFunction('requestSignature', (bytes: number[]) => {
+    prompts++
+    const tx = Transaction.from(Buffer.from(bytes))
+    tx.partialSign(keypair)
+    return Array.from(tx.signature!)
+  })
+  await page.addInitScript(({ address, extension }) => {
+    const provider = {
+      connect: async () => ({ publicKey: { toBase58: () => address } }),
+      disconnect: async () => {},
+      on: () => {},
+      removeListener: () => {},
+      signTransaction: async (transaction: Transaction) => {
+        const bytes = transaction.serialize({ requireAllSignatures: false })
+        const { requestSignature, Buffer } = window as unknown as {
+          requestSignature: (bytes: number[]) => Promise<number[]>
+          Buffer: typeof import('buffer').Buffer
+        }
+        const signature = await requestSignature(Array.from(bytes))
+        transaction.addSignature(transaction.feePayer!, Buffer.from(signature))
+        return transaction
       },
-    })
-  }, { address: wallet, secret: Array.from(keypair.secretKey) })
+    }
+    Object.assign(window, extension === 'Phantom'
+      ? { solana: { ...provider, isPhantom: true } }
+      : { backpack: { solana: { ...provider, isBackpack: true } } })
+  }, { address: wallet, extension })
 
   await page.route('**/__comfi/mock-wallet/pools', route => route.fulfill({
     json: { pools: [{ address: poolAddress, data: pool.toString('base64'), vaultBalanceAtomic: '100000000' }] },
@@ -90,20 +111,30 @@ test('a signing wallet can join an open pool, deposit USDC, and see both confirm
         case 'sendTransaction': {
           const transaction = Transaction.from(Buffer.from(params[0], 'base64'))
           expect(transaction.verifySignatures()).toBe(true)
+          expect(transaction.feePayer?.toBase58()).toBe(wallet)
+          expect(transaction.signatures).toHaveLength(1)
           expect(transaction.instructions).toHaveLength(1)
           const [instruction] = transaction.instructions
           expect(instruction.programId.toBase58()).toBe(programId)
           expect(instruction.keys[2].pubkey.toBase58()).toBe(poolAddress)
+          expect(instruction.keys[0].pubkey.toBase58()).toBe(wallet)
           if (!joined) {
+            expect(instruction.keys[3].pubkey.equals(source)).toBe(true)
             expect(instruction.data.subarray(0, 8)).toEqual(tag('global:join_pool'))
             expect(instruction.data.readBigUInt64LE(8)).toBe(10_000_000n)
             expect(instruction.keys[5].pubkey.toBase58()).toBe(member.toBase58())
             joined = true
             pool.writeUInt32LE(5, 116)
-          } else {
+          } else if (transactions.size === 1) {
+            expect(instruction.keys[4].pubkey.equals(source)).toBe(true)
             expect(instruction.data.subarray(0, 8)).toEqual(tag('global:deposit'))
             expect(instruction.data.readBigUInt64LE(8)).toBe(1_234_567n)
             expect(instruction.keys[3].pubkey.toBase58()).toBe(member.toBase58())
+          } else {
+            expect(instruction.data).toEqual(Buffer.concat([tag('global:set_paused'), Buffer.from([1])]))
+            expect(instruction.keys[1].pubkey.equals(member)).toBe(true)
+            memberData = memberBytes({ paused: true })
+            keypair.publicKey.toBuffer().copy(memberData, 40)
           }
           const signature = toBase58(transaction.signature!)
           transactions.set(signature, transaction)
@@ -147,10 +178,12 @@ test('a signing wallet can join an open pool, deposit USDC, and see both confirm
     return route.fulfill({ json: Array.isArray(request) ? request.map(rpc) : rpc(request) })
   })
 
+  const readSecret = () => page.evaluate(key => localStorage.getItem(key), STORAGE_KEY_WALLET_SECRET)
   await page.goto('/')
+  expect(await readSecret()).toBeNull()
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
-  await page.getByRole('button', { name: 'Phantom', exact: true }).click()
-  await page.getByRole('button', { name: 'Connect Phantom', exact: true }).click()
+  await page.getByRole('button', { name: extension === 'Phantom' ? 'Phantom' : '🎒 Backpack', exact: true }).click()
+  await page.getByRole('button', { name: `Connect ${extension}`, exact: true }).click()
   await page.getByRole('button', { name: 'Done', exact: true }).click()
   await page.getByTestId('pool-pool-0').click()
   await page.getByTestId('tab-people').click()
@@ -158,11 +191,12 @@ test('a signing wallet can join an open pool, deposit USDC, and see both confirm
 
   const join = page.getByLabel('Initial deposit (USDC)')
   await join.fill('10')
-  await page.getByTestId('my-membership-section').screenshot({ path: '/tmp/comfi-membership-join.png' })
+  await page.getByTestId('my-membership-section').screenshot({ path: testInfo.outputPath('membership-join.png') })
   await join.fill('9')
   await page.getByRole('button', { name: 'Join Pool', exact: true }).click()
   await expect(page.getByRole('alert')).toContainText('The initial deposit is below the pool minimum.')
   expect(transactions.size).toBe(0)
+  expect(prompts).toBe(0)
   await join.fill('10')
   await page.getByRole('button', { name: 'Join Pool', exact: true }).click()
   await expect(page.getByText('Confirmed transaction:')).toBeVisible()
@@ -172,6 +206,12 @@ test('a signing wallet can join an open pool, deposit USDC, and see both confirm
   await page.getByRole('button', { name: 'Deposit USDC', exact: true }).click()
   await expect(page.getByText('Confirmed transaction:')).toBeVisible()
   expect(transactions.size).toBe(2)
+  const pause = page.getByTestId('toggle-pause-btn')
+  await pause.click()
+  await expect(pause).toContainText('Resume Rollover Participation')
+  expect(transactions.size).toBe(3)
+  expect(prompts).toBe(3)
+  expect(await readSecret()).toBeNull()
   await page.getByTestId('subnav-audit').click()
   await expect(page.getByTestId('deposit-event')).toHaveCount(2)
   await expect(page.getByTestId('deposit-event').nth(0)).toContainText('1.234567 USDC')
@@ -180,5 +220,5 @@ test('a signing wallet can join an open pool, deposit USDC, and see both confirm
   await page.setViewportSize({ width: 390, height: 844 })
   await expect.poll(() => page.locator('.sidebar').evaluate(sidebar => sidebar.getBoundingClientRect().right)).toBeLessThanOrEqual(0)
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
-  await page.getByTestId('people-audit-section').screenshot({ path: '/tmp/comfi-membership-history.png' })
-})
+  await page.getByTestId('people-audit-section').screenshot({ path: testInfo.outputPath('membership-history.png') })
+}

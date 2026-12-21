@@ -18,6 +18,7 @@ import {
   fetchUsdcBalance,
   generateNewKeypair,
   getOrCreateInBrowserKeypair,
+  getStoredWalletSecret,
   importKeypairFromSecret,
   requestSolAirdrop,
   storeWalletSecret,
@@ -87,6 +88,17 @@ function requireBrowserKeypair(keypair: Keypair | null): Keypair {
   return keypair
 }
 
+function loadBrowserWallet(createIfMissing: boolean) {
+  try {
+    // Preserve recovery warnings for existing wallets without creating a key on startup.
+    if (createIfMissing) return { keypair: getOrCreateInBrowserKeypair(), loadError: null }
+    const stored = getStoredWalletSecret()
+    return { keypair: stored === null ? null : importKeypairFromSecret(stored), loadError: null }
+  } catch {
+    return { keypair: null, loadError: 'The in-browser wallet could not be opened from local storage.' }
+  }
+}
+
 export function MockWalletProvider({ children }: PropsWithChildren) {
   const configuredEndpoint = requireEnv('VITE_SOLANA_RPC', import.meta.env.VITE_SOLANA_RPC)
   const configuredNetwork = initialNetwork(configuredEndpoint, import.meta.env.VITE_SOLANA_NETWORK)
@@ -127,17 +139,7 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
 
   const [walletMode, updateWalletMode] = useState<WalletMode>('mock')
   const [connected, setConnected] = useState(true)
-  const [{ keypair, loadError }, setBrowserWallet] = useState<{
-    keypair: Keypair | null
-    loadError: string | null
-  }>(() => {
-    try {
-      return { keypair: getOrCreateInBrowserKeypair(), loadError: null }
-    } catch {
-      // Loading failures are shown without including any of the stored key material.
-      return { keypair: null, loadError: 'The in-browser wallet could not be opened from local storage.' }
-    }
-  })
+  const [{ keypair, loadError }, setBrowserWallet] = useState(() => loadBrowserWallet(false))
   const browserPublicKey = keypair?.publicKey.toBase58()
 
   const [phantomPublicKey, setPhantomPublicKey] = useState<string>()
@@ -179,9 +181,10 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
     setBackpackPublicKey(undefined)
     setConnectionError(null)
     setIsConnecting(false)
+    if (mode === 'in-browser' && !keypair) setBrowserWallet(loadBrowserWallet(true))
     updateWalletMode(mode)
     setConnected(mode !== 'phantom' && mode !== 'backpack')
-  }, [phantomSession, backpackSession, walletMode])
+  }, [phantomSession, backpackSession, walletMode, keypair])
 
   const connect = useCallback(async () => {
     setConnectionError(null)
