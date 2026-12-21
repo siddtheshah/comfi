@@ -34,7 +34,7 @@ and what may change. Paying fees grants no authority over funds.
 
 | Operation | Who authorizes the effect | Who supplies SOL for fees and new accounts | USDC source |
 | --- | --- | --- | --- |
-| Create a pool, join, contribute, propose or vote | The required wallet signer and pool rules | The initiating user | Personal wallet for deposits and applicable charges |
+| Create a pool, join, contribute, propose or vote | The required wallet signer and pool rules | The initiating user | Personal wallet for deposits and applicable charges; optional one-time USDC enrollment reward from a dedicated pool USDC budget |
 | Execute an approved pool action | The proposal and the instruction's executor rules | Submitting wallet | Pool treasury only for authorized spending |
 | Advance a pool cycle | Pool program checks time, cycle and cursor | Any cranker, including a member | Optional governance-approved pool reward |
 | Request automation funding | Provider program signs through the instance authority PDA | Calling wallet or provider keeper | No transfer at request time |
@@ -45,7 +45,13 @@ The submitter supplies SOL up front, including any required account creation
 funding. [Solana charges fees even on failed execution](https://solana.com/developers/docs/core/fees/fee-structure).
 A reward is a price for successful work. It does not track actual fees, priority
 bids or SOL prices. Rent-exempt balances on program accounts remain protected.
-There is no operating SOL budget for the pool, including enrollment.
+There is no operating SOL balance on the pool, including for rollovers,
+automations or enrollment. Sponsored enrollments associate a new member account
+with its sponsoring pool as a one-time operation and pay a small USDC reward
+from a dedicated USDC budget while the joining member fronts SOL fees and
+account setup rent. USDC ↔ SOL conversions are confined to user wallets and
+provider automations (which may hold SOL purely as an implementation detail for
+SOL-native interactions).
 
 ### Pool progress
 

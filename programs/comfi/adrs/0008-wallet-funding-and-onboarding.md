@@ -3,8 +3,11 @@
 ## Status
 
 Accepted — 2026-12-21. Revised under [ADR 0009](0009-execution-and-fee-payers.md).
-This replaces pool-sponsored joins and automatic reserve top-ups in the original
-decision. See the [backlog](../../../TASKLIST.md) for outstanding changes.
+This replaces pool-funded SOL enrollment budgets and automatic reserve top-ups
+in the original decision. Sponsored enrollment is simplified to a one-time
+member-to-pool association that pays a small USDC compensation reward while the
+joining member fronts SOL network and account creation fees. See the
+[backlog](../../../TASKLIST.md) for outstanding changes.
 
 ## Context and Problem Statement
 
@@ -20,10 +23,12 @@ keep conversion, liquidity and fee sponsorship outside pool operations.
 
 ## Considered Options
 
-Pool-sponsored enrollment requires a funded SOL budget and a separate payer.
-Embedding a swap in the contribution flow adds pricing, approvals and recovery
-for partial completion. We choose wallet-managed balances and an explicit
-funding check for every member action, including the first join.
+Pool-funded SOL enrollment budgets require the pool to hold SOL and coordinate a
+separate fee payer. Embedding a swap in the contribution flow adds pricing,
+approvals and recovery for partial completion. We choose wallet-managed SOL
+balances with an explicit funding check for every member action (including the
+first join), an optional one-time USDC-reward sponsored enrollment budget funded
+in USDC, and standalone USDC ↔ SOL conversion inside user wallets.
 
 ## Decision Outcome
 
@@ -46,9 +51,14 @@ or cranking eligible work grants no authority to sign as the member.
    membership and token accounts when applicable. Show SOL balance, estimated
    debit, any required remaining balance, and the full USDC contribution and
    applicable USDC charges separately.
-2. The joining wallet funds its own enrollment. Preserve admission, invitation,
-   capacity and minimum deposit rules. Retire sponsored slots, fee allowances,
-   enrollment quotes and reimbursement. A zero-SOL join requires funding first.
+2. The joining wallet always fronts its own SOL transaction fees and account
+   creation costs. Preserve admission, invitation, capacity and minimum deposit
+   rules. Retire pool SOL enrollment budgets, separate fee payers, lamport
+   allowances and reimbursement. A pool may optionally fund a dedicated USDC
+   enrollment reward budget; joining through it performs a one-time association
+   binding the new member wallet to its sponsoring pool and pays a small fixed
+   USDC reward to compensate setup costs. A zero-SOL wallet still requires SOL
+   funding first.
 3. If SOL is insufficient, show the exact estimated shortfall and the wallet
    address on the selected network. Offer cancellation and a balance recheck.
    Do not sign, initiate a swap, reduce the deposit or debit the pool.
@@ -78,10 +88,14 @@ Reconcile ambiguous submissions before retrying a conversion.
 
 ## Invariants and Properties
 
-- The signing wallet pays for its own member actions. The pool holds no
-  enrollment SOL budget.
+- The signing wallet fronts SOL for its own member actions, including member
+  account creation. The pool holds no SOL budget.
+- Sponsored enrollment pays at most one fixed USDC reward per member wallet,
+  bound on-chain to its sponsoring pool, from a dedicated USDC budget that
+  cannot touch member surplus or closure claims.
 - The requested contribution remains intact. Pool actions have no swap or
-  quote dependency.
+  quote dependency; USDC ↔ SOL conversions stay confined to user wallets and
+  provider automations.
 - Paying fees never grants membership, voting or transfer authority.
 
 ## Consequences

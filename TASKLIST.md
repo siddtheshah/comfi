@@ -4,7 +4,7 @@
 
 Follow [ADR 0009](programs/comfi/adrs/0009-execution-and-fee-payers.md). Completed entries record earlier work, including designs since replaced.
 
-- [ ] [Claimed: Codex-Execution | Deadline: 2026-12-21T17:00:45Z] Record the execution and fee-payer decision, revise ADRs 0007 and 0008, and plan the automation, pool and wallet changes.
+- [x] [Completed: Codex-Execution] Record the execution and fee-payer decision, revise ADRs 0007 and 0008, and plan the automation, pool and wallet changes.
 - [ ] Replace rollover lamport reimbursements with an optional governance-set USDC reward, disabled by default. Account for the expense without touching protected surplus or claims. Test multi-batch completion, concurrent crankers, duplicate calls, insufficient funds and automatic closure. Allow unpaid progress.
 - [ ] Update the cycle keeper, console and web views to show the SOL payer, eligible USDC reward and actual settlement. Reconcile uncertain submissions by pool and ending cycle. Verify a nonmember can crank without gaining spending or voting rights.
 
@@ -18,7 +18,7 @@ Follow [ADR 0008](programs/comfi/adrs/0008-wallet-funding-and-onboarding.md) for
 - [x] [Completed: Codex-Retirement] Retire routine sponsored actions across the program, sponsor API, clients and testing console. Mark existing devnet contracts obsolete without migration or backwards compatibility, retain enrollment support and verify ordinary actions need no sponsor quote or pool reimbursement.
 - [x] [Completed: Codex-Reserve] Estimate fees and account creation costs before signing. Offer optional, capped percentage-based USDC-to-SOL top-ups from personal funds. Show the full debit and minimum SOL received. Preserve the requested contribution.
 - [ ] Remove the reserve quote and swap flow from pool transactions. Keep fee and account creation estimates, show the SOL shortfall and support cancellation and recheck. Test sufficient, low and zero SOL, wallet changes and retry after funding with the full contribution preserved and no swap call.
-- [ ] Retire pool-sponsored enrollment, SOL budgets and the enrollment quote service across the program, IDL, workspaces, clients, fixtures and docs. Preserve admission rules and member signatures. Verify wallet-funded joins and invitations, including insufficient SOL and duplicate attempts.
+- [ ] Simplify sponsored enrollment to a one-time member-to-pool association paying a small USDC reward from a dedicated USDC budget while the joining member fronts SOL fees and account setup. Retire pool SOL enrollment budgets and separate fee payers. Preserve admission rules and member signatures. Verify wallet-funded joins, invitations, zero-SOL rejection, cross-pool duplicate rejection and exhausted slots.
 - [ ] Add standalone USDC ↔ native SOL swaps to the ComFi browser wallet. Select and document a provider and supported networks. Test both directions without a pool, quote validation, no route, insufficient SOL, rejection, expiry and ambiguous confirmation. Verify no duplicate swap or automatic pool action.
 
 ## Pool automations
