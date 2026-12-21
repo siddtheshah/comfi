@@ -610,11 +610,12 @@ pub struct CrankWeeklyBooking<'info> {
     pub instance_usdc: Box<Account<'info, TokenAccount>>,
     #[account(
         mut,
+        dup,
         constraint = venue_usdc.mint == instance_usdc.mint @ ProviderError::WrongMint,
         constraint = venue_usdc.key() != instance_usdc.key() @ ProviderError::InvalidPayoutRouting
     )]
     pub venue_usdc: Box<Account<'info, TokenAccount>>,
-    #[account(mut)]
+    #[account(mut, dup)]
     pub cranker_usdc: Option<Box<Account<'info, TokenAccount>>>,
     /// CHECK: Canonical Solana instructions sysvar inspected for the venue's Ed25519 signature.
     #[account(address = solana_instructions_sysvar::ID)]
@@ -660,11 +661,12 @@ pub struct CrankReceiptReward<'info> {
     pub instance_usdc: Box<Account<'info, TokenAccount>>,
     #[account(
         mut,
+        dup,
         constraint = claimant_usdc.mint == instance_usdc.mint @ ProviderError::WrongMint,
         constraint = claimant_usdc.key() != instance_usdc.key() @ ProviderError::InvalidPayoutRouting
     )]
     pub claimant_usdc: Box<Account<'info, TokenAccount>>,
-    #[account(mut)]
+    #[account(mut, dup)]
     pub cranker_usdc: Option<Box<Account<'info, TokenAccount>>>,
     /// CHECK: Canonical Solana instructions sysvar inspected for the reviewer's Ed25519 signature.
     #[account(address = solana_instructions_sysvar::ID)]
