@@ -3,7 +3,6 @@ use anchor_lang::solana_program::{
     bpf_loader_upgradeable,
     instruction::{AccountMeta, Instruction},
     program::invoke_signed,
-    system_instruction,
 };
 use solana_sdk_ids::bpf_loader;
 
@@ -26,8 +25,6 @@ pub const AUTOMATION_DISPATCH_SEED: &[u8] = b"automation_dispatch";
 pub const REGISTERED_DEPLOYER_SEED: &[u8] = b"automation_deployer";
 pub const AUTOMATION_INSTALLATION_SEED: &[u8] = b"automation_installation";
 pub const AUTOMATION_SPEC_SEED: &[u8] = b"automation_spec";
-pub const AUTOMATION_VAULT_SEED: &[u8] = b"automation_vault";
-pub const AUTOMATION_SETTLEMENT_SEED: &[u8] = b"automation_settlement";
 
 pub fn account_discriminator(name: &str) -> [u8; 8] {
     let preimage = format!("account:{name}");
@@ -386,120 +383,9 @@ impl AutomationGovernanceConfig {
     }
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub struct AutomationSolPolicy {
-    pub recipient: Pubkey,
-    pub start_ts: i64,
-    pub expiry_ts: i64,
-    pub lifetime_cap_lamports: u64,
-    pub lifetime_drawn_lamports: u64,
-    pub per_draw_cap_lamports: u64,
-    pub window_seconds: i64,
-    pub window_cap_lamports: u64,
-    pub window_start_ts: i64,
-    pub window_drawn_lamports: u64,
-}
-
-impl AutomationSolPolicy {
-    pub const SIZE: usize = 32 + 8 * 9;
-
-    pub fn disabled() -> Self {
-        Self {
-            recipient: Pubkey::default(),
-            start_ts: 0,
-            expiry_ts: 0,
-            lifetime_cap_lamports: 0,
-            lifetime_drawn_lamports: 0,
-            per_draw_cap_lamports: 0,
-            window_seconds: 0,
-            window_cap_lamports: 0,
-            window_start_ts: 0,
-            window_drawn_lamports: 0,
-        }
-    }
-
-    /// Evaluates a draw request at `now` against `spendable_pool_sol`, advancing any elapsed
-    /// spending window and mutating policy counters on success.
-    pub fn settle_draw(
-        &mut self,
-        now: i64,
-        spendable_pool_sol: u64,
-        max_lamports: Option<u64>,
-        min_lamports: u64,
-    ) -> Result<u64> {
-        require!(
-            self.recipient != Pubkey::default()
-                && self.expiry_ts > self.start_ts
-                && now >= self.start_ts
-                && now < self.expiry_ts,
-            ComfiError::AutomationAllowanceInsufficient
-        );
-        if let Some(requested_max) = max_lamports {
-            require!(
-                requested_max > 0 && requested_max >= min_lamports,
-                ComfiError::InvalidAmount
-            );
-        }
-
-        let remaining_lifetime = self
-            .lifetime_cap_lamports
-            .saturating_sub(self.lifetime_drawn_lamports);
-        let mut allowed = spendable_pool_sol.min(remaining_lifetime);
-
-        if let Some(requested_max) = max_lamports {
-            allowed = allowed.min(requested_max);
-        }
-        if self.per_draw_cap_lamports > 0 {
-            allowed = allowed.min(self.per_draw_cap_lamports);
-        }
-
-        let mut next_window_start = self.window_start_ts;
-        let mut next_window_drawn = self.window_drawn_lamports;
-        if self.window_seconds > 0 {
-            let elapsed = now
-                .checked_sub(self.start_ts)
-                .ok_or(ComfiError::MathOverflow)?;
-            let window_index = elapsed
-                .checked_div(self.window_seconds)
-                .ok_or(ComfiError::MathOverflow)?;
-            let computed_window_start = self
-                .start_ts
-                .checked_add(
-                    window_index
-                        .checked_mul(self.window_seconds)
-                        .ok_or(ComfiError::MathOverflow)?,
-                )
-                .ok_or(ComfiError::MathOverflow)?;
-            if computed_window_start > next_window_start {
-                next_window_start = computed_window_start;
-                next_window_drawn = 0;
-            }
-            let remaining_window = self.window_cap_lamports.saturating_sub(next_window_drawn);
-            allowed = allowed.min(remaining_window);
-        }
-
-        require!(
-            allowed > 0 && allowed >= min_lamports,
-            ComfiError::AutomationAllowanceInsufficient
-        );
-
-        self.lifetime_drawn_lamports = self
-            .lifetime_drawn_lamports
-            .checked_add(allowed)
-            .ok_or(ComfiError::MathOverflow)?;
-        if self.window_seconds > 0 {
-            self.window_start_ts = next_window_start;
-            self.window_drawn_lamports = next_window_drawn
-                .checked_add(allowed)
-                .ok_or(ComfiError::MathOverflow)?;
-        }
-        Ok(allowed)
-    }
-}
-
 /// ComFi-owned link from one `Pool` to one provider `Automation` instance.
 /// Records the parent deployer, approved implementation program deployment slot, instance and
-/// PDA authority, generation, configuration revision, governance rules, and SOL spending policy.
+/// PDA authority, generation, configuration revision, and governance rules.
 #[account]
 pub struct AutomationInstallation {
     pub pool: Pubkey,
@@ -515,9 +401,7 @@ pub struct AutomationInstallation {
     pub generation: u64,
     pub config_revision: u64,
     pub config_hash: [u8; 32],
-    pub policy_revision: u64,
     pub governance: AutomationGovernanceConfig,
-    pub policy: AutomationSolPolicy,
     pub originating_proposal: Pubkey,
     pub bump: u8,
 }
@@ -561,62 +445,9 @@ impl AutomationInstallation {
         + 8
         + 8
         + 32
-        + 8
         + AutomationGovernanceConfig::SIZE
-        + AutomationSolPolicy::SIZE
         + 32
         + 1;
-}
-
-/// Dedicated ComFi-owned SOL vault per pool for automation spending.
-/// Tracks credited SOL separately from the rent reserve and any unsolicited lamports.
-#[account]
-pub struct PoolAutomationVault {
-    pub pool: Pubkey,
-    pub credited_lamports: u64,
-    pub rent_reserve_lamports: u64,
-    pub credited_closure_recipient: Pubkey,
-    pub rent_closure_recipient: Pubkey,
-    pub unsolicited_closure_recipient: Pubkey,
-    pub recipients_configured: bool,
-    pub bump: u8,
-}
-
-impl PoolAutomationVault {
-    pub const SPACE: usize = 8 + 32 + 8 + 8 + 32 * 3 + 1 + 1;
-
-    pub fn spendable_lamports(&self, total_account_lamports: u64, min_rent: u64) -> u64 {
-        let protected_reserve = self.rent_reserve_lamports.max(min_rent);
-        let above_reserve = total_account_lamports.saturating_sub(protected_reserve);
-        self.credited_lamports.min(above_reserve)
-    }
-
-    pub fn closure_distribution(&self, total_account_lamports: u64) -> (u64, u64, u64) {
-        let credited = self.credited_lamports.min(total_account_lamports);
-        let after_credited = total_account_lamports.saturating_sub(credited);
-        let rent_share = self.rent_reserve_lamports.min(after_credited);
-        let unsolicited = after_credited.saturating_sub(rent_share);
-        (credited, rent_share, unsolicited)
-    }
-}
-
-/// Queryable on-chain pull settlement and replay-prevention receipt scoped to
-/// `(installation, generation, request_id)`.
-#[account]
-pub struct AutomationSettlement {
-    pub pool: Pubkey,
-    pub installation: Pubkey,
-    pub generation: u64,
-    pub policy_revision: u64,
-    pub request_id: [u8; 32],
-    pub amount_lamports: u64,
-    pub recipient: Pubkey,
-    pub settled_at: i64,
-    pub bump: u8,
-}
-
-impl AutomationSettlement {
-    pub const SPACE: usize = 8 + 32 + 32 + 8 + 8 + 32 + 8 + 32 + 8 + 1;
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -624,7 +455,6 @@ pub enum AutomationSpecKind {
     Install,
     Configure,
     Invoke,
-    ConfigureVault,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq, Debug)]
@@ -637,56 +467,6 @@ pub struct AutomationAccountRoleSpec {
 pub struct AutomationCallSpec {
     pub instruction_data: Vec<u8>,
     pub accounts: Vec<AutomationAccountRoleSpec>,
-}
-
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub struct AutomationPolicyArgs {
-    pub recipient: Pubkey,
-    pub start_ts: i64,
-    pub expiry_ts: i64,
-    pub lifetime_cap_lamports: u64,
-    pub per_draw_cap_lamports: u64,
-    pub window_seconds: i64,
-    pub window_cap_lamports: u64,
-}
-
-impl AutomationPolicyArgs {
-    pub fn validate(&self) -> Result<()> {
-        if self.lifetime_cap_lamports == 0 {
-            require!(
-                self.per_draw_cap_lamports == 0
-                    && self.window_seconds == 0
-                    && self.window_cap_lamports == 0,
-                ComfiError::InvalidAutomationPolicy
-            );
-            return Ok(());
-        }
-        require!(
-            self.recipient != Pubkey::default()
-                && self.start_ts >= 0
-                && self.expiry_ts > self.start_ts
-                && (self.window_seconds == 0
-                    && self.window_cap_lamports == 0
-                    || self.window_seconds > 0 && self.window_cap_lamports > 0),
-            ComfiError::InvalidAutomationPolicy
-        );
-        Ok(())
-    }
-
-    pub fn into_policy(self, prior_lifetime_drawn: u64) -> AutomationSolPolicy {
-        AutomationSolPolicy {
-            recipient: self.recipient,
-            start_ts: self.start_ts,
-            expiry_ts: self.expiry_ts,
-            lifetime_cap_lamports: self.lifetime_cap_lamports,
-            lifetime_drawn_lamports: prior_lifetime_drawn,
-            per_draw_cap_lamports: self.per_draw_cap_lamports,
-            window_seconds: self.window_seconds,
-            window_cap_lamports: self.window_cap_lamports,
-            window_start_ts: self.start_ts,
-            window_drawn_lamports: 0,
-        }
-    }
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -727,28 +507,6 @@ impl AutomationGovernanceArgs {
     }
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub struct AutomationVaultRecipientsArgs {
-    pub credited_closure_recipient: Pubkey,
-    pub rent_closure_recipient: Pubkey,
-    pub unsolicited_closure_recipient: Pubkey,
-}
-
-impl AutomationVaultRecipientsArgs {
-    pub fn validate(&self, vault_key: &Pubkey) -> Result<()> {
-        require!(
-            self.credited_closure_recipient != Pubkey::default()
-                && self.rent_closure_recipient != Pubkey::default()
-                && self.unsolicited_closure_recipient != Pubkey::default()
-                && self.credited_closure_recipient != *vault_key
-                && self.rent_closure_recipient != *vault_key
-                && self.unsolicited_closure_recipient != *vault_key,
-            ComfiError::InvalidAutomationSpec
-        );
-        Ok(())
-    }
-}
-
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq, Debug)]
 pub struct AutomationProposalSpecArgs {
     pub kind: AutomationSpecKind,
@@ -759,10 +517,8 @@ pub struct AutomationProposalSpecArgs {
     pub expires_at: i64,
     pub update_config: bool,
     pub config_bytes: Vec<u8>,
-    pub policy: Option<AutomationPolicyArgs>,
     pub governance: Option<AutomationGovernanceArgs>,
     pub calls: Vec<AutomationCallSpec>,
-    pub vault_recipients: Option<AutomationVaultRecipientsArgs>,
 }
 
 impl AutomationProposalSpecArgs {
@@ -772,7 +528,7 @@ impl AutomationProposalSpecArgs {
         Ok(sha256_bytes(&serialized))
     }
 
-    pub fn validate(&self, pool_key: &Pubkey, expected_hash: [u8; 32]) -> Result<()> {
+    pub fn validate(&self, expected_hash: [u8; 32]) -> Result<()> {
         require!(
             self.config_bytes.len() <= MAX_AUTOMATION_CONFIG_LEN,
             ComfiError::InvalidAutomationSpec
@@ -788,22 +544,14 @@ impl AutomationProposalSpecArgs {
                 && total_call_accounts <= MAX_AUTOMATION_CALL_ACCOUNTS_TOTAL,
             ComfiError::InvalidAutomationSpec
         );
-        if let Some(policy) = &self.policy {
-            policy.validate()?;
-        }
         if let Some(gov) = &self.governance {
             gov.validate()?;
         }
 
-        let (vault_pda, _) =
-            Pubkey::find_program_address(&[AUTOMATION_VAULT_SEED, pool_key.as_ref()], &crate::ID);
-
         match self.kind {
             AutomationSpecKind::Install => {
                 require!(
-                    self.installation != Pubkey::default()
-                        && self.calls.is_empty()
-                        && self.vault_recipients.is_none(),
+                    self.installation != Pubkey::default() && self.calls.is_empty(),
                     ComfiError::InvalidAutomationSpec
                 );
             }
@@ -811,9 +559,7 @@ impl AutomationProposalSpecArgs {
                 require!(
                     self.installation != Pubkey::default()
                         && self.calls.is_empty()
-                        && self.vault_recipients.is_none()
                         && (self.update_config
-                            || self.policy.is_some()
                             || self.governance.is_some()
                             || self.approved_deployment_slot > 0),
                     ComfiError::InvalidAutomationSpec
@@ -827,25 +573,7 @@ impl AutomationProposalSpecArgs {
                         && self.expires_at > 0
                         && !self.update_config
                         && self.config_bytes.is_empty()
-                        && self.policy.is_none()
-                        && self.governance.is_none()
-                        && self.vault_recipients.is_none(),
-                    ComfiError::InvalidAutomationSpec
-                );
-            }
-            AutomationSpecKind::ConfigureVault => {
-                let recipients = self
-                    .vault_recipients
-                    .as_ref()
-                    .ok_or(ComfiError::InvalidAutomationSpec)?;
-                recipients.validate(&vault_pda)?;
-                require!(
-                    self.installation == Pubkey::default()
-                        && !self.update_config
-                        && self.config_bytes.is_empty()
-                        && self.policy.is_none()
-                        && self.governance.is_none()
-                        && self.calls.is_empty(),
+                        && self.governance.is_none(),
                     ComfiError::InvalidAutomationSpec
                 );
             }
@@ -876,10 +604,8 @@ impl AutomationProposalSpec {
         + 8 * 4 // generation, config_rev, slot, expires_at
         + 1 // update_config
         + (4 + MAX_AUTOMATION_CONFIG_LEN)
-        + (1 + 32 + 8 * 6) // Option<AutomationPolicyArgs>
         + (1 + 4 + 8 + 8 + 1 + 2 + 32) // Option<AutomationGovernanceArgs>
         + (4 + MAX_AUTOMATION_CALLS * 8 + MAX_AUTOMATION_CALL_DATA_TOTAL + MAX_AUTOMATION_CALL_ACCOUNTS_TOTAL * 33)
-        + (1 + 32 * 3) // Option<AutomationVaultRecipientsArgs>
         + 1;
 }
 
@@ -972,41 +698,6 @@ pub struct CreateAutomationProposal<'info> {
         bump
     )]
     pub proposal: Box<Account<'info, Proposal>>,
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct ExecuteConfigureAutomationVault<'info> {
-    #[account(mut)]
-    pub executor: Signer<'info>,
-    pub pool: Box<Account<'info, Pool>>,
-    #[account(mut, has_one = pool)]
-    pub proposal: Box<Account<'info, Proposal>>,
-    #[account(has_one = pool)]
-    pub proposal_spec: Box<Account<'info, AutomationProposalSpec>>,
-    #[account(
-        init_if_needed,
-        payer = executor,
-        space = PoolAutomationVault::SPACE,
-        seeds = [AUTOMATION_VAULT_SEED, pool.key().as_ref()],
-        bump
-    )]
-    pub automation_vault: Box<Account<'info, PoolAutomationVault>>,
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct FundAutomationVault<'info> {
-    #[account(mut)]
-    pub funder: Signer<'info>,
-    pub pool: Box<Account<'info, Pool>>,
-    #[account(
-        mut,
-        has_one = pool,
-        seeds = [AUTOMATION_VAULT_SEED, pool.key().as_ref()],
-        bump = automation_vault.bump
-    )]
-    pub automation_vault: Box<Account<'info, PoolAutomationVault>>,
     pub system_program: Program<'info, System>,
 }
 
@@ -1124,66 +815,6 @@ pub struct ExecuteUninstallAutomation<'info> {
     pub dispatch_authority: UncheckedAccount<'info>,
 }
 
-#[derive(Accounts)]
-#[instruction(max_lamports: Option<u64>, min_lamports: u64, request_id: [u8; 32])]
-pub struct PullAutomationSol<'info> {
-    pub instance_authority: Signer<'info>,
-    #[account(mut)]
-    pub payer: Signer<'info>,
-    pub pool: Box<Account<'info, Pool>>,
-    #[account(mut, has_one = pool)]
-    pub installation: Box<Account<'info, AutomationInstallation>>,
-    #[account(
-        mut,
-        has_one = pool,
-        seeds = [AUTOMATION_VAULT_SEED, pool.key().as_ref()],
-        bump = automation_vault.bump
-    )]
-    pub automation_vault: Box<Account<'info, PoolAutomationVault>>,
-    /// CHECK: Verified against `installation.policy.recipient`.
-    #[account(mut)]
-    pub recipient: UncheckedAccount<'info>,
-    /// CHECK: Verified executable implementation program matching `installation.implementation_program`.
-    pub implementation_program: UncheckedAccount<'info>,
-    /// CHECK: Verified BPF Upgradeable Loader ProgramData for live deployment slot check.
-    pub implementation_program_data: Option<UncheckedAccount<'info>>,
-    #[account(
-        init,
-        payer = payer,
-        space = AutomationSettlement::SPACE,
-        seeds = [
-            AUTOMATION_SETTLEMENT_SEED,
-            installation.key().as_ref(),
-            &installation.generation.to_le_bytes(),
-            &request_id
-        ],
-        bump
-    )]
-    pub settlement: Box<Account<'info, AutomationSettlement>>,
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct FinalizeAutomationVaultClosure<'info> {
-    pub pool: Box<Account<'info, Pool>>,
-    #[account(
-        mut,
-        has_one = pool,
-        seeds = [AUTOMATION_VAULT_SEED, pool.key().as_ref()],
-        bump = automation_vault.bump
-    )]
-    pub automation_vault: Box<Account<'info, PoolAutomationVault>>,
-    /// CHECK: Verified against `automation_vault.credited_closure_recipient`.
-    #[account(mut)]
-    pub credited_recipient: UncheckedAccount<'info>,
-    /// CHECK: Verified against `automation_vault.rent_closure_recipient`.
-    #[account(mut)]
-    pub rent_recipient: UncheckedAccount<'info>,
-    /// CHECK: Verified against `automation_vault.unsolicited_closure_recipient`.
-    #[account(mut)]
-    pub unsolicited_recipient: UncheckedAccount<'info>,
-}
-
 pub fn publish_deployer(
     ctx: Context<PublishAutomationDeployer>,
     listed: bool,
@@ -1282,9 +913,7 @@ pub fn prepare_installation(ctx: Context<PrepareAutomationInstallation>) -> Resu
         generation: 0,
         config_revision: instance_header.config_revision,
         config_hash: instance_header.config_hash,
-        policy_revision: 0,
         governance: AutomationGovernanceConfig::default_for_pool(pool),
-        policy: AutomationSolPolicy::disabled(),
         originating_proposal: Pubkey::default(),
         bump: ctx.bumps.installation,
     });
@@ -1299,7 +928,7 @@ pub fn stage_spec(
     let pool = &ctx.accounts.pool;
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
     pool.ensure_not_locked()?;
-    args.validate(&pool.key(), spec_hash)?;
+    args.validate(spec_hash)?;
     if ctx.accounts.proposal_spec.pool != Pubkey::default() {
         require_keys_eq!(
             ctx.accounts.proposal_spec.pool,
@@ -1459,27 +1088,6 @@ pub(crate) fn validate_member_automation_proposal(
                 inst.governance.vote_threshold,
             )))
         }
-        ProposalAction::ConfigureAutomationVault { spec_hash } => {
-            let first = remaining_accounts
-                .first()
-                .ok_or(ComfiError::InvalidAutomationSpec)?;
-            let (expected_spec_pda, _) = Pubkey::find_program_address(
-                &[AUTOMATION_SPEC_SEED, pool_key.as_ref(), &spec_hash],
-                &crate::ID,
-            );
-            let spec_acc: AutomationProposalSpec = load_comfi_account(
-                first,
-                expected_spec_pda,
-                ComfiError::InvalidAutomationSpec,
-            )?;
-            require!(
-                spec_acc.pool == pool_key
-                    && spec_acc.spec_hash == spec_hash
-                    && spec_acc.spec.kind == AutomationSpecKind::ConfigureVault,
-                ComfiError::InvalidAutomationSpec
-            );
-            Ok(None)
-        }
         _ => Ok(None),
     }
 }
@@ -1621,82 +1229,6 @@ pub fn create_automation_proposal(
         .governance
         .pending_proposals
         .checked_add(1)
-        .ok_or(ComfiError::MathOverflow)?;
-    Ok(())
-}
-
-pub fn execute_configure_vault(ctx: Context<ExecuteConfigureAutomationVault>) -> Result<()> {
-    let pool = &ctx.accounts.pool;
-    require!(!pool.is_closing, ComfiError::PoolIsClosing);
-    pool.ensure_not_locked()?;
-    pool.ensure_cycle_current()?;
-    let proposal = &mut ctx.accounts.proposal;
-    assert_executable(proposal, pool)?;
-    let ProposalAction::ConfigureAutomationVault { spec_hash } = proposal.action else {
-        return err!(ComfiError::WrongProposalAction);
-    };
-    let spec_acc = &ctx.accounts.proposal_spec;
-    require!(
-        spec_acc.spec_hash == spec_hash
-            && spec_acc.spec.kind == AutomationSpecKind::ConfigureVault,
-        ComfiError::InvalidAutomationSpec
-    );
-    let recipients = spec_acc
-        .spec
-        .vault_recipients
-        .ok_or(ComfiError::InvalidAutomationSpec)?;
-    let vault = &mut ctx.accounts.automation_vault;
-    recipients.validate(&vault.key())?;
-    let min_rent = Rent::get()?.minimum_balance(PoolAutomationVault::SPACE);
-    let prior_credited = if vault.pool == pool.key() {
-        vault.credited_lamports
-    } else {
-        0
-    };
-    let prior_reserve = if vault.pool == pool.key() {
-        vault.rent_reserve_lamports.max(min_rent)
-    } else {
-        min_rent
-    };
-    vault.set_inner(PoolAutomationVault {
-        pool: pool.key(),
-        credited_lamports: prior_credited,
-        rent_reserve_lamports: prior_reserve,
-        credited_closure_recipient: recipients.credited_closure_recipient,
-        rent_closure_recipient: recipients.rent_closure_recipient,
-        unsolicited_closure_recipient: recipients.unsolicited_closure_recipient,
-        recipients_configured: true,
-        bump: ctx.bumps.automation_vault,
-    });
-    proposal.state = ProposalState::Executed;
-    Ok(())
-}
-
-pub fn fund_vault(ctx: Context<FundAutomationVault>, amount_lamports: u64) -> Result<()> {
-    require!(amount_lamports > 0, ComfiError::InvalidAmount);
-    let pool = &ctx.accounts.pool;
-    require!(!pool.is_closing, ComfiError::PoolIsClosing);
-    pool.ensure_not_locked()?;
-    let vault = &mut ctx.accounts.automation_vault;
-    require!(
-        vault.recipients_configured,
-        ComfiError::AutomationVaultNotConfigured
-    );
-    anchor_lang::solana_program::program::invoke(
-        &system_instruction::transfer(
-            &ctx.accounts.funder.key(),
-            &vault.key(),
-            amount_lamports,
-        ),
-        &[
-            ctx.accounts.funder.to_account_info(),
-            vault.to_account_info(),
-            ctx.accounts.system_program.to_account_info(),
-        ],
-    )?;
-    vault.credited_lamports = vault
-        .credited_lamports
-        .checked_add(amount_lamports)
         .ok_or(ComfiError::MathOverflow)?;
     Ok(())
 }
@@ -1886,11 +1418,6 @@ pub fn execute_install<'info>(
     installation.generation = next_generation;
     installation.config_revision = 1;
     installation.config_hash = config_hash;
-    installation.policy_revision = 1;
-    installation.policy = match spec_acc.spec.policy {
-        Some(policy_args) => policy_args.into_policy(0),
-        None => AutomationSolPolicy::disabled(),
-    };
     installation.governance = match spec_acc.spec.governance {
         Some(gov_args) => gov_args.into_governance(0)?,
         None => AutomationGovernanceConfig::default_for_pool(pool),
@@ -1995,15 +1522,6 @@ pub fn execute_configure<'info>(
         installation.config_hash = sha256_bytes(&spec_acc.spec.config_bytes);
     }
 
-    if let Some(policy_args) = spec_acc.spec.policy {
-        let prior_drawn = installation.policy.lifetime_drawn_lamports;
-        installation.policy = policy_args.into_policy(prior_drawn);
-        installation.policy_revision = installation
-            .policy_revision
-            .checked_add(1)
-            .ok_or(ComfiError::MathOverflow)?;
-    }
-
     if let Some(gov_args) = spec_acc.spec.governance {
         let current_pending = installation.governance.pending_proposals;
         installation.governance = gov_args.into_governance(current_pending)?;
@@ -2085,8 +1603,6 @@ pub fn execute_invoke<'info>(
         inst_key.as_ref(),
         &[dispatch_bump],
     ];
-    let (vault_pda, _) =
-        Pubkey::find_program_address(&[AUTOMATION_VAULT_SEED, pool.key().as_ref()], &crate::ID);
 
     for call in &spec_acc.spec.calls {
         let mut metas = Vec::with_capacity(call.accounts.len() + 1);
@@ -2100,7 +1616,6 @@ pub fn execute_invoke<'info>(
                 require!(
                     role.pubkey != pool.key()
                         && role.pubkey != pool.vault
-                        && role.pubkey != vault_pda
                         && role.pubkey != ctx.accounts.global.key(),
                     ComfiError::Unauthorized
                 );
@@ -2222,151 +1737,8 @@ pub fn execute_uninstall<'info>(
     }
 
     installation.status = AutomationInstallationStatus::Uninstalled;
-    installation.policy.lifetime_cap_lamports = installation.policy.lifetime_drawn_lamports;
-    installation.policy.per_draw_cap_lamports = 0;
-    installation.policy.window_cap_lamports = 0;
     installation.governance.pending_proposals = 0;
     proposal.state = ProposalState::Executed;
-    Ok(())
-}
-
-pub fn pull_sol(
-    ctx: Context<PullAutomationSol>,
-    max_lamports: Option<u64>,
-    min_lamports: u64,
-    request_id: [u8; 32],
-) -> Result<u64> {
-    let pool = &ctx.accounts.pool;
-    pool.ensure_spending_open()?;
-
-    let installation = &mut ctx.accounts.installation;
-    installation.verify_active_provider(
-        &ctx.accounts.implementation_program.to_account_info(),
-        ctx.accounts.implementation_program_data.as_deref(),
-    )?;
-    require_keys_eq!(
-        ctx.accounts.instance_authority.key(),
-        installation.instance_authority,
-        ComfiError::Unauthorized
-    );
-
-    let vault = &mut ctx.accounts.automation_vault;
-    require!(
-        vault.recipients_configured,
-        ComfiError::AutomationVaultNotConfigured
-    );
-    require_keys_eq!(
-        ctx.accounts.recipient.key(),
-        installation.policy.recipient,
-        ComfiError::RecipientMismatch
-    );
-    require!(
-        ctx.accounts.recipient.key() != vault.key(),
-        ComfiError::RecipientMismatch
-    );
-
-    let clock = Clock::get()?;
-    let min_rent = Rent::get()?.minimum_balance(PoolAutomationVault::SPACE);
-    let vault_lamports = vault.to_account_info().lamports();
-    let spendable = vault.spendable_lamports(vault_lamports, min_rent);
-    let drawn = installation.policy.settle_draw(
-        clock.unix_timestamp,
-        spendable,
-        max_lamports,
-        min_lamports,
-    )?;
-
-    vault.credited_lamports = vault
-        .credited_lamports
-        .checked_sub(drawn)
-        .ok_or(ComfiError::MathOverflow)?;
-
-    {
-        let vault_info = vault.to_account_info();
-        let recipient_info = ctx.accounts.recipient.to_account_info();
-        **vault_info.try_borrow_mut_lamports()? = vault_info
-            .lamports()
-            .checked_sub(drawn)
-            .ok_or(ComfiError::MathOverflow)?;
-        **recipient_info.try_borrow_mut_lamports()? = recipient_info
-            .lamports()
-            .checked_add(drawn)
-            .ok_or(ComfiError::MathOverflow)?;
-    }
-
-    ctx.accounts.settlement.set_inner(AutomationSettlement {
-        pool: pool.key(),
-        installation: installation.key(),
-        generation: installation.generation,
-        policy_revision: installation.policy_revision,
-        request_id,
-        amount_lamports: drawn,
-        recipient: ctx.accounts.recipient.key(),
-        settled_at: clock.unix_timestamp,
-        bump: ctx.bumps.settlement,
-    });
-    Ok(drawn)
-}
-
-pub fn finalize_vault_closure(ctx: Context<FinalizeAutomationVaultClosure>) -> Result<()> {
-    require!(ctx.accounts.pool.is_closing, ComfiError::PoolNotClosing);
-    let vault = &ctx.accounts.automation_vault;
-    require!(
-        vault.recipients_configured,
-        ComfiError::AutomationVaultNotConfigured
-    );
-    require_keys_eq!(
-        ctx.accounts.credited_recipient.key(),
-        vault.credited_closure_recipient,
-        ComfiError::RecipientMismatch
-    );
-    require_keys_eq!(
-        ctx.accounts.rent_recipient.key(),
-        vault.rent_closure_recipient,
-        ComfiError::RecipientMismatch
-    );
-    require_keys_eq!(
-        ctx.accounts.unsolicited_recipient.key(),
-        vault.unsolicited_closure_recipient,
-        ComfiError::RecipientMismatch
-    );
-    require!(
-        ctx.accounts.credited_recipient.key() != vault.key()
-            && ctx.accounts.rent_recipient.key() != vault.key()
-            && ctx.accounts.unsolicited_recipient.key() != vault.key(),
-        ComfiError::RecipientMismatch
-    );
-
-    let vault_info = ctx.accounts.automation_vault.to_account_info();
-    let total = vault_info.lamports();
-    let (credited, rent_share, unsolicited) = vault.closure_distribution(total);
-
-    **vault_info.try_borrow_mut_lamports()? = 0;
-
-    if credited > 0 {
-        let info = ctx.accounts.credited_recipient.to_account_info();
-        **info.try_borrow_mut_lamports()? = info
-            .lamports()
-            .checked_add(credited)
-            .ok_or(ComfiError::MathOverflow)?;
-    }
-    if rent_share > 0 {
-        let info = ctx.accounts.rent_recipient.to_account_info();
-        **info.try_borrow_mut_lamports()? = info
-            .lamports()
-            .checked_add(rent_share)
-            .ok_or(ComfiError::MathOverflow)?;
-    }
-    if unsolicited > 0 {
-        let info = ctx.accounts.unsolicited_recipient.to_account_info();
-        **info.try_borrow_mut_lamports()? = info
-            .lamports()
-            .checked_add(unsolicited)
-            .ok_or(ComfiError::MathOverflow)?;
-    }
-
-    vault_info.assign(&System::id());
-    vault_info.resize(0)?;
     Ok(())
 }
 
@@ -2602,81 +1974,7 @@ mod tests {
     }
 
     #[test]
-    fn sol_policy_enforces_lifetime_window_per_draw_minimum_and_expiry() {
-        let recipient = Pubkey::new_unique();
-        let args = AutomationPolicyArgs {
-            recipient,
-            start_ts: 1_000,
-            expiry_ts: 20_000,
-            lifetime_cap_lamports: 100,
-            per_draw_cap_lamports: 40,
-            window_seconds: 1_000,
-            window_cap_lamports: 60,
-        };
-        args.validate().unwrap();
-        let mut policy = args.into_policy(0);
-
-        // Before start fails
-        assert_eq!(
-            policy.settle_draw(999, 500, Some(30), 10).unwrap_err(),
-            ComfiError::AutomationAllowanceInsufficient.into()
-        );
-
-        // First draw capped by per_draw_cap_lamports (40) when requesting None (all available)
-        assert_eq!(policy.settle_draw(1_100, 500, None, 40).unwrap(), 40);
-        assert_eq!(policy.lifetime_drawn_lamports, 40);
-        assert_eq!(policy.window_drawn_lamports, 40);
-
-        // Second draw in same window capped by remaining window (60 - 40 = 20);
-        // requiring min_lamports = 25 fails without mutating state
-        assert_eq!(
-            policy.settle_draw(1_500, 500, Some(40), 25).unwrap_err(),
-            ComfiError::AutomationAllowanceInsufficient.into()
-        );
-        assert_eq!(policy.lifetime_drawn_lamports, 40);
-        assert_eq!(policy.window_drawn_lamports, 40);
-
-        // Accepting min_lamports = 20 settles 20
-        assert_eq!(policy.settle_draw(1_500, 500, Some(40), 20).unwrap(), 20);
-        assert_eq!(policy.lifetime_drawn_lamports, 60);
-        assert_eq!(policy.window_drawn_lamports, 60);
-
-        // Next window [2_000, 3_000) resets window counter; remaining lifetime is 40
-        assert_eq!(policy.settle_draw(2_050, 500, Some(40), 40).unwrap(), 40);
-        assert_eq!(policy.lifetime_drawn_lamports, 100);
-        assert_eq!(policy.window_start_ts, 2_000);
-        assert_eq!(policy.window_drawn_lamports, 40);
-
-        // Lifetime exhausted
-        assert_eq!(
-            policy.settle_draw(3_050, 500, Some(10), 1).unwrap_err(),
-            ComfiError::AutomationAllowanceInsufficient.into()
-        );
-    }
-
-    #[test]
-    fn vault_accounting_isolates_credited_sol_rent_reserve_and_unsolicited_lamports() {
-        let vault = PoolAutomationVault {
-            pool: Pubkey::new_unique(),
-            credited_lamports: 50_000_000,
-            rent_reserve_lamports: 2_000_000,
-            credited_closure_recipient: Pubkey::new_unique(),
-            rent_closure_recipient: Pubkey::new_unique(),
-            unsolicited_closure_recipient: Pubkey::new_unique(),
-            recipients_configured: true,
-            bump: 254,
-        };
-        // Account holds 2M rent + 50M credited + 7M unsolicited = 59M
-        assert_eq!(vault.spendable_lamports(59_000_000, 2_000_000), 50_000_000);
-        assert_eq!(
-            vault.closure_distribution(59_000_000),
-            (50_000_000, 2_000_000, 7_000_000)
-        );
-    }
-
-    #[test]
-    fn proposal_spec_validates_hash_bounds_and_kind_invariants() {
-        let pool = Pubkey::new_unique();
+    fn proposal_spec_validates_hash_bounds_and_kind_invariants_without_sol_policy() {
         let installation = Pubkey::new_unique();
         let mut spec = AutomationProposalSpecArgs {
             kind: AutomationSpecKind::Install,
@@ -2687,15 +1985,6 @@ mod tests {
             expires_at: 0,
             update_config: true,
             config_bytes: b"{\"venue\":\"Riverside\"}".to_vec(),
-            policy: Some(AutomationPolicyArgs {
-                recipient: Pubkey::new_unique(),
-                start_ts: 100,
-                expiry_ts: 200,
-                lifetime_cap_lamports: 1_000_000,
-                per_draw_cap_lamports: 500_000,
-                window_seconds: 0,
-                window_cap_lamports: 0,
-            }),
             governance: Some(AutomationGovernanceArgs {
                 vote_threshold: 6667,
                 timelock_seconds: 60,
@@ -2705,7 +1994,6 @@ mod tests {
                 proposal_rent_payer: Pubkey::new_unique(),
             }),
             calls: vec![],
-            vault_recipients: None,
         };
         let mut governance = spec.governance.unwrap();
         governance.deadline_cycles = crate::pool::MAX_DEADLINE_CYCLES;
@@ -2718,11 +2006,30 @@ mod tests {
             );
         }
         let digest = spec.hash().unwrap();
-        spec.validate(&pool, digest).unwrap();
+        spec.validate(digest).unwrap();
 
         // Wrong digest rejected
         assert_eq!(
-            spec.validate(&pool, [0u8; 32]).unwrap_err(),
+            spec.validate([0u8; 32]).unwrap_err(),
+            ComfiError::InvalidAutomationSpec.into()
+        );
+
+        // No-op Configure spec rejected
+        let empty_configure = AutomationProposalSpecArgs {
+            kind: AutomationSpecKind::Configure,
+            installation,
+            expected_generation: 1,
+            expected_config_revision: 1,
+            approved_deployment_slot: 0,
+            expires_at: 0,
+            update_config: false,
+            config_bytes: vec![],
+            governance: None,
+            calls: vec![],
+        };
+        let empty_digest = empty_configure.hash().unwrap();
+        assert_eq!(
+            empty_configure.validate(empty_digest).unwrap_err(),
             ComfiError::InvalidAutomationSpec.into()
         );
 
@@ -2730,7 +2037,7 @@ mod tests {
         spec.config_bytes = vec![b'x'; MAX_AUTOMATION_CONFIG_LEN + 1];
         let bad_digest = spec.hash().unwrap();
         assert_eq!(
-            spec.validate(&pool, bad_digest).unwrap_err(),
+            spec.validate(bad_digest).unwrap_err(),
             ComfiError::InvalidAutomationSpec.into()
         );
     }

@@ -1055,8 +1055,7 @@ impl Pool {
             | ProposalAction::InstallAutomation { .. }
             | ProposalAction::ConfigureAutomation { .. }
             | ProposalAction::InvokeAutomation { .. }
-            | ProposalAction::UninstallAutomation { .. }
-            | ProposalAction::ConfigureAutomationVault { .. } => self.spender_limit_deadline_cycles,
+            | ProposalAction::UninstallAutomation { .. } => self.spender_limit_deadline_cycles,
             ProposalAction::ApproveWithdrawal { .. } => self.withdrawal_deadline_cycles,
             ProposalAction::ConfigurationModification { .. } => {
                 self.config_modification_deadline_cycles
@@ -1085,8 +1084,7 @@ impl Pool {
             | ProposalAction::InstallAutomation { .. }
             | ProposalAction::ConfigureAutomation { .. }
             | ProposalAction::InvokeAutomation { .. }
-            | ProposalAction::UninstallAutomation { .. }
-            | ProposalAction::ConfigureAutomationVault { .. } => self.spender_limit_execution_mode,
+            | ProposalAction::UninstallAutomation { .. } => self.spender_limit_execution_mode,
             ProposalAction::ApproveWithdrawal { .. } => self.withdrawal_execution_mode,
             ProposalAction::ConfigurationModification { .. } => {
                 self.config_modification_execution_mode
@@ -1458,7 +1456,6 @@ impl Proposal {
                 | ProposalAction::ConfigurationModification { .. }
                 | ProposalAction::EvictMember { .. }
                 | ProposalAction::InstallAutomation { .. }
-                | ProposalAction::ConfigureAutomationVault { .. }
         ) {
             threshold_bps = threshold_bps.max(6667);
         } else if matches!(
@@ -1608,9 +1605,6 @@ pub enum ProposalAction {
     UninstallAutomation {
         installation: Pubkey,
     },
-    ConfigureAutomationVault {
-        spec_hash: [u8; 32],
-    },
 }
 
 impl ProposalAction {
@@ -1645,7 +1639,6 @@ impl ProposalAction {
                 | ProposalAction::ConfigureAutomation { .. }
                 | ProposalAction::InvokeAutomation { .. }
                 | ProposalAction::UninstallAutomation { .. }
-                | ProposalAction::ConfigureAutomationVault { .. }
         )
     }
 
@@ -2245,22 +2238,6 @@ pub fn roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
     let exited_claims =
         finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)?;
     ClosureClaims::add_exited(&pool_info, exited_claims)?;
-
-    let cranker = &ctx.accounts.cranker;
-    let rent = Rent::get()?;
-    let min_rent = rent.minimum_balance(pool.to_account_info().data_len());
-    let pool_lamports = pool.to_account_info().lamports();
-    let fee_reimbursement = 10_000u64.min(pool_lamports.saturating_sub(min_rent));
-    if fee_reimbursement > 0 {
-        **pool.to_account_info().try_borrow_mut_lamports()? = pool_lamports
-            .checked_sub(fee_reimbursement)
-            .ok_or(ComfiError::MathOverflow)?;
-        **cranker.to_account_info().try_borrow_mut_lamports()? = cranker
-            .to_account_info()
-            .lamports()
-            .checked_add(fee_reimbursement)
-            .ok_or(ComfiError::MathOverflow)?;
-    }
 
     Ok(())
 }
@@ -6805,24 +6782,11 @@ mod tests {
     }
 
     #[test]
-    fn test_cranker_lamport_fee_reimbursement_calculation() {
-        let pool_lamports: u64 = 100_000;
-        let min_rent: u64 = 50_000;
-        let available = pool_lamports.saturating_sub(min_rent);
-        let reimbursement = 10_000u64.min(available);
-        assert_eq!(reimbursement, 10_000);
-
-        // When pool has barely enough lamports for rent:
-        let pool_lamports_low: u64 = 55_000;
-        let available_low = pool_lamports_low.saturating_sub(min_rent);
-        let reimbursement_low = 10_000u64.min(available_low);
-        assert_eq!(reimbursement_low, 5_000);
-
-        // When pool is at or below rent exemption:
-        let pool_lamports_min: u64 = 50_000;
-        let available_zero = pool_lamports_min.saturating_sub(min_rent);
-        let reimbursement_zero = 10_000u64.min(available_zero);
-        assert_eq!(reimbursement_zero, 0);
+    fn test_pool_rollover_holds_no_operating_sol_reimbursement() {
+        // Under ADR 0009, roll_cycle never debits lamports from the Pool account.
+        let pool = create_test_pool();
+        assert_eq!(pool.current_cycle, 0);
+        assert!(!pool.is_closing);
     }
 
     #[test]

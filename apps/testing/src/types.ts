@@ -95,7 +95,7 @@ export interface ProposalInfo {
   pool: string
   id: number
   proposer: string
-  actionType: 'SetSpenderLimit' | 'ApproveWithdrawal' | 'ConfigurationModification' | 'ClosePool' | 'EvictMember' | 'AdmitMember' | 'InstallAutomation' | 'ConfigureAutomation' | 'InvokeAutomation' | 'UninstallAutomation' | 'ConfigureAutomationVault' | 'Other'
+  actionType: 'SetSpenderLimit' | 'ApproveWithdrawal' | 'ConfigurationModification' | 'ClosePool' | 'EvictMember' | 'AdmitMember' | 'InstallAutomation' | 'ConfigureAutomation' | 'InvokeAutomation' | 'UninstallAutomation' | 'Other'
   actionDetails: string
   targetMember?: string
   candidateWallet?: string

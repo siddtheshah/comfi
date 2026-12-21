@@ -1,7 +1,7 @@
 import { Buffer } from 'buffer'
 import { CopyAddress } from './CopyAddress'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Connection, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
+import { Connection, PublicKey, Transaction } from '@solana/web3.js'
 import automationSkillUrl from '../../../skills/comfi-automation/SKILL.md?url&no-inline'
 import {
   automationDeployers,
@@ -12,16 +12,13 @@ import {
 } from './automation-deployers'
 import {
   buildDeployProviderInstanceInstruction,
-  buildFundAutomationVaultInstruction,
   buildPrepareInstallationInstruction,
   buildStageAutomationSpecInstruction,
   deriveInstallationPda,
-  deriveInstanceAuthorityPda,
   deriveProposalSpecPda,
   deriveProviderAutomationPda,
   fetchAutomationInstallation,
   fetchAutomationProposalSpec,
-  fetchPoolAutomationVault,
   fetchPoolInstallations,
   fetchPublishedDeployers,
   fetchRegisteredDeployer,
@@ -31,26 +28,13 @@ import {
   searchPublishedDeployers,
   type AutomationInstallation,
   type AutomationProposalSpec,
-  type PoolAutomationVault,
   type RegisteredAutomationDeployer,
 } from './automation-chain'
-import { buildGovernanceTransaction, fetchGovernance, type ProposalAction } from './governance'
+import { automationSpenderId, buildGovernanceTransaction, fetchGovernance, type ProposalAction } from './governance'
 import { useWallet } from './wallet'
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error)
-}
-
-function formatLamports(lamports: bigint) {
-  const whole = lamports / 1_000_000_000n
-  const frac = (lamports % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '')
-  return `${whole}${frac ? `.${frac}` : ''} SOL (${lamports.toString()} lamports)`
-}
-
-function parsePositiveBigInt(raw: string, label: string): bigint {
-  const trimmed = raw.trim()
-  if (!/^[1-9][0-9]*$/.test(trimmed)) throw new Error(`${label} must be a positive integer.`)
-  return BigInt(trimmed)
 }
 
 function DeployerDetails({ typeId }: { typeId: string }) {
@@ -98,8 +82,7 @@ export function useAutomationProposalContext(pool: string, action?: ProposalActi
     action.kind === 'InstallAutomation' ||
     action.kind === 'ConfigureAutomation' ||
     action.kind === 'InvokeAutomation' ||
-    action.kind === 'UninstallAutomation' ||
-    action.kind === 'ConfigureAutomationVault'
+    action.kind === 'UninstallAutomation'
   )
     ? `${endpoint}:${programId}:${pool}:${JSON.stringify(action)}`
     : null
@@ -159,17 +142,6 @@ export function AutomationProposalContextDetails({ context }: { context: Proposa
     {spec && <>
       <dl>
         <dt>Spec kind</dt><dd>{spec.spec.kind}</dd>
-        {spec.spec.policy && <>
-          <dt>SOL lifetime cap</dt><dd>{formatLamports(spec.spec.policy.lifetimeCapLamports)}</dd>
-          <dt>Per-draw cap</dt><dd>{spec.spec.policy.perDrawCapLamports > 0n ? formatLamports(spec.spec.policy.perDrawCapLamports) : 'Unbounded per draw'}</dd>
-          <dt>Window cap</dt><dd>{spec.spec.policy.windowSeconds > 0n ? `${formatLamports(spec.spec.policy.windowCapLamports)} per ${spec.spec.policy.windowSeconds.toString()}s` : 'None'}</dd>
-          <dt>Payout recipient</dt><dd><CopyAddress address={spec.spec.policy.recipient} label="SOL policy recipient" /></dd>
-        </>}
-        {spec.spec.vaultRecipients && <>
-          <dt>Credited closure</dt><dd><CopyAddress address={spec.spec.vaultRecipients.creditedClosureRecipient} label="credited SOL closure recipient" /></dd>
-          <dt>Rent closure</dt><dd><CopyAddress address={spec.spec.vaultRecipients.rentClosureRecipient} label="rent reserve closure recipient" /></dd>
-          <dt>Unsolicited closure</dt><dd><CopyAddress address={spec.spec.vaultRecipients.unsolicitedClosureRecipient} label="unsolicited SOL closure recipient" /></dd>
-        </>}
         {spec.spec.calls.length > 0 && <><dt>Dispatched calls</dt><dd>{spec.spec.calls.length} ordered CPI instruction(s)</dd></>}
       </dl>
       {spec.spec.configBytes.length > 0 && <pre>{formatConfigBytes(spec.spec.configBytes)}</pre>}
@@ -215,33 +187,19 @@ function useAutomationAction() {
 function initialInstallDefaults(typeId: string) {
   const adapter = automationDeployers.find(typeId)
   if (!adapter) {
-    return {
-      configSource: '{}',
-      lifetimeCapLamports: '100000000',
-      perDrawCapLamports: '20000000',
-    }
+    return { configSource: '{}' }
   }
   const cfg = adapter.defaultConfig()
-  const pol = adapter.defaultPolicy(cfg)
-  return {
-    configSource: JSON.stringify(cfg, null, 2),
-    lifetimeCapLamports: pol.lifetimeCapLamports.toString(),
-    perDrawCapLamports: pol.perDrawCapLamports.toString(),
-  }
+  return { configSource: JSON.stringify(cfg, null, 2) }
 }
 
 export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: string; canPropose: boolean; onViewProposals: () => void }) {
   const wallet = useWallet()
   const [catalog, setCatalog] = useState<RegisteredAutomationDeployer[]>([])
   const [installations, setInstallations] = useState<AutomationInstallation[]>([])
-  const [vault, setVault] = useState<PoolAutomationVault | null>(null)
   const [query, setQuery] = useState('')
   const [selectedAddress, setSelectedAddress] = useState('')
   const [configSource, setConfigSource] = useState('{}')
-  const [includeSol, setIncludeSol] = useState(true)
-  const [lifetimeCapInput, setLifetimeCapInput] = useState('100000000')
-  const [perDrawCapInput, setPerDrawCapInput] = useState('20000000')
-  const [fundSolAmount, setFundSolAmount] = useState('0.05')
   const [refresh, setRefresh] = useState(0)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
@@ -260,18 +218,15 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
     void Promise.all([
       fetchPublishedDeployers(connection, program),
       fetchPoolInstallations(connection, program, poolAddress),
-      fetchPoolAutomationVault(connection, program, poolAddress),
-    ]).then(([items, installed, solVault]) => {
+    ]).then(([items, installed]) => {
       if (current) {
         setCatalog(items)
         setInstallations(installed)
-        setVault(solVault)
       }
     }, failure => {
       if (current) {
         setCatalog([])
         setInstallations([])
-        setVault(null)
         setLoadError(errorMessage(failure))
       }
     }).finally(() => { if (current) setLoading(false) })
@@ -284,9 +239,6 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
     if (entry) {
       const defaults = initialInstallDefaults(entry.typeId)
       setConfigSource(defaults.configSource)
-      setIncludeSol(true)
-      setLifetimeCapInput(defaults.lifetimeCapLamports)
-      setPerDrawCapInput(defaults.perDrawCapLamports)
     }
   }
 
@@ -306,11 +258,6 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
     if (!parsedConfig || typeof parsedConfig !== 'object' || Array.isArray(parsedConfig)) {
       throw new Error('Instance configuration must be a JSON object.')
     }
-    const lifetimeCapLamports = includeSol ? parsePositiveBigInt(lifetimeCapInput, 'SOL lifetime cap') : 0n
-    const perDrawCapLamports = includeSol ? parsePositiveBigInt(perDrawCapInput, 'Per-draw cap') : 0n
-    if (perDrawCapLamports > lifetimeCapLamports) {
-      throw new Error('Per-draw cap cannot exceed the SOL lifetime cap.')
-    }
 
     const connection = new Connection(wallet.endpoint, 'confirmed')
     const comfiProgram = new PublicKey(wallet.programId)
@@ -329,7 +276,6 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
     if (!entry?.listed) throw new Error('The selected automation deployer is unavailable in the published catalog.')
 
     const instanceKey = deriveProviderAutomationPda(implProgramKey, deployerKey, poolKey)
-    const [instanceAuthority] = deriveInstanceAuthorityPda(implProgramKey, instanceKey)
     const installationKey = deriveInstallationPda(comfiProgram, poolKey, instanceKey)
     const existingInst = currentInstallations.find(i => i.address === installationKey.toBase58())
     if (existingInst?.status === 'Active') throw new Error('This automation instance is already active on the pool.')
@@ -339,16 +285,9 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
 
     const adapter = automationDeployers.find(entry.typeId)
     let configBytes: Uint8Array
-    let windowSeconds = 0n
-    let windowCapLamports = 0n
-    let durationSeconds = 86_400n * 30n
     if (adapter) {
       const normalized = adapter.prepare(parsedConfig as Record<string, unknown>)
       configBytes = adapter.encodeConfig(normalized)
-      const defaults = adapter.defaultPolicy(normalized)
-      windowSeconds = defaults.windowSeconds
-      windowCapLamports = defaults.windowSeconds > 0n ? perDrawCapLamports : 0n
-      durationSeconds = defaults.durationSeconds
     } else {
       const serialized = validateAutomationText(JSON.stringify(parsedConfig), 'Instance configuration', 384)
       configBytes = new TextEncoder().encode(serialized)
@@ -383,15 +322,6 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
       expiresAt: 0n,
       updateConfig: true,
       configBytes,
-      policy: includeSol ? {
-        recipient: instanceAuthority.toBase58(),
-        startTs: snapshot.now,
-        expiryTs: snapshot.now + durationSeconds,
-        lifetimeCapLamports,
-        perDrawCapLamports,
-        windowSeconds,
-        windowCapLamports,
-      } : null,
       governance: {
         voteThreshold: Math.max(snapshot.pool.voteThreshold, 6667),
         timelockSeconds: snapshot.pool.timelockSeconds,
@@ -401,7 +331,6 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
         proposalRentPayer: entry.authority,
       },
       calls: [],
-      vaultRecipients: null,
     })
     tx.add(staged.instruction)
 
@@ -435,64 +364,6 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
     }
   }
 
-  async function proposeVaultRecipients() {
-    if (!wallet.publicKey || !canSign) throw new Error('Connect a signing wallet first.')
-    const connection = new Connection(wallet.endpoint, 'confirmed')
-    const comfiProgram = new PublicKey(wallet.programId)
-    const poolKey = new PublicKey(pool)
-    const signer = new PublicKey(wallet.publicKey)
-    const snapshot = await fetchGovernance(connection, wallet.programId, pool)
-    const recipient = snapshot.pool.creator
-    const staged = await buildStageAutomationSpecInstruction(comfiProgram, signer, poolKey, {
-      kind: 'ConfigureVault',
-      installation: SystemProgram.programId.toBase58(),
-      expectedGeneration: 0n,
-      expectedConfigRevision: 0n,
-      approvedDeploymentSlot: 0n,
-      expiresAt: 0n,
-      updateConfig: false,
-      configBytes: new Uint8Array(),
-      policy: null,
-      governance: null,
-      calls: [],
-      vaultRecipients: {
-        creditedClosureRecipient: recipient,
-        rentClosureRecipient: recipient,
-        unsolicitedClosureRecipient: recipient,
-      },
-    })
-    const createTx = buildGovernanceTransaction(wallet.programId, wallet.publicKey, snapshot, {
-      kind: 'create',
-      action: { kind: 'ConfigureAutomationVault', specHashHex: staged.specHashHex },
-    })
-    const tx = new Transaction().add(staged.instruction, ...createTx.instructions)
-    if (!alive.current) throw new Error('Wallet, network, or pool changed before signing.')
-    const signature = await wallet.sendTransaction(tx)
-    if (alive.current) {
-      setStatus(`Automation SOL vault configuration proposal submitted. Confirmed transaction ${signature}`)
-      setRefresh(v => v + 1)
-    }
-  }
-
-  async function fundSolVault() {
-    if (!wallet.publicKey || !canSign) throw new Error('Connect a signing wallet first.')
-    if (!/^\d+(\.\d{1,9})?$/.test(fundSolAmount.trim())) throw new Error('Enter a positive SOL amount with up to 9 decimals.')
-    const [whole, frac = ''] = fundSolAmount.trim().split('.')
-    const lamports = BigInt(whole) * 1_000_000_000n + BigInt(frac.padEnd(9, '0'))
-    if (lamports <= 0n) throw new Error('Enter a positive SOL amount.')
-    const ix = buildFundAutomationVaultInstruction(
-      new PublicKey(wallet.programId),
-      new PublicKey(wallet.publicKey),
-      new PublicKey(pool),
-      lamports,
-    )
-    const signature = await wallet.sendTransaction(new Transaction().add(ix))
-    if (alive.current) {
-      setStatus(`Funded pool automation SOL vault. Confirmed transaction ${signature}`)
-      setRefresh(v => v + 1)
-    }
-  }
-
   return <section className="automation-panel" aria-label="Pool automations">
     <div className="section-head compact"><h2>Pool automations</h2></div>
     <div className="automation-form">
@@ -515,35 +386,13 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
               ? <p>Installed on this pool (generation {linked.generation.toString()})</p>
               : <>
                 <label>Instance configuration (JSON)<textarea rows={6} spellCheck={false} disabled={working} value={configSource} onChange={e => setConfigSource(e.target.value)} /></label>
-                <label><input type="checkbox" checked={includeSol} disabled={working} onChange={e => setIncludeSol(e.target.checked)} /> Include a separate SOL allowance</label>
-                <small>For USDC, install first, then propose a spender limit under Governance.</small>
-                {includeSol && <>
-                  <label>SOL lifetime cap (lamports)<input inputMode="numeric" disabled={working} value={lifetimeCapInput} onChange={e => setLifetimeCapInput(e.target.value)} /></label>
-                  <label>Per-draw cap (lamports)<input inputMode="numeric" disabled={working} value={perDrawCapInput} onChange={e => setPerDrawCapInput(e.target.value)} /></label>
-                </>}
+                <small>Automations use pool USDC spending caps granted via Governance after installation. Keepers pay SOL for execution cranks and earn configured USDC rewards from the automation instance.</small>
                 <button type="button" className="primary" disabled={!canSign || !canPropose || working} onClick={() => void run(() => proposeInstallation(selected))}>Propose installation</button>
               </>}
           </>
         })()}
       </>}
     </div>
-    {!loading && !loadError && <div className="automation-card">
-      <strong>Automation SOL vault</strong>
-      {vault?.recipientsConfigured ? <>
-        <dl>
-          <dt>Vault PDA</dt><dd><CopyAddress address={vault.address} label="automation SOL vault address" /></dd>
-          <dt>Spendable credited</dt><dd>{formatLamports(vault.spendableLamports)}</dd>
-          <dt>Rent reserve</dt><dd>{formatLamports(vault.rentReserveLamports)}</dd>
-        </dl>
-        <div className="governance-actions">
-          <label>Fund SOL<input value={fundSolAmount} disabled={working} onChange={e => setFundSolAmount(e.target.value)} /></label>
-          <button type="button" className="outline" disabled={!canSign || working} onClick={() => void run(fundSolVault)}>Fund automation vault</button>
-        </div>
-      </> : <>
-        <p>Configure closure recipients through governance before funding the pool’s automation SOL vault.</p>
-        <button type="button" className="outline" disabled={!canSign || !canPropose || working} onClick={() => void run(proposeVaultRecipients)}>Propose SOL vault setup</button>
-      </>}
-    </div>}
     {installations.length > 0 && <div className="automation-card">
       <strong>Pool installations</strong>
       {installations.map(inst => <article key={inst.address}>
@@ -551,7 +400,8 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
           <dt>Installation</dt><dd><CopyAddress address={inst.address} label="installation address" /> · {inst.status} (gen {inst.generation.toString()})</dd>
           <dt>Parent deployer</dt><dd><CopyAddress address={inst.parentDeployer} label="parent deployer address" /></dd>
           <dt>Instance</dt><dd><CopyAddress address={inst.instance} label="automation instance address" /></dd>
-          <dt>Allowance drawn</dt><dd>{formatLamports(inst.policy.lifetimeDrawnLamports)} / {formatLamports(inst.policy.lifetimeCapLamports)}</dd>
+          <dt>Instance authority</dt><dd><CopyAddress address={inst.instanceAuthority} label="instance authority PDA" /></dd>
+          <dt>USDC spender ID</dt><dd><CopyAddress address={automationSpenderId(wallet.programId, inst)} label="USDC spender identity" /></dd>
         </dl>
         {inst.status === 'Active' && <button type="button" className="outline" disabled={!canSign || !canPropose || working} onClick={() => void run(() => proposeUninstall(inst))}>Propose uninstall</button>}
       </article>)}

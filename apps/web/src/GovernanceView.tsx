@@ -14,10 +14,9 @@ const proposalSections: { origin: ProposalOrigin; heading: string; empty: string
 function actionDetails(a: ProposalAction, snapshot: GovernanceSnapshot, programId: string) {
   switch (a.kind) {
     case 'InstallAutomation': return <>Activate automation installation <CopyAddress address={a.installation} label="installation address" short={6} /> and dispatch its on-chain install hook.</>
-    case 'ConfigureAutomation': return <>Update configuration, SOL spending policy, or approved deployment for installation <CopyAddress address={a.installation} label="installation address" short={6} />.</>
+    case 'ConfigureAutomation': return <>Update configuration, governance rules, or approved deployment for installation <CopyAddress address={a.installation} label="installation address" short={6} />.</>
     case 'InvokeAutomation': return <>Dispatch an approved batch of ordered CPI calls to installation <CopyAddress address={a.installation} label="installation address" short={6} />.</>
     case 'UninstallAutomation': return <>Revoke spending authority and uninstall <CopyAddress address={a.installation} label="installation address" short={6} />.</>
-    case 'ConfigureAutomationVault': return 'Configure closure recipients for the pool automation SOL vault.'
     case 'SetSpenderLimit': {
       const installation = snapshot.installations?.find(i => automationSpenderId(programId, i) === a.member)
       return <>{installation && <>Automation <CopyAddress address={installation.address} label="installation address" /> · </>}

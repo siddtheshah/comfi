@@ -10,8 +10,6 @@ export const AUTOMATION_DISCRIMINATORS = {
   RegisteredAutomationDeployer: Buffer.from([32, 204, 91, 236, 166, 226, 241, 94]),
   AutomationInstallation: Buffer.from([8, 182, 66, 48, 40, 60, 130, 178]),
   AutomationProposalSpec: Buffer.from([81, 15, 131, 76, 59, 107, 197, 123]),
-  PoolAutomationVault: Buffer.from([26, 181, 236, 91, 42, 235, 53, 202]),
-  AutomationSettlement: Buffer.from([125, 98, 128, 30, 35, 24, 32, 3]),
   AutomationDeployer: Buffer.from([20, 42, 122, 70, 205, 177, 182, 217]),
   Automation: Buffer.from([235, 214, 138, 190, 117, 163, 210, 233]),
 } as const
@@ -21,14 +19,10 @@ export const AUTOMATION_INSTRUCTIONS = {
   prepare_automation_installation: Buffer.from([13, 221, 188, 226, 107, 225, 46, 120]),
   stage_automation_spec: Buffer.from([66, 198, 102, 81, 211, 192, 131, 91]),
   create_automation_proposal: Buffer.from([69, 49, 180, 49, 173, 15, 122, 28]),
-  execute_configure_automation_vault: Buffer.from([35, 183, 76, 248, 243, 100, 83, 243]),
-  fund_automation_vault: Buffer.from([4, 126, 82, 164, 91, 120, 95, 98]),
   execute_install_automation: Buffer.from([58, 170, 252, 189, 225, 158, 78, 191]),
   execute_configure_automation: Buffer.from([21, 160, 167, 29, 169, 229, 208, 184]),
   execute_invoke_automation: Buffer.from([138, 28, 239, 69, 106, 24, 85, 21]),
   execute_uninstall_automation: Buffer.from([231, 192, 222, 178, 7, 245, 249, 83]),
-  pull_automation_sol: Buffer.from([253, 155, 63, 218, 129, 249, 245, 192]),
-  finalize_automation_vault_closure: Buffer.from([108, 201, 164, 193, 30, 230, 161, 95]),
   provider_create_deployer: Buffer.from([251, 255, 245, 92, 40, 127, 150, 190]),
   provider_deploy_automation: Buffer.from([230, 69, 247, 158, 97, 2, 166, 140]),
 } as const
@@ -84,19 +78,6 @@ export type AutomationGovernanceConfig = {
   proposalRentPayer: string
 }
 
-export type AutomationSolPolicy = {
-  recipient: string
-  startTs: bigint
-  expiryTs: bigint
-  lifetimeCapLamports: bigint
-  lifetimeDrawnLamports: bigint
-  perDrawCapLamports: bigint
-  windowSeconds: bigint
-  windowCapLamports: bigint
-  windowStartTs: bigint
-  windowDrawnLamports: bigint
-}
-
 export type AutomationInstallation = {
   address: string
   pool: string
@@ -112,41 +93,15 @@ export type AutomationInstallation = {
   generation: bigint
   configRevision: bigint
   configHashHex: string
-  policyRevision: bigint
   governance: AutomationGovernanceConfig
-  policy: AutomationSolPolicy
   originatingProposal: string
 }
 
-export type PoolAutomationVault = {
-  address: string
-  pool: string
-  totalLamports: bigint
-  creditedLamports: bigint
-  rentReserveLamports: bigint
-  unsolicitedLamports: bigint
-  spendableLamports: bigint
-  creditedClosureRecipient: string
-  rentClosureRecipient: string
-  unsolicitedClosureRecipient: string
-  recipientsConfigured: boolean
-}
-
-export type AutomationSpecKind = 'Install' | 'Configure' | 'Invoke' | 'ConfigureVault'
+export type AutomationSpecKind = 'Install' | 'Configure' | 'Invoke'
 
 export type AutomationCallSpec = {
   instructionData: Uint8Array
   accounts: { pubkey: string; isWritable: boolean }[]
-}
-
-export type AutomationPolicyArgs = {
-  recipient: string
-  startTs: bigint
-  expiryTs: bigint
-  lifetimeCapLamports: bigint
-  perDrawCapLamports: bigint
-  windowSeconds: bigint
-  windowCapLamports: bigint
 }
 
 export type AutomationGovernanceArgs = {
@@ -158,12 +113,6 @@ export type AutomationGovernanceArgs = {
   proposalRentPayer: string
 }
 
-export type AutomationVaultRecipientsArgs = {
-  creditedClosureRecipient: string
-  rentClosureRecipient: string
-  unsolicitedClosureRecipient: string
-}
-
 export type AutomationProposalSpecArgs = {
   kind: AutomationSpecKind
   installation: string
@@ -173,10 +122,8 @@ export type AutomationProposalSpecArgs = {
   expiresAt: bigint
   updateConfig: boolean
   configBytes: Uint8Array
-  policy: AutomationPolicyArgs | null
   governance: AutomationGovernanceArgs | null
   calls: AutomationCallSpec[]
-  vaultRecipients: AutomationVaultRecipientsArgs | null
 }
 
 export type AutomationProposalSpec = {
@@ -314,18 +261,6 @@ export function deriveProposalSpecPda(comfiProgram: PublicKey, pool: PublicKey, 
   return PublicKey.findProgramAddressSync([Buffer.from('automation_spec'), pool.toBuffer(), Buffer.from(specHash)], comfiProgram)[0]
 }
 
-export function deriveAutomationVaultPda(comfiProgram: PublicKey, pool: PublicKey): PublicKey {
-  return PublicKey.findProgramAddressSync([Buffer.from('automation_vault'), pool.toBuffer()], comfiProgram)[0]
-}
-
-export function deriveAutomationSettlementPda(comfiProgram: PublicKey, installation: PublicKey, generation: bigint, requestId: Uint8Array): PublicKey {
-  if (requestId.length !== 32) throw new Error('Request ID must be 32 bytes.')
-  return PublicKey.findProgramAddressSync(
-    [Buffer.from('automation_settlement'), installation.toBuffer(), u64Le(generation), Buffer.from(requestId)],
-    comfiProgram,
-  )[0]
-}
-
 export function decodeAutomationDeployerHeader(address: string, deployerProgram: string, data: Uint8Array): AutomationDeployerAccount {
   new PublicKey(address)
   new PublicKey(deployerProgram)
@@ -428,7 +363,6 @@ export function decodeAutomationInstallation(address: string, data: Uint8Array):
   const generation = r.u64()
   const configRevision = r.u64()
   const configHashHex = Buffer.from(r.bytesN(32)).toString('hex')
-  const policyRevision = r.u64()
   const governance: AutomationGovernanceConfig = {
     voteThreshold: r.u32(),
     timelockSeconds: r.i64(),
@@ -437,18 +371,6 @@ export function decodeAutomationInstallation(address: string, data: Uint8Array):
     maxPendingProposals: r.u16(),
     pendingProposals: r.u16(),
     proposalRentPayer: r.key(),
-  }
-  const policy: AutomationSolPolicy = {
-    recipient: r.key(),
-    startTs: r.i64(),
-    expiryTs: r.i64(),
-    lifetimeCapLamports: r.u64(),
-    lifetimeDrawnLamports: r.u64(),
-    perDrawCapLamports: r.u64(),
-    windowSeconds: r.i64(),
-    windowCapLamports: r.u64(),
-    windowStartTs: r.i64(),
-    windowDrawnLamports: r.u64(),
   }
   const originatingProposal = r.key()
   r.u8() // bump
@@ -467,40 +389,8 @@ export function decodeAutomationInstallation(address: string, data: Uint8Array):
     generation,
     configRevision,
     configHashHex,
-    policyRevision,
     governance,
-    policy,
     originatingProposal,
-  }
-}
-
-export function decodePoolAutomationVault(address: string, totalLamports: bigint, data: Uint8Array): PoolAutomationVault {
-  new PublicKey(address)
-  const r = new BinaryReader(data, AUTOMATION_DISCRIMINATORS.PoolAutomationVault, 'pool automation vault')
-  const pool = r.key()
-  const creditedLamports = r.u64()
-  const rentReserveLamports = r.u64()
-  const creditedClosureRecipient = r.key()
-  const rentClosureRecipient = r.key()
-  const unsolicitedClosureRecipient = r.key()
-  const recipientsConfigured = r.bool()
-  r.u8()
-  const aboveReserve = totalLamports > rentReserveLamports ? totalLamports - rentReserveLamports : 0n
-  const spendableLamports = creditedLamports < aboveReserve ? creditedLamports : aboveReserve
-  const afterCredited = totalLamports > creditedLamports ? totalLamports - creditedLamports : 0n
-  const unsolicitedLamports = afterCredited > rentReserveLamports ? afterCredited - rentReserveLamports : 0n
-  return {
-    address,
-    pool,
-    totalLamports,
-    creditedLamports,
-    rentReserveLamports,
-    unsolicitedLamports,
-    spendableLamports,
-    creditedClosureRecipient,
-    rentClosureRecipient,
-    unsolicitedClosureRecipient,
-    recipientsConfigured,
   }
 }
 
@@ -509,7 +399,7 @@ export function decodeAutomationProposalSpec(address: string, data: Uint8Array):
   const r = new BinaryReader(data, AUTOMATION_DISCRIMINATORS.AutomationProposalSpec, 'automation proposal spec')
   const pool = r.key()
   const specHashHex = Buffer.from(r.bytesN(32)).toString('hex')
-  const kind = r.enum(['Install', 'Configure', 'Invoke', 'ConfigureVault'] as const)
+  const kind = r.enum(['Install', 'Configure', 'Invoke'] as const)
   const installation = r.key()
   const expectedGeneration = r.u64()
   const expectedConfigRevision = r.u64()
@@ -517,17 +407,6 @@ export function decodeAutomationProposalSpec(address: string, data: Uint8Array):
   const expiresAt = r.i64()
   const updateConfig = r.bool()
   const configBytes = r.vec(384)
-  const policy: AutomationPolicyArgs | null = r.bool()
-    ? {
-        recipient: r.key(),
-        startTs: r.i64(),
-        expiryTs: r.i64(),
-        lifetimeCapLamports: r.u64(),
-        perDrawCapLamports: r.u64(),
-        windowSeconds: r.i64(),
-        windowCapLamports: r.u64(),
-      }
-    : null
   const governance: AutomationGovernanceArgs | null = r.bool()
     ? {
         voteThreshold: r.u32(),
@@ -551,13 +430,6 @@ export function decodeAutomationProposalSpec(address: string, data: Uint8Array):
     }
     calls.push({ instructionData, accounts })
   }
-  const vaultRecipients: AutomationVaultRecipientsArgs | null = r.bool()
-    ? {
-        creditedClosureRecipient: r.key(),
-        rentClosureRecipient: r.key(),
-        unsolicitedClosureRecipient: r.key(),
-      }
-    : null
   r.u8()
   return {
     address,
@@ -572,16 +444,14 @@ export function decodeAutomationProposalSpec(address: string, data: Uint8Array):
       expiresAt,
       updateConfig,
       configBytes,
-      policy,
       governance,
       calls,
-      vaultRecipients,
     },
   }
 }
 
 export function encodeProposalSpecArgs(spec: AutomationProposalSpecArgs): Buffer {
-  const kindTag = ['Install', 'Configure', 'Invoke', 'ConfigureVault'].indexOf(spec.kind)
+  const kindTag = ['Install', 'Configure', 'Invoke'].indexOf(spec.kind)
   if (kindTag < 0) throw new Error('Invalid automation spec kind.')
   const parts: Buffer[] = [
     Buffer.from([kindTag]),
@@ -593,20 +463,6 @@ export function encodeProposalSpecArgs(spec: AutomationProposalSpecArgs): Buffer
     Buffer.from([spec.updateConfig ? 1 : 0]),
     encodeVec(spec.configBytes, 384, 'Automation configuration'),
   ]
-  if (spec.policy) {
-    parts.push(
-      Buffer.from([1]),
-      new PublicKey(spec.policy.recipient).toBuffer(),
-      u64Le(spec.policy.startTs, true),
-      u64Le(spec.policy.expiryTs, true),
-      u64Le(spec.policy.lifetimeCapLamports),
-      u64Le(spec.policy.perDrawCapLamports),
-      u64Le(spec.policy.windowSeconds, true),
-      u64Le(spec.policy.windowCapLamports),
-    )
-  } else {
-    parts.push(Buffer.from([0]))
-  }
 
   if (spec.governance) {
     if (!['on_deadline', 'threshold_met'].includes(spec.governance.executionMode)) {
@@ -634,17 +490,6 @@ export function encodeProposalSpecArgs(spec: AutomationProposalSpecArgs): Buffer
     for (const acc of call.accounts) {
       parts.push(new PublicKey(acc.pubkey).toBuffer(), Buffer.from([acc.isWritable ? 1 : 0]))
     }
-  }
-
-  if (spec.vaultRecipients) {
-    parts.push(
-      Buffer.from([1]),
-      new PublicKey(spec.vaultRecipients.creditedClosureRecipient).toBuffer(),
-      new PublicKey(spec.vaultRecipients.rentClosureRecipient).toBuffer(),
-      new PublicKey(spec.vaultRecipients.unsolicitedClosureRecipient).toBuffer(),
-    )
-  } else {
-    parts.push(Buffer.from([0]))
   }
 
   return Buffer.concat(parts)
@@ -844,44 +689,6 @@ export async function buildStageAutomationSpecInstruction(
   return { specHash, specHashHex: specHash.toString('hex'), specAddress, instruction }
 }
 
-export function buildFundAutomationVaultInstruction(
-  comfiProgram: PublicKey,
-  funder: PublicKey,
-  pool: PublicKey,
-  amountLamports: bigint,
-) {
-  if (amountLamports <= 0n) throw new Error('Funding amount must be positive.')
-  const vault = deriveAutomationVaultPda(comfiProgram, pool)
-  return new TransactionInstruction({
-    programId: comfiProgram,
-    keys: [
-      { pubkey: funder, isSigner: true, isWritable: true },
-      { pubkey: pool, isSigner: false, isWritable: false },
-      { pubkey: vault, isSigner: false, isWritable: true },
-      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
-    ],
-    data: Buffer.concat([AUTOMATION_INSTRUCTIONS.fund_automation_vault, u64Le(amountLamports)]),
-  })
-}
-
-export function buildFinalizeAutomationVaultClosureInstruction(
-  comfiProgram: PublicKey,
-  pool: PublicKey,
-  vault: Pick<PoolAutomationVault, 'address' | 'creditedClosureRecipient' | 'rentClosureRecipient' | 'unsolicitedClosureRecipient'>,
-) {
-  return new TransactionInstruction({
-    programId: comfiProgram,
-    keys: [
-      { pubkey: pool, isSigner: false, isWritable: false },
-      { pubkey: new PublicKey(vault.address), isSigner: false, isWritable: true },
-      { pubkey: new PublicKey(vault.creditedClosureRecipient), isSigner: false, isWritable: true },
-      { pubkey: new PublicKey(vault.rentClosureRecipient), isSigner: false, isWritable: true },
-      { pubkey: new PublicKey(vault.unsolicitedClosureRecipient), isSigner: false, isWritable: true },
-    ],
-    data: Buffer.from(AUTOMATION_INSTRUCTIONS.finalize_automation_vault_closure),
-  })
-}
-
 export async function fetchRegisteredDeployer(connection: Connection, comfiProgram: PublicKey, address: PublicKey) {
   const account = await connection.getAccountInfo(address, 'confirmed')
   if (!account) return null
@@ -941,12 +748,4 @@ export async function fetchAutomationProposalSpec(connection: Connection, comfiP
   if (!account) return null
   if (!account.owner.equals(comfiProgram)) throw new Error('Automation proposal spec belongs to another program.')
   return decodeAutomationProposalSpec(address.toBase58(), account.data)
-}
-
-export async function fetchPoolAutomationVault(connection: Connection, comfiProgram: PublicKey, pool: PublicKey) {
-  const vaultAddress = deriveAutomationVaultPda(comfiProgram, pool)
-  const account = await connection.getAccountInfo(vaultAddress, 'confirmed')
-  if (!account) return null
-  if (!account.owner.equals(comfiProgram)) throw new Error('Automation vault belongs to another program.')
-  return decodePoolAutomationVault(vaultAddress.toBase58(), BigInt(account.lamports), account.data)
 }

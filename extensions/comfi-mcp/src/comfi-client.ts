@@ -21,7 +21,6 @@ const PROPOSAL_KINDS = [
   'ConfigureAutomation',
   'InvokeAutomation',
   'UninstallAutomation',
-  'ConfigureAutomationVault',
 ] as const
 
 export type ExecutionMode = 'on_deadline' | 'threshold_met'
@@ -488,9 +487,6 @@ export function decodeProposal(address: string, bytes: Uint8Array): DecodedPropo
       break
     case 'UninstallAutomation':
       actionDetails.installation = r.key()
-      break
-    case 'ConfigureAutomationVault':
-      actionDetails.specHashHex = r.hex32()
       break
     case 'AdmitMember':
       actionDetails.candidateWallet = r.key()

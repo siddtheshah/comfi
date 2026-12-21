@@ -14,7 +14,7 @@ import {
 import { decodePoolAccountData, fetchVaultBalanceAtomic, formatUsdc, toBase58, type OnChainPool, type ExecutionMode } from './solana.ts'
 
 export const genericProposalKinds = ['SetSpenderLimit', 'ApproveWithdrawal', 'ConfigurationModification', 'ClosePool', 'EvictMember', 'AdmitMember'] as const
-export const automationProposalKinds = ['InstallAutomation', 'ConfigureAutomation', 'InvokeAutomation', 'UninstallAutomation', 'ConfigureAutomationVault'] as const
+export const automationProposalKinds = ['InstallAutomation', 'ConfigureAutomation', 'InvokeAutomation', 'UninstallAutomation'] as const
 export const proposalKinds = [...genericProposalKinds, ...automationProposalKinds] as const
 export type ProposalKind = typeof proposalKinds[number]
 export type Configuration = {
@@ -33,7 +33,6 @@ export type ProposalAction =
   | { kind: 'ConfigureAutomation'; installation: string; specHashHex: string }
   | { kind: 'InvokeAutomation'; installation: string; specHashHex: string }
   | { kind: 'UninstallAutomation'; installation: string }
-  | { kind: 'ConfigureAutomationVault'; specHashHex: string }
 export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected'
 export type ProposalOrigin = 'member' | 'automation'
 export type Proposal = { address: string; pool: string; id: bigint; proposer: string; origin: ProposalOrigin; action: ProposalAction; yesVotes: number; noVotes: number; votingCycle: bigint; deadlineCycle: bigint; executableCycle: bigint; deadline: bigint; executableAfter: bigint; state: ProposalState; executionMode: ExecutionMode; voteThreshold: number; targetIsVoter?: boolean }
@@ -135,9 +134,6 @@ export function decodeProposal(address: string, bytes: Uint8Array, automationPro
       break
     case 'UninstallAutomation':
       action = { kind, installation: r.key() }
-      break
-    case 'ConfigureAutomationVault':
-      action = { kind, specHashHex: r.hex32() }
       break
     case 'AdmitMember': action = { kind, candidateWallet: r.key(), vouchedBy: r.key() }; break
     case 'ClosePool': action = { kind }; break
@@ -332,7 +328,7 @@ function liveElectorate(pool: OnChainPool): VotingElectorate {
 }
 function requiredVotesForElectorate(p: Proposal, electorate: VotingElectorate): number {
   if (!Number.isInteger(p.voteThreshold) || p.voteThreshold < 100 || p.voteThreshold > 10_000) throw new Error('Invalid proposal vote threshold')
-  const critical = ['SetSpenderLimit', 'ConfigurationModification', 'EvictMember', 'InstallAutomation', 'ConfigureAutomationVault'].includes(p.action.kind)
+  const critical = ['SetSpenderLimit', 'ConfigurationModification', 'EvictMember', 'InstallAutomation'].includes(p.action.kind)
   const bps = Math.max(p.voteThreshold, critical ? 6667 : 5001)
   const count = p.action.kind === 'ClosePool' ? electorate.closureVoters
     : electorate.governanceVoters - (p.action.kind === 'EvictMember' && p.targetIsVoter ? 1 : 0)
@@ -408,9 +404,6 @@ export function encodeAction(action: ProposalAction): Buffer {
     case 'UninstallAutomation':
       payload = [keyBytes(action.installation)]
       break
-    case 'ConfigureAutomationVault':
-      payload = [hex32Bytes(action.specHashHex)]
-      break
     case 'AdmitMember': payload = [keyBytes(action.candidateWallet), keyBytes(action.vouchedBy)]; break
     case 'ConfigurationModification': {
       if (!Number.isInteger(action.voteThreshold) || action.voteThreshold < 5001 || action.voteThreshold > 10_000) throw new Error('Vote threshold must be 5001–10000 basis points')
@@ -432,7 +425,6 @@ const instructions = {
   execute_automation_spender_limit: [4,199,4,254,5,61,159,29],
   spend_automation: [127,151,63,101,47,48,208,209],
   create_proposal: [132,116,68,174,216,160,198,22], vote: [227,110,155,23,136,126,172,25], finalize_proposal: [23,68,51,167,109,173,187,164],
-  execute_configure_automation_vault: [35,183,76,248,243,100,83,243],
   execute_install_automation: [58,170,252,189,225,158,78,191],
   execute_configure_automation: [21,160,167,29,169,229,208,184],
   execute_invoke_automation: [138,28,239,69,106,24,85,21],
@@ -516,10 +508,6 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
       keys.push(account(action.installation), account(specAddr))
     }
     if (action.kind === 'UninstallAutomation') keys.push(account(action.installation))
-    if (action.kind === 'ConfigureAutomationVault') {
-      const specAddr = deriveProposalSpecPda(program, new PublicKey(pool.address), hex32Bytes(action.specHashHex)).toBase58()
-      keys.push(account(specAddr))
-    }
   } else if (operation.kind === 'set_paused') {
     if (typeof operation.paused !== 'boolean') throw new Error('Paused flag must be a boolean')
     if (!own) throw new Error('You are not a member of this pool')
@@ -593,12 +581,6 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
         }
         case 'ConfigurationModification': name = 'execute_configuration_modification'; keys = [account(wallet,true,true),account(pool.address,true),account(p.address,true)]; break
         case 'ClosePool': name = 'execute_close_pool'; keys = [account(wallet,false,true),account(global),account(pool.address,true),account(p.address,true),account(pool.vault,true)]; break
-        case 'ConfigureAutomationVault': {
-          const specAddr = deriveProposalSpecPda(program, new PublicKey(pool.address), hex32Bytes(a.specHashHex)).toBase58()
-          name = 'execute_configure_automation_vault'
-          keys = [account(wallet,true,true),account(pool.address),account(p.address,true),account(specAddr),account(pda('automation_vault',keyBytes(pool.address)),true),account(sys)]
-          break
-        }
         case 'InstallAutomation':
         case 'ConfigureAutomation': {
           const inst = findInst(a.installation)

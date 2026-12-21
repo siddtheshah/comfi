@@ -16,21 +16,18 @@ import {
   BPF_LOADER_UPGRADEABLE_PROGRAM_ID,
   BPF_LOADER_V2_PROGRAM_ID,
   buildDeployProviderInstanceInstruction,
-  buildFundAutomationVaultInstruction,
   buildPrepareInstallationInstruction,
   buildStageAutomationSpecInstruction,
   decodeAutomationDeployerHeader,
   decodeAutomationHeader,
   decodeAutomationInstallation,
   decodeAutomationProposalSpec,
-  decodePoolAutomationVault,
   decodeRegisteredDeployer,
   deriveInstallationPda,
   deriveInstanceAuthorityPda,
   deriveProgramDataAddress,
   fetchAutomationInstallation,
   fetchAutomationProposalSpec,
-  fetchPoolAutomationVault,
   fetchPoolInstallations,
   fetchPublishedDeployers,
   fetchRegisteredDeployer,
@@ -133,7 +130,7 @@ test('factory registers provider deployer adapters with program bindings and rej
   assert.throws(() => automationDeployers.prepareConfig(bookingDeployerSpec.typeId, { ...bookingConfig, script: 'unexpected' }), /Unsupported automation configuration field/)
 })
 
-test('config-free deployer publication, wire headers, per-pool installation, spec staging, and vault decoders enforce on-chain layout', async () => {
+test('config-free deployer publication, wire headers, per-pool installation, and spec staging enforce on-chain layout without SOL vault', async () => {
   const comfiProgram = Keypair.generate().publicKey
   const providerProgram = new PublicKey(REFERENCE_AUTOMATIONS_PROGRAM_ID)
   const authority = Keypair.generate()
@@ -241,15 +238,6 @@ test('config-free deployer publication, wire headers, per-pool installation, spe
     expiresAt: 0n,
     updateConfig: true,
     configBytes: poolConfigBytes,
-    policy: {
-      recipient: deployInst.instanceAuthority.toBase58(),
-      startTs: 1_790_000_000n,
-      expiryTs: 1_797_000_000n,
-      lifetimeCapLamports: 240_000_000n,
-      perDrawCapLamports: 20_000_000n,
-      windowSeconds: 604_800n,
-      windowCapLamports: 20_000_000n,
-    },
     governance: {
       voteThreshold: 6667,
       timelockSeconds: 86_400n,
@@ -259,7 +247,6 @@ test('config-free deployer publication, wire headers, per-pool installation, spe
       proposalRentPayer: authority.publicKey.toBase58(),
     },
     calls: [],
-    vaultRecipients: null,
   })
   assert.equal(encodeAction({ kind: 'InstallAutomation', installation: installationPda.toBase58(), specHashHex: staged.specHashHex })[0], 6)
   const specAccountData = Buffer.concat([
@@ -283,20 +270,6 @@ test('config-free deployer publication, wire headers, per-pool installation, spe
   installTx.sign(authority)
   assert.ok(installTx.serialize().length < 1232)
 
-  const vaultBytes = Buffer.concat([
-    AUTOMATION_DISCRIMINATORS.PoolAutomationVault,
-    pool.toBuffer(),
-    u64(50_000_000n),
-    u64(2_000_000n),
-    authority.publicKey.toBuffer(),
-    authority.publicKey.toBuffer(),
-    authority.publicKey.toBuffer(),
-    Buffer.from([1, 254]),
-  ])
-  const decodedVault = decodePoolAutomationVault(pool.toBase58(), 59_000_000n, vaultBytes)
-  assert.equal(decodedVault.spendableLamports, 50_000_000n)
-  assert.equal(decodedVault.unsolicitedLamports, 7_000_000n)
-  assert.throws(() => buildFundAutomationVaultInstruction(comfiProgram, authority.publicKey, pool, 0n), /must be positive/)
   assert.throws(() => decodeRegisteredDeployer(pubListed.catalogAddress.toBase58(), Buffer.alloc(32)), /Invalid registered automation deployer/)
   assert.throws(() => decodeAutomationInstallation(installationPda.toBase58(), Buffer.alloc(32)), /Invalid automation installation/)
 })
@@ -344,7 +317,6 @@ test('automation RPC clients surface malformed and foreign-owner responses witho
   await assert.rejects(fetchRegisteredDeployer(connection, program, signer), /belongs to another program/)
   await assert.rejects(fetchAutomationInstallation(connection, program, signer), /belongs to another program/)
   await assert.rejects(fetchAutomationProposalSpec(connection, program, signer), /belongs to another program/)
-  await assert.rejects(fetchPoolAutomationVault(connection, program, signer), /belongs to another program/)
   await assert.rejects(fetchPublishedDeployers(connection, program), /Invalid registered automation deployer/)
   await assert.rejects(fetchPoolInstallations(connection, program, signer), /Invalid automation installation/)
   assert.equal(createHash('sha256').update('account:AutomationDeployer').digest().subarray(0, 8).equals(AUTOMATION_DISCRIMINATORS.AutomationDeployer), true)

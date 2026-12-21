@@ -8,37 +8,28 @@ pub mod pool;
 pub use automation::{
     AutomationAccountRoleSpec, AutomationCallSpec, AutomationDeployerHeader,
     AutomationGovernanceArgs, AutomationGovernanceConfig, AutomationHeader, AutomationInstallation,
-    AutomationInstallationStatus, AutomationPolicyArgs, AutomationProposalSpec,
-    AutomationProposalSpecArgs, AutomationSettlement, AutomationSolPolicy, AutomationSpecKind,
-    AutomationVaultRecipientsArgs, CreateAutomationProposal, ExecuteConfigureAutomation,
-    ExecuteConfigureAutomationVault, ExecuteInstallAutomation, ExecuteInvokeAutomation,
-    ExecuteUninstallAutomation, FinalizeAutomationVaultClosure, FundAutomationVault,
-    PoolAutomationVault, PrepareAutomationInstallation, PublishAutomationDeployer,
-    PullAutomationSol, RegisteredAutomationDeployer, StageAutomationSpec,
+    AutomationInstallationStatus, AutomationProposalSpec, AutomationProposalSpecArgs,
+    AutomationSpecKind, CreateAutomationProposal, ExecuteConfigureAutomation,
+    ExecuteInstallAutomation, ExecuteInvokeAutomation, ExecuteUninstallAutomation,
+    PrepareAutomationInstallation, PublishAutomationDeployer, RegisteredAutomationDeployer,
+    StageAutomationSpec,
 };
 pub(crate) use automation::{
     __client_accounts_create_automation_proposal, __client_accounts_execute_configure_automation,
-    __client_accounts_execute_configure_automation_vault,
     __client_accounts_execute_install_automation, __client_accounts_execute_invoke_automation,
     __client_accounts_execute_uninstall_automation,
-    __client_accounts_finalize_automation_vault_closure, __client_accounts_fund_automation_vault,
     __client_accounts_prepare_automation_installation,
-    __client_accounts_publish_automation_deployer, __client_accounts_pull_automation_sol,
-    __client_accounts_stage_automation_spec,
+    __client_accounts_publish_automation_deployer, __client_accounts_stage_automation_spec,
 };
 #[cfg(feature = "cpi")]
 pub(crate) use automation::{
     __cpi_client_accounts_create_automation_proposal,
     __cpi_client_accounts_execute_configure_automation,
-    __cpi_client_accounts_execute_configure_automation_vault,
     __cpi_client_accounts_execute_install_automation,
     __cpi_client_accounts_execute_invoke_automation,
     __cpi_client_accounts_execute_uninstall_automation,
-    __cpi_client_accounts_finalize_automation_vault_closure,
-    __cpi_client_accounts_fund_automation_vault,
     __cpi_client_accounts_prepare_automation_installation,
-    __cpi_client_accounts_publish_automation_deployer, __cpi_client_accounts_pull_automation_sol,
-    __cpi_client_accounts_stage_automation_spec,
+    __cpi_client_accounts_publish_automation_deployer, __cpi_client_accounts_stage_automation_spec,
 };
 pub use deployer::*;
 pub use enrollment::*;
@@ -185,19 +176,6 @@ pub mod comfi {
         automation::create_automation_proposal(ctx, action)
     }
 
-    pub fn execute_configure_automation_vault(
-        ctx: Context<ExecuteConfigureAutomationVault>,
-    ) -> Result<()> {
-        automation::execute_configure_vault(ctx)
-    }
-
-    pub fn fund_automation_vault(
-        ctx: Context<FundAutomationVault>,
-        amount_lamports: u64,
-    ) -> Result<()> {
-        automation::fund_vault(ctx, amount_lamports)
-    }
-
     pub fn execute_install_automation<'info>(
         ctx: Context<'info, ExecuteInstallAutomation<'info>>,
     ) -> Result<()> {
@@ -221,21 +199,6 @@ pub mod comfi {
         invoke_provider_hook: bool,
     ) -> Result<()> {
         automation::execute_uninstall(ctx, invoke_provider_hook)
-    }
-
-    pub fn pull_automation_sol(
-        ctx: Context<PullAutomationSol>,
-        max_lamports: Option<u64>,
-        min_lamports: u64,
-        request_id: [u8; 32],
-    ) -> Result<u64> {
-        automation::pull_sol(ctx, max_lamports, min_lamports, request_id)
-    }
-
-    pub fn finalize_automation_vault_closure(
-        ctx: Context<FinalizeAutomationVaultClosure>,
-    ) -> Result<()> {
-        automation::finalize_vault_closure(ctx)
     }
 
     pub fn vote(ctx: Context<Vote>, approve: bool) -> Result<()> {
@@ -409,16 +372,10 @@ pub enum ComfiError {
     StaleAutomationProposal,
     #[msg("Automation program deployment changed and requires governance approval.")]
     AutomationDeploymentSuspended,
-    #[msg("Automation SOL spending policy is invalid.")]
-    InvalidAutomationPolicy,
     #[msg("Automation governance settings are invalid.")]
     InvalidAutomationGovernance,
     #[msg("Automation pending proposal limit has been reached.")]
     AutomationProposalLimitReached,
-    #[msg("Pool automation SOL vault closure recipients are not configured.")]
-    AutomationVaultNotConfigured,
-    #[msg("Requested SOL draw exceeds available vault balance or active policy limits.")]
-    AutomationAllowanceInsufficient,
     #[msg("Automation call batch has expired.")]
     AutomationProposalExpired,
     #[msg("Pass the canonical voting electorate account for the proposal's deadline cycle.")]

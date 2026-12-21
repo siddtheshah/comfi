@@ -82,10 +82,9 @@ export function isSupermajorityAction(action: any): boolean {
     return action === 'SetSpenderLimit' || action === 'set_spender_limit' ||
            action === 'ConfigurationModification' || action === 'configuration_modification' ||
            action === 'EvictMember' || action === 'evict_member' ||
-           action === 'InstallAutomation' || action === 'install_automation' ||
-           action === 'ConfigureAutomationVault' || action === 'configure_automation_vault'
+           action === 'InstallAutomation' || action === 'install_automation'
   }
-  return Boolean(action.setSpenderLimit || action.configurationModification || action.evictMember || action.installAutomation || action.configureAutomationVault)
+  return Boolean(action.setSpenderLimit || action.configurationModification || action.evictMember || action.installAutomation)
 }
 
 export function isMajorityAction(action: any): boolean {
@@ -724,9 +723,6 @@ export async function getPoolDetails(poolAddress: string): Promise<{
     } else if (p.action.uninstallAutomation) {
       actionType = 'UninstallAutomation'
       actionDetails = `Installation: ${p.action.uninstallAutomation.installation.toBase58()}`
-    } else if (p.action.configureAutomationVault) {
-      actionType = 'ConfigureAutomationVault'
-      actionDetails = 'Configure automation SOL vault closure recipients'
     } else if (p.action.admitMember) {
       actionType = 'AdmitMember'
       const cStr = p.action.admitMember.candidateWallet.toBase58()

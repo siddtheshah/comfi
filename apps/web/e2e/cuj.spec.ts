@@ -571,9 +571,7 @@ test('provider deploys and publishes an AutomationDeployer and pool tab proposes
         instWriter.u64(0n) // gen
         instWriter.u64(0n) // config rev
         instWriter.zeros(32)
-        instWriter.u64(0n) // policy rev
         instWriter.u32(6667); instWriter.u64(60n); instWriter.u64(1n); instWriter.byte(0); instWriter.byte(2); instWriter.byte(0); instWriter.byte(0); instWriter.byte(0); instWriter.key(signer.publicKey.toBase58())
-        instWriter.key(instanceAuth.toBase58()); for (let i = 0; i < 9; i++) instWriter.u64(0n)
         instWriter.zeros(32); instWriter.byte(253)
         installations.set(instKey.toBase58(), account(instWriter.result()))
 
@@ -638,7 +636,7 @@ test('provider deploys and publishes an AutomationDeployer and pool tab proposes
   await expect(page.getByText('Studio access', { exact: true })).toBeVisible()
   await expect(page.getByText(/Deployer adapter metadata is unavailable in this app build/)).toBeVisible()
   await page.getByLabel('Instance configuration (JSON)').fill('{"limit":4}')
-  await page.getByLabel('Include a separate SOL allowance').uncheck()
+  await expect(page.getByLabel('Include a separate SOL allowance')).toHaveCount(0)
   await expect(page.getByLabel('SOL lifetime cap (lamports)')).toHaveCount(0)
   await page.screenshot({ path: test.info().outputPath('automation-catalog.png'), fullPage: true })
   await page.getByRole('button', { name: 'Propose installation' }).click()
