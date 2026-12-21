@@ -37,12 +37,13 @@ Keep the [pool interface](programs/comfi/adrs/0007-pool-service-automations.md) 
 - [ ] Let reference automations (`programs/reference-automations`) choose and update an optional internal `registered_keeper` (or leave execution open to any cranker). Enforce the registered keeper check during execution cranks while keeping USDC-only funding, optional internal SOL management, atomic USDC payouts, and caller rewards intact. Test designated-keeper execution, unauthorized caller rejection, keeper rotation, and open-cranker fallback.
 - [ ] Update the automation keeper (`scripts/automation-keeper.mjs`), web adapters/UI, testing console, and localnet E2E verification (`scripts/verify-automation-localnet.mjs`) to read, display, and respect each automation's internal keeper configuration (registered keeper vs. open crankers).
 
-## Copilot
+## Copilot Browser Extension
 
 <a id="5-browser-based-delegated-ai-pool-assistant-comfi-copilot-appsweb"></a>
 
-- [ ] Remove delegated and autonomous member execution from Copilot, including saved permissions and UI controls. Verify background tasks cannot sign or initiate spending on a member's behalf.
-- [ ] Let Copilot advise and prepare transactions for explicit wallet approval. Test cancellation and confirm submission only after signing.
+- [ ] Move copilot capabilities to browser extension panel.
+- [ ] Define automation capabilities ('propose', 'submit', 'reject') based on user policy.
+- [ ] Ensure browser extension gets permission lease from user's actual wallet to act.
 - [ ] Record confirmed actions and failures in the audit log.
 
 ## Maintenance
