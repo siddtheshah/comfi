@@ -1,5 +1,9 @@
 # ComFi task list
 
+## Execution and fees
+
+- [ ] [Claimed: Codex-Execution | Deadline: 2026-12-21T17:00:45Z] Record the execution and fee-payer decision, revise ADRs 0007 and 0008, and plan the automation, pool and wallet changes.
+
 ## Wallets and onboarding
 
 Follow [ADR 0008](programs/comfi/adrs/0008-wallet-funding-and-onboarding.md) for member transactions.
