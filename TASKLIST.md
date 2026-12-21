@@ -1,5 +1,9 @@
 # ComFi task list
 
+## Wallets and onboarding
+
+- [ ] [Claimed: Codex-Wallet | Deadline: 2026-12-21T09:21:44Z] Record an ADR and update the backlog for bring-your-own-wallet signing, sponsored pool onboarding, removal of delegated transaction authority and personal USDC-to-SOL swaps.
+
 ## Pool automations
 
 Keep the [pool interface](programs/comfi/adrs/0007-pool-service-automations.md) limited to governance, installation, spending authorization and settlement. Providers decide when to request payment and how to fulfil a purchase.
