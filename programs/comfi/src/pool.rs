@@ -1,7 +1,7 @@
 use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Token, TokenAccount, Transfer};
 use crate::deployer::GlobalConfig;
-use crate::ComfiError;
+use crate::{AutomationInstallation, ComfiError};
 
 pub fn transfer_user_tokens<'info>(
     _token_program: &Program<'info, Token>,
@@ -23,7 +23,7 @@ pub fn transfer_user_tokens<'info>(
     )
 }
 
-pub fn transfer_from_vault_to_member<'info>(
+pub fn transfer_from_pool_vault<'info>(
     _token_program: &Program<'info, Token>,
     vault: &Account<'info, TokenAccount>,
     to: &Account<'info, TokenAccount>,
@@ -332,6 +332,31 @@ pub struct RequestWithdrawal<'info> {
 }
 
 #[derive(Accounts)]
+pub struct RequestAutomationWithdrawal<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(address = installation.instance_authority @ ComfiError::Unauthorized)]
+    pub instance_authority: Signer<'info>,
+    #[account(mut)]
+    pub pool: Box<Account<'info, Pool>>,
+    #[account(has_one = pool)]
+    pub installation: Box<Account<'info, AutomationInstallation>>,
+    /// CHECK: Bound to the approved installation and verified against the loader.
+    pub implementation_program: UncheckedAccount<'info>,
+    /// CHECK: Verified by inspect_program_deployment for upgradeable programs.
+    pub implementation_program_data: Option<UncheckedAccount<'info>>,
+    #[account(
+        init,
+        payer = payer,
+        space = WithdrawalRequest::SPACE,
+        seeds = [b"request", pool.key().as_ref(), &pool.next_request_id.to_le_bytes()],
+        bump
+    )]
+    pub request: Account<'info, WithdrawalRequest>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 pub struct CreateProposal<'info> {
     #[account(mut)]
     pub proposer_wallet: Signer<'info>,
@@ -416,6 +441,36 @@ pub struct ExecuteSpenderLimit<'info> {
 }
 
 #[derive(Accounts)]
+pub struct ExecuteAutomationSpenderLimit<'info> {
+    #[account(mut)]
+    pub executor: Signer<'info>,
+    #[account(mut)]
+    pub pool: Box<Account<'info, Pool>>,
+    #[account(mut, has_one = pool)]
+    pub proposal: Box<Account<'info, Proposal>>,
+    #[account(has_one = pool)]
+    pub installation: Box<Account<'info, AutomationInstallation>>,
+    /// CHECK: Bound to the approved installation and verified against the loader.
+    pub implementation_program: UncheckedAccount<'info>,
+    /// CHECK: Verified by inspect_program_deployment for upgradeable programs.
+    pub implementation_program_data: Option<UncheckedAccount<'info>>,
+    #[account(
+        init_if_needed,
+        payer = executor,
+        space = SpenderCycle::SPACE,
+        seeds = [
+            b"cycle",
+            pool.key().as_ref(),
+            installation.usdc_spender(installation.key()).as_ref(),
+            &pool.current_cycle.to_le_bytes()
+        ],
+        bump
+    )]
+    pub spender_cycle: Account<'info, SpenderCycle>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 pub struct ExecuteConfigurationModification<'info> {
     #[account(mut)]
     pub executor: Signer<'info>,
@@ -447,6 +502,47 @@ pub struct Spend<'info> {
         constraint = requester_member.key() == request.requester @ ComfiError::Unauthorized
     )]
     pub requester_member: Box<Account<'info, Member>>,
+    #[account(mut)]
+    pub spender_cycle: Option<Box<Account<'info, SpenderCycle>>>,
+    #[account(
+        mut,
+        address = pool.vault @ ComfiError::InvalidVault,
+        constraint = vault.mint == global.usdc_mint @ ComfiError::WrongMint
+    )]
+    pub vault: Box<Account<'info, TokenAccount>>,
+    #[account(
+        mut,
+        constraint = recipient_usdc.key() == request.recipient @ ComfiError::RecipientMismatch,
+        constraint = recipient_usdc.mint == global.usdc_mint @ ComfiError::WrongMint
+    )]
+    pub recipient_usdc: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+    #[account(mut, has_one = pool)]
+    pub proposal: Option<Box<Account<'info, Proposal>>>,
+}
+
+#[derive(Accounts)]
+pub struct SpendAutomation<'info> {
+    pub executor: Signer<'info>,
+    #[account(seeds = [b"global"], bump = global.bump)]
+    pub global: Box<Account<'info, GlobalConfig>>,
+    #[account(mut, has_one = global)]
+    pub pool: Box<Account<'info, Pool>>,
+    #[account(mut, has_one = pool)]
+    pub request: Box<Account<'info, WithdrawalRequest>>,
+    #[account(
+        seeds = [b"member", pool.key().as_ref(), executor.key().as_ref()],
+        bump = executor_member.bump,
+        has_one = pool,
+        constraint = executor_member.wallet == executor.key() @ ComfiError::Unauthorized
+    )]
+    pub executor_member: Box<Account<'info, Member>>,
+    #[account(has_one = pool)]
+    pub installation: Box<Account<'info, AutomationInstallation>>,
+    /// CHECK: Bound to the approved installation and verified against the loader.
+    pub implementation_program: UncheckedAccount<'info>,
+    /// CHECK: Verified by inspect_program_deployment for upgradeable programs.
+    pub implementation_program_data: Option<UncheckedAccount<'info>>,
     #[account(mut)]
     pub spender_cycle: Option<Box<Account<'info, SpenderCycle>>>,
     #[account(
@@ -992,6 +1088,12 @@ impl Pool {
         }
     }
 
+    pub(crate) fn ensure_spending_open(&self) -> Result<()> {
+        require!(!self.is_closing, ComfiError::PoolIsClosing);
+        self.ensure_not_locked()?;
+        self.ensure_cycle_current()
+    }
+
     pub fn ensure_cycle_current_at(&self, current_timestamp: i64) -> Result<()> {
         if !self.is_closing {
             require!(
@@ -1394,6 +1496,14 @@ pub struct SpenderCycle {
 
 impl SpenderCycle {
     pub const SPACE: usize = 8 + 32 + 32 + 8 + 8 + 8 + 1;
+
+    /// Charge the full requested amount or leave the allowance unchanged.
+    pub(crate) fn checked_spend(spent: u64, cap: u64, amount: u64) -> Result<u64> {
+        require!(amount > 0, ComfiError::InvalidAmount);
+        let next = spent.checked_add(amount).ok_or(ComfiError::MathOverflow)?;
+        require!(next <= cap, ComfiError::SpendLimitExceeded);
+        Ok(next)
+    }
 }
 
 #[account]
@@ -2481,11 +2591,8 @@ pub fn test_reset_member_allowance(ctx: Context<TestMemberOnly>) -> Result<()> {
 }
 
 pub fn request_withdrawal(ctx: Context<RequestWithdrawal>, args: WithdrawalArgs) -> Result<()> {
-    require!(!ctx.accounts.pool.is_closing, ComfiError::PoolIsClosing);
-    ctx.accounts.pool.ensure_not_locked()?;
-    ctx.accounts.pool.ensure_cycle_current()?;
+    ctx.accounts.pool.ensure_spending_open()?;
     require!(ctx.accounts.member.status == MemberStatus::Active, ComfiError::MemberNotActive);
-    require!(args.amount > 0, ComfiError::InvalidAmount);
     require!(
         ctx.accounts.member.is_funded_for_pool(&ctx.accounts.pool),
         ComfiError::MemberNotFunded
@@ -2494,20 +2601,52 @@ pub fn request_withdrawal(ctx: Context<RequestWithdrawal>, args: WithdrawalArgs)
         ctx.accounts.member.can_request_spend(),
         ComfiError::NotSpender
     );
-    let request = &mut ctx.accounts.request;
-    request.pool = ctx.accounts.pool.key();
-    request.id = ctx.accounts.pool.next_request_id;
-    request.requester = ctx.accounts.member.key();
+    create_withdrawal(
+        &mut ctx.accounts.pool,
+        &mut ctx.accounts.request,
+        ctx.accounts.member.key(),
+        ctx.bumps.request,
+        args,
+    )
+}
+
+pub fn request_automation_withdrawal(
+    ctx: Context<RequestAutomationWithdrawal>,
+    args: WithdrawalArgs,
+) -> Result<()> {
+    ctx.accounts.pool.ensure_spending_open()?;
+    let installation = &ctx.accounts.installation;
+    installation.verify_active_provider(
+        &ctx.accounts.implementation_program,
+        ctx.accounts.implementation_program_data.as_deref(),
+    )?;
+    create_withdrawal(
+        &mut ctx.accounts.pool,
+        &mut ctx.accounts.request,
+        installation.usdc_spender(installation.key()),
+        ctx.bumps.request,
+        args,
+    )
+}
+
+fn create_withdrawal(
+    pool: &mut Account<Pool>,
+    request: &mut WithdrawalRequest,
+    requester: Pubkey,
+    bump: u8,
+    args: WithdrawalArgs,
+) -> Result<()> {
+    require!(args.amount > 0, ComfiError::InvalidAmount);
+    request.pool = pool.key();
+    request.id = pool.next_request_id;
+    request.requester = requester;
     request.recipient = args.recipient;
     request.amount = args.amount;
     request.justification_hash = args.justification_hash;
     request.requires_proposal = args.requires_proposal;
     request.status = WithdrawalStatus::Pending;
-    request.bump = ctx.bumps.request;
-    ctx.accounts.pool.next_request_id = ctx
-        .accounts
-        .pool
-        .next_request_id
+    request.bump = bump;
+    pool.next_request_id = pool.next_request_id
         .checked_add(1)
         .ok_or(ComfiError::MathOverflow)?;
     Ok(())
@@ -2822,30 +2961,55 @@ pub(super) fn execute_close_proposal(
 }
 
 pub fn execute_spender_limit(ctx: Context<ExecuteSpenderLimit>) -> Result<()> {
-    let pool = &ctx.accounts.pool;
-    require!(!pool.is_closing, ComfiError::PoolIsClosing);
-    pool.ensure_not_locked()?;
-    pool.ensure_cycle_current()?;
-    let proposal = &mut ctx.accounts.proposal;
+    let member = &mut ctx.accounts.spender_member;
+    grant_spender_limit(
+        &ctx.accounts.pool,
+        &mut ctx.accounts.proposal,
+        member.key(),
+        &mut ctx.accounts.spender_cycle,
+        ctx.bumps.spender_cycle,
+    )?;
+    if member.role == MemberRole::Member {
+        member.role = MemberRole::Spender;
+    }
+    Ok(())
+}
+
+pub fn execute_automation_spender_limit(ctx: Context<ExecuteAutomationSpenderLimit>) -> Result<()> {
+    let installation = &ctx.accounts.installation;
+    installation.verify_active_provider(
+        &ctx.accounts.implementation_program,
+        ctx.accounts.implementation_program_data.as_deref(),
+    )?;
+    grant_spender_limit(
+        &ctx.accounts.pool,
+        &mut ctx.accounts.proposal,
+        installation.usdc_spender(installation.key()),
+        &mut ctx.accounts.spender_cycle,
+        ctx.bumps.spender_cycle,
+    )
+}
+
+fn grant_spender_limit(
+    pool: &Account<Pool>,
+    proposal: &mut Proposal,
+    spender: Pubkey,
+    cycle: &mut SpenderCycle,
+    bump: u8,
+) -> Result<()> {
+    pool.ensure_spending_open()?;
     assert_executable(proposal, pool)?;
     let (target, cap) = match proposal.action {
         ProposalAction::SetSpenderLimit { member, cap } => (member, cap),
         _ => return err!(ComfiError::WrongProposalAction),
     };
-    require_keys_eq!(
-        target,
-        ctx.accounts.spender_member.key(),
-        ComfiError::ProposalTargetMismatch
-    );
-    if ctx.accounts.spender_member.role == MemberRole::Member {
-        ctx.accounts.spender_member.role = MemberRole::Spender;
-    }
-    let cycle = &mut ctx.accounts.spender_cycle;
+    require_keys_eq!(target, spender, ComfiError::ProposalTargetMismatch);
+    // init_if_needed preserves spent when governance changes an existing cap.
     cycle.pool = pool.key();
-    cycle.member = ctx.accounts.spender_member.key();
+    cycle.member = spender;
     cycle.cycle = pool.current_cycle;
     cycle.cap = cap;
-    cycle.bump = ctx.bumps.spender_cycle;
+    cycle.bump = bump;
     proposal.state = ProposalState::Executed;
     Ok(())
 }
@@ -2912,12 +3076,12 @@ pub fn execute_configuration_modification(
 
 pub(super) fn record_spend_benefit(
     pool: &mut Pool,
-    requester: &mut Member,
+    requester: Option<&mut Member>,
     amount: u64,
     requires_proposal: bool,
 ) -> Result<()> {
     require!(pool.funded_member_count > 0, ComfiError::MemberNotFunded);
-    let exempt_requester = !requires_proposal;
+    let exempt_requester = requester.is_some() && !requires_proposal;
     let beneficiaries = pool.funded_member_count - u32::from(exempt_requester);
     let benefit_delta = if beneficiaries == 0 {
         0
@@ -2929,19 +3093,23 @@ pub(super) fn record_spend_benefit(
         .cumulative_benefit_per_member
         .checked_add(benefit_delta)
         .ok_or(ComfiError::MathOverflow)?;
-    if exempt_requester {
-        // Skip only this spend's share, preserving any unsettled benefit from other spends.
-        requester.last_benefit_index = requester
-            .last_benefit_index
-            .checked_add(benefit_delta)
+    // Automations have no benefit index or membership. Their spending is
+    // shared by all funded members, including the member executing it.
+    if let Some(requester) = requester {
+        if exempt_requester {
+            // Skip only this spend's share, preserving any unsettled benefit from other spends.
+            requester.last_benefit_index = requester
+                .last_benefit_index
+                .checked_add(benefit_delta)
+                .ok_or(ComfiError::MathOverflow)?;
+        }
+        requester.sync_benefit(pool)?;
+
+        requester.total_withdrawn = requester
+            .total_withdrawn
+            .checked_add(amount)
             .ok_or(ComfiError::MathOverflow)?;
     }
-    requester.sync_benefit(pool)?;
-
-    requester.total_withdrawn = requester
-        .total_withdrawn
-        .checked_add(amount)
-        .ok_or(ComfiError::MathOverflow)?;
     pool.total_conferred_capital = pool
         .total_conferred_capital
         .checked_sub(amount)
@@ -2950,113 +3118,117 @@ pub(super) fn record_spend_benefit(
 }
 
 pub fn spend(ctx: Context<Spend>) -> Result<()> {
-    let request = &mut ctx.accounts.request;
-    require!(!ctx.accounts.pool.is_closing, ComfiError::PoolIsClosing);
-    ctx.accounts.pool.ensure_not_locked()?;
-    ctx.accounts.pool.ensure_cycle_current()?;
-    require!(
-        request.status == WithdrawalStatus::Pending,
-        ComfiError::RequestNotPending
+    let member = &mut ctx.accounts.requester_member;
+    require!(member.is_funded_for_pool(&ctx.accounts.pool), ComfiError::MemberNotFunded);
+    require!(member.can_request_spend(), ComfiError::NotSpender);
+    settle_withdrawal(
+        &mut ctx.accounts.pool,
+        &mut ctx.accounts.request,
+        &ctx.accounts.executor_member,
+        ctx.accounts.spender_cycle.as_deref_mut(),
+        &ctx.accounts.vault,
+        &ctx.accounts.recipient_usdc,
+        &ctx.accounts.token_program,
+        ctx.accounts.proposal.as_deref_mut(),
+        member.wallet,
+        Some(member),
+    )
+}
+
+pub fn spend_automation(ctx: Context<SpendAutomation>) -> Result<()> {
+    let installation = &ctx.accounts.installation;
+    installation.verify_active_provider(
+        &ctx.accounts.implementation_program,
+        ctx.accounts.implementation_program_data.as_deref(),
+    )?;
+    require_keys_eq!(
+        ctx.accounts.request.requester,
+        installation.usdc_spender(installation.key()),
+        ComfiError::Unauthorized
     );
-    require!(
-        ctx.accounts.executor_member.is_funded_for_pool(&ctx.accounts.pool),
-        ComfiError::MemberNotFunded
-    );
-    require!(
-        ctx.accounts.requester_member.is_funded_for_pool(&ctx.accounts.pool),
-        ComfiError::MemberNotFunded
-    );
-    require!(
-        ctx.accounts.requester_member.can_request_spend(),
-        ComfiError::NotSpender
-    );
+    settle_withdrawal(
+        &mut ctx.accounts.pool,
+        &mut ctx.accounts.request,
+        &ctx.accounts.executor_member,
+        ctx.accounts.spender_cycle.as_deref_mut(),
+        &ctx.accounts.vault,
+        &ctx.accounts.recipient_usdc,
+        &ctx.accounts.token_program,
+        ctx.accounts.proposal.as_deref_mut(),
+        installation.instance_authority,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_withdrawal<'info>(
+    pool: &mut Account<'info, Pool>,
+    request: &mut Account<'info, WithdrawalRequest>,
+    executor: &Member,
+    spender_cycle: Option<&mut Account<'info, SpenderCycle>>,
+    vault: &Account<'info, TokenAccount>,
+    recipient: &Account<'info, TokenAccount>,
+    token_program: &Program<'info, Token>,
+    proposal: Option<&mut Account<'info, Proposal>>,
+    requester_wallet: Pubkey,
+    requester_member: Option<&mut Member>,
+) -> Result<()> {
+    pool.ensure_spending_open()?;
+    require!(request.status == WithdrawalStatus::Pending, ComfiError::RequestNotPending);
+    require!(executor.is_funded_for_pool(pool), ComfiError::MemberNotFunded);
+    require_keys_neq!(recipient.key(), vault.key(), ComfiError::InvalidVault);
     if request.requires_proposal {
-        let proposal = ctx
-            .accounts
-            .proposal
-            .as_ref()
-            .ok_or(ComfiError::ProposalRequired)?;
-        assert_executable(proposal, &ctx.accounts.pool)?;
+        let proposal = proposal.ok_or(ComfiError::ProposalRequired)?;
+        assert_executable(proposal, pool)?;
         match proposal.action {
             ProposalAction::ApproveWithdrawal { request: key } if key == request.key() => {}
             _ => return err!(ComfiError::WrongProposalAction),
         }
-        ctx.accounts.proposal.as_mut().unwrap().state = ProposalState::Executed;
+        proposal.state = ProposalState::Executed;
     } else {
-        let cycle = ctx
-            .accounts
-            .spender_cycle
-            .as_mut()
-            .ok_or(ComfiError::InvalidSpendCycle)?;
+        let cycle = spender_cycle.ok_or(ComfiError::InvalidSpendCycle)?;
         let (expected_sc_pda, _bump) = Pubkey::find_program_address(
             &[
                 b"cycle",
-                ctx.accounts.pool.key().as_ref(),
-                ctx.accounts.requester_member.key().as_ref(),
-                &ctx.accounts.pool.current_cycle.to_le_bytes(),
+                pool.key().as_ref(),
+                request.requester.as_ref(),
+                &pool.current_cycle.to_le_bytes(),
             ],
             &crate::ID,
         );
         require_keys_eq!(cycle.key(), expected_sc_pda, ComfiError::InvalidSpendCycle);
         require!(
-            cycle.cycle == ctx.accounts.pool.current_cycle,
+            cycle.cycle == pool.current_cycle,
             ComfiError::WrongCycle
         );
         require!(
-            cycle.member == ctx.accounts.requester_member.key(),
+            cycle.member == request.requester,
             ComfiError::InvalidSpendCycle
         );
-        let next_spent = cycle
-            .spent
-            .checked_add(request.amount)
-            .ok_or(ComfiError::MathOverflow)?;
-        require!(next_spent <= cycle.cap, ComfiError::SpendLimitExceeded);
-        cycle.spent = next_spent;
+        cycle.spent = SpenderCycle::checked_spend(cycle.spent, cycle.cap, request.amount)?;
 
-        // VULN-01: Unvoted member spends can only be personal withdrawals directly to requester wallet
+        // A capped spend can only pay an account owned by the requester.
         require!(
-            ctx.accounts.recipient_usdc.owner == ctx.accounts.requester_member.wallet,
+            recipient.owner == requester_wallet,
             ComfiError::Unauthorized
         );
     }
 
-    let vault_balance = ctx.accounts.vault.amount;
+    let vault_balance = vault.amount;
     let remaining_after_spend = vault_balance
         .checked_sub(request.amount)
         .ok_or(ComfiError::MathOverflow)?;
     require!(
-        remaining_after_spend >= ctx.accounts.pool.total_non_conferred_capital,
+        remaining_after_spend >= pool.total_non_conferred_capital,
         ComfiError::InsufficientVaultForSurplus
     );
     require!(
-        request.amount <= ctx.accounts.pool.total_conferred_capital,
+        request.amount <= pool.total_conferred_capital,
         ComfiError::MathOverflow
     );
 
-    let signer_seeds: &[&[u8]] = &[
-        b"pool",
-        &ctx.accounts.pool.id.to_le_bytes(),
-        &[ctx.accounts.pool.bump],
-    ];
-    let signer = &[signer_seeds];
-    let cpi = CpiContext::new_with_signer(
-        Token::id(),
-        Transfer {
-            from: ctx.accounts.vault.to_account_info(),
-            to: ctx.accounts.recipient_usdc.to_account_info(),
-            authority: ctx.accounts.pool.to_account_info(),
-        },
-        signer,
-    );
-    token::transfer(cpi, request.amount)?;
-
-    record_spend_benefit(
-        &mut ctx.accounts.pool,
-        &mut ctx.accounts.requester_member,
-        request.amount,
-        request.requires_proposal,
-    )?;
-
+    transfer_from_pool_vault(token_program, vault, recipient, pool, request.amount)?;
+    record_spend_benefit(pool, requester_member, request.amount, request.requires_proposal)?;
     request.status = WithdrawalStatus::Spent;
     Ok(())
 }
@@ -3231,7 +3403,7 @@ pub fn leave_pool(ctx: Context<LeavePool>) -> Result<()> {
     // Refund only the outstanding non-conferred principal.
     let refundable = member.non_conferred_amount();
     if refundable > 0 {
-        transfer_from_vault_to_member(
+        transfer_from_pool_vault(
             &ctx.accounts.token_program,
             &ctx.accounts.vault,
             &ctx.accounts.user_usdc,
@@ -3298,7 +3470,7 @@ pub fn execute_evict_member(ctx: Context<ExecuteEvictMember>) -> Result<()> {
         let mut transferred = false;
         if let Some(target_usdc) = &ctx.accounts.target_usdc {
             if target_usdc.owner == target.wallet && target_usdc.mint == ctx.accounts.global.usdc_mint {
-                if transfer_from_vault_to_member(
+                if transfer_from_pool_vault(
                     &ctx.accounts.token_program,
                     &ctx.accounts.vault,
                     target_usdc,
@@ -3369,7 +3541,7 @@ pub fn claim_eviction_refund(ctx: Context<ClaimEvictionRefund>) -> Result<()> {
         &mut ctx.accounts.member,
         ctx.accounts.vault.amount,
     )?;
-    transfer_from_vault_to_member(
+    transfer_from_pool_vault(
         &ctx.accounts.token_program,
         &ctx.accounts.vault,
         &ctx.accounts.user_usdc,
@@ -3818,6 +3990,23 @@ mod tests {
         pool.testing_enabled = false;
         let err = pool.ensure_testing_enabled().unwrap_err();
         assert_eq!(err, ComfiError::TestingNotEnabled.into());
+    }
+
+    #[test]
+    fn cycle_spend_is_exact_and_checked() {
+        assert_eq!(SpenderCycle::checked_spend(30, 50, 20).unwrap(), 50);
+        assert_eq!(
+            SpenderCycle::checked_spend(30, 50, 21).unwrap_err(),
+            ComfiError::SpendLimitExceeded.into()
+        );
+        assert_eq!(
+            SpenderCycle::checked_spend(0, 50, 0).unwrap_err(),
+            ComfiError::InvalidAmount.into()
+        );
+        assert_eq!(
+            SpenderCycle::checked_spend(1, u64::MAX, u64::MAX).unwrap_err(),
+            ComfiError::MathOverflow.into()
+        );
     }
 
     #[test]
@@ -9988,7 +10177,7 @@ mod tests {
         let mut second_peer = audit_03_member(&pool, true);
         let mut unfunded = audit_03_member(&pool, false);
 
-        record_spend_benefit(&mut pool, &mut requester, 60, true)?;
+        record_spend_benefit(&mut pool, Some(&mut requester), 60, true)?;
         first_peer.sync_benefit(&pool)?;
         second_peer.sync_benefit(&pool)?;
         unfunded.sync_benefit(&pool)?;
@@ -10012,8 +10201,8 @@ mod tests {
         let mut first_peer = audit_03_member(&pool, true);
         let mut second_peer = audit_03_member(&pool, true);
 
-        record_spend_benefit(&mut pool, &mut requester, 2, true)?;
-        record_spend_benefit(&mut pool, &mut requester, 40, false)?;
+        record_spend_benefit(&mut pool, Some(&mut requester), 2, true)?;
+        record_spend_benefit(&mut pool, Some(&mut requester), 40, false)?;
         assert_eq!(
             pool.cumulative_benefit_per_member,
             20 * BENEFIT_SCALE + 2 * BENEFIT_SCALE / 3
@@ -10022,7 +10211,7 @@ mod tests {
         assert_eq!(requester.last_benefit_index, 20 * BENEFIT_SCALE);
 
         // The requester kept the fractional share from the first group spend.
-        record_spend_benefit(&mut pool, &mut requester, 2, true)?;
+        record_spend_benefit(&mut pool, Some(&mut requester), 2, true)?;
         first_peer.sync_benefit(&pool)?;
         second_peer.sync_benefit(&pool)?;
         assert_eq!(pool.total_conferred_capital, 256);
@@ -10039,7 +10228,7 @@ mod tests {
         pool.total_conferred_capital = 100;
         let mut requester = audit_03_member(&pool, true);
 
-        record_spend_benefit(&mut pool, &mut requester, 40, false)?;
+        record_spend_benefit(&mut pool, Some(&mut requester), 40, false)?;
 
         assert_eq!(pool.total_conferred_capital, 60);
         assert_eq!(pool.cumulative_benefit_per_member, 0);
@@ -10054,7 +10243,7 @@ mod tests {
         pool.funded_member_count = 0;
         let mut requester = audit_03_member(&pool, false);
 
-        let result = record_spend_benefit(&mut pool, &mut requester, 1, true);
+        let result = record_spend_benefit(&mut pool, Some(&mut requester), 1, true);
         assert_eq!(result.unwrap_err(), ComfiError::MemberNotFunded.into());
         assert_eq!(pool.cumulative_benefit_per_member, 0);
         assert_eq!(requester.total_withdrawn, 0);

@@ -3,7 +3,7 @@ import test from 'node:test'
 import { PublicKey } from '@solana/web3.js'
 import { createHash } from 'node:crypto'
 import { prepareClosureClaims } from '../../shared/closure-claims.ts'
-import { buildGovernanceTransaction, decodeProposal, decodeSpenderCycle, decodeVotingMember, decodeWithdrawal, deriveCycleElectoratePda, encodeAction, fetchGovernance, fetchTreasury, parseUsdc, proposalEligibility, proposalKinds, requiredVotes, votingPower, type GovernanceSnapshot, type ProposalAction } from '../src/governance.ts'
+import { automationSpenderId, buildGovernanceTransaction, decodeProposal, decodeSpenderCycle, decodeVotingMember, decodeWithdrawal, deriveCycleElectoratePda, encodeAction, fetchGovernance, fetchTreasury, parseUsdc, proposalEligibility, proposalKinds, requiredVotes, votingPower, type GovernanceSnapshot, type ProposalAction } from '../src/governance.ts'
 import { poolFromAccount, toBase58 } from '../src/solana.ts'
 import { creator, poolAddress, poolBytes } from './fixtures/pool.ts'
 import { memberAddress, programId, proposalAddress, proposalBytes, memberBytes, spenderCycleBytes, withdrawalBytes } from './fixtures/governance.ts'
@@ -154,6 +154,19 @@ test('automation installation, invoke, uninstall, and vault actions bind specs, 
   })
   assert.equal(finalizeAuto.instructions[0].keys[2].pubkey.toBase58(), installationAddress)
   assert.equal(finalizeAuto.instructions[0].keys[2].isWritable, true)
+
+  const inst = s.installations[0]
+  const spender = automationSpenderId(programId, inst)
+  const limit = { ...proposal, action: { kind: 'SetSpenderLimit' as const, member: spender, cap: 3_000_000n } }
+  assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal: limit }), /inactive/)
+  inst.status = 'Active'
+  const grant = buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal: limit }).instructions[0]
+  assert.equal(grant.keys[3].pubkey.toBase58(), inst.address)
+  assert.equal(grant.keys[4].pubkey.toBase58(), inst.implementationProgram)
+  assert.equal(grant.keys[5].pubkey.toBase58(), programId) // immutable program
+  assert.notEqual(spender, automationSpenderId(programId, { ...inst, generation: 1n }))
+  assert.notEqual(spender, automationSpenderId(programId, { ...inst, approvedDeploymentSlot: 43n }))
+  assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'spend', request: proposalAddress }), /not pending a capped spend/)
 
   // Missing installation snapshot escalates rather than evading failure
   s.installations = []

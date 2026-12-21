@@ -3,23 +3,31 @@ import { useEffect, useRef, useState } from 'react'
 import { Connection } from '@solana/web3.js'
 import { AutomationProposalContextDetails, AutomationProposalDetails, useAutomationProposalContext } from './AutomationPanel'
 import { useWallet } from './wallet'
-import { formatUsdc } from './solana'
-import { buildGovernanceTransaction, fetchGovernance, genericProposalKinds, isAutomationProposalKind, parseUsdc, proposalEligibility, votingPower, type GovernanceSnapshot, type Proposal, type ProposalAction, type ProposalOrigin } from './governance'
+import { formatExactUsdc as formatUsdc } from './solana'
+import { automationSpenderId, buildGovernanceTransaction, fetchGovernance, genericProposalKinds, isAutomationProposalKind, parseUsdc, proposalEligibility, votingPower, type GovernanceSnapshot, type Proposal, type ProposalAction, type ProposalOrigin } from './governance'
 
 const short = (value: string) => `${value.slice(0, 6)}…${value.slice(-6)}`
 const proposalSections: { origin: ProposalOrigin; heading: string; empty: string }[] = [
   { origin: 'member', heading: 'Member proposals', empty: 'No proposals from members yet.' },
   { origin: 'automation', heading: 'Automation proposals', empty: 'No proposals from automations yet.' },
 ]
-function actionDetails(a: ProposalAction) {
+function actionDetails(a: ProposalAction, snapshot: GovernanceSnapshot, programId: string) {
   switch (a.kind) {
     case 'InstallAutomation': return <>Activate automation installation <CopyAddress address={a.installation} label="installation address" short={6} /> and dispatch its on-chain install hook.</>
     case 'ConfigureAutomation': return <>Update configuration, SOL spending policy, or approved deployment for installation <CopyAddress address={a.installation} label="installation address" short={6} />.</>
     case 'InvokeAutomation': return <>Dispatch an approved batch of ordered CPI calls to installation <CopyAddress address={a.installation} label="installation address" short={6} />.</>
     case 'UninstallAutomation': return <>Revoke spending authority and uninstall <CopyAddress address={a.installation} label="installation address" short={6} />.</>
     case 'ConfigureAutomationVault': return 'Configure closure recipients for the pool automation SOL vault.'
-    case 'SetSpenderLimit': return <><CopyAddress address={a.member} label="spender account address" short={6} /> · {formatUsdc(a.cap)} per cycle</>
-    case 'ApproveWithdrawal': return <>Withdrawal request <CopyAddress address={a.request} label="withdrawal request address" short={6} /></>
+    case 'SetSpenderLimit': {
+      const installation = snapshot.installations?.find(i => automationSpenderId(programId, i) === a.member)
+      return <>{installation && <>Automation <CopyAddress address={installation.address} label="installation address" /> · </>}
+        <CopyAddress address={a.member} label="spender account address" short={6} /> · {formatUsdc(a.cap)} for the execution cycle</>
+    }
+    case 'ApproveWithdrawal': {
+      const request = snapshot.withdrawals.find(r => r.address === a.request)
+      return <>Withdrawal request <CopyAddress address={a.request} label="withdrawal request address" short={6} />
+        {request && <> · {formatUsdc(request.amount)} to <CopyAddress address={request.recipient} label="recipient address" /></>}</>
+    }
     case 'EvictMember': return <>Remove member <CopyAddress address={a.member} label="member account address" short={6} />. Refundable capital is preserved.</>
     case 'AdmitMember': return <>Admit <CopyAddress address={a.candidateWallet} label="candidate wallet address" short={6} /> · vouched by <CopyAddress address={a.vouchedBy} label="voucher address" short={6} /></>
     case 'ClosePool': return 'Close the pool and enable member closure refunds.'
@@ -86,6 +94,12 @@ export function GovernanceView({ address }: { address: string }) {
     {!snapshot && !error && <p role="status">Loading governance…</p>}
     {snapshot && !snapshot.pool.metrics && <p>Governance is unavailable for this legacy pool layout.</p>}
     {snapshot?.pool.metrics && <>
+      {snapshot.withdrawals.filter(r => r.status === 'Pending' && !r.requiresProposal).map(r =>
+        <article key={r.address} className="governance-proposal">
+          <strong>Pending capped withdrawal · {formatUsdc(r.amount)}</strong>
+          <p>Spender <CopyAddress address={r.requester} label="spender address" /> · Recipient <CopyAddress address={r.recipient} label="recipient account" /></p>
+          <button className="outline" disabled={busy || !canSign || !own} onClick={() => void transact({ kind: 'spend', request: r.address })}>Execute withdrawal</button>
+        </article>)}
       {proposalSections.map(({ origin, heading, empty }) => {
         const proposals = snapshot.proposals.filter(proposal => proposal.origin === origin)
         return <section className="governance-group" key={origin} aria-label={heading}>
@@ -96,7 +110,7 @@ export function GovernanceView({ address }: { address: string }) {
             const voted = snapshot.receipts.some(r => r.proposal === p.address && r.voter === own?.address)
             return <article className="governance-proposal" key={p.address}>
               <div className="section-head compact"><h4>#{p.id.toString()} · {p.action.kind}</h4><span className={`tag proposal-${p.state.toLowerCase()}`}>{eligibility.status}</span></div>
-              <p>{actionDetails(p.action)}</p>
+              <p>{actionDetails(p.action, snapshot, wallet.programId)}</p>
               {isAutomationProposalKind(p.action.kind) && <AutomationProposalDetails pool={address} action={p.action} />}
               <p>Proposal <CopyAddress address={p.address} label="proposal address" /></p>
               <p>YES {p.yesVotes} · NO {p.noVotes}{eligibility.required !== undefined && ` · ${eligibility.required} YES required, with more YES than NO`}</p>
@@ -115,7 +129,7 @@ export function GovernanceView({ address }: { address: string }) {
         </section>
       })}
       {vote && <div className="governance-overlay"><section className="governance-dialog" role="dialog" aria-modal="true" aria-labelledby="vote-title"><h2 id="vote-title">Vote on #{vote.id.toString()} · {vote.action.kind}</h2>
-        <p>{actionDetails(vote.action)}</p>
+        <p>{actionDetails(vote.action, snapshot, wallet.programId)}</p>
         {isAutomationProposalKind(vote.action.kind) && <AutomationProposalContextDetails context={voteAutomationContext} />}
         {error && <p role="alert">{error}</p>}{busy && <p role="status">Awaiting wallet approval and chain confirmation…</p>}<dl><dt>Current cycle funded</dt><dd>{own?.isFunded && own.fundedCycle === snapshot.pool.currentCycle ? 'Yes' : 'No'}</dd><dt>Funded streak</dt><dd>{own?.fundedCycleStreak.toString() ?? '0'} cycles</dd><dt>Maturation</dt><dd>{own?.isMaturedVoter ? 'Matured voter' : 'Not matured'} · required streak {snapshot.pool.metrics.votingMaturationCycles.toString()} cycles</dd></dl>
         <p>{votingPower(snapshot.pool, own, vote.action).reason}</p>
@@ -130,6 +144,8 @@ function CreateProposal({ snapshot, ownAddress, busy, transactionError, close, s
   const pool = snapshot.pool
   const [kind, setKind] = useState<typeof genericProposalKinds[number]>('SetSpenderLimit'), [target, setTarget] = useState(''), [amount, setAmount] = useState('100'), [candidate, setCandidate] = useState(''), [vouch] = useState(ownAddress), [error, setError] = useState('')
   const [config, setConfig] = useState({ voteThreshold: pool.voteThreshold.toString(), cycleDurationSeconds: pool.cycleDurationSeconds.toString(), memberObligationAmount: (pool.memberObligationAmountAtomic / 1_000_000n).toString() + '.' + (pool.memberObligationAmountAtomic % 1_000_000n).toString().padStart(6,'0'), spenderLimitDeadlineCycles: pool.spenderLimitDeadlineCycles.toString(), withdrawalDeadlineCycles: pool.withdrawalDeadlineCycles.toString(), configModificationDeadlineCycles: pool.configModificationDeadlineCycles.toString(), spenderLimitExecutionMode: pool.spenderLimitExecutionMode, withdrawalExecutionMode: pool.withdrawalExecutionMode, configModificationExecutionMode: pool.configModificationExecutionMode })
+  const { programId } = useWallet()
+  const selectedInstallation = snapshot.installations?.find(i => automationSpenderId(programId, i) === target)
   const selectedMember = snapshot.members.find(member => member.address === target)
   const selectedRequest = snapshot.withdrawals.find(request => request.address === target)
   const action = (): ProposalAction => {
@@ -145,9 +161,20 @@ function CreateProposal({ snapshot, ownAddress, busy, transactionError, close, s
   return <div className="governance-overlay"><section className="governance-dialog" role="dialog" aria-modal="true" aria-labelledby="create-proposal-title"><h2 id="create-proposal-title">Create Proposal</h2>
     <form onSubmit={event => { event.preventDefault(); setError(''); try { submit(action()) } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) } }}>
       <label>Proposal type<select value={kind} onChange={e => { setKind(e.target.value as typeof genericProposalKinds[number]); setTarget('') }}>{genericProposalKinds.map(k => <option key={k}>{k}</option>)}</select></label>
-      {(kind === 'SetSpenderLimit' || kind === 'EvictMember') && <label>Target member<select required value={target} onChange={e => setTarget(e.target.value)}><option value="">Select member</option>{snapshot.members.filter(m => m.status === 'Active').map(m => <option key={m.address} value={m.address}>{m.wallet} · {m.role}</option>)}</select></label>}
+      {(kind === 'SetSpenderLimit' || kind === 'EvictMember') && <label>{kind === 'SetSpenderLimit' ? 'Target spender' : 'Target member'}
+        <select required value={target} onChange={e => setTarget(e.target.value)}>
+          <option value="">Select {kind === 'SetSpenderLimit' ? 'spender' : 'member'}</option>
+          {snapshot.members.filter(m => m.status === 'Active').map(m => <option key={m.address} value={m.address}>{m.wallet} · {m.role}</option>)}
+          {kind === 'SetSpenderLimit' && snapshot.installations?.filter(i => i.status === 'Active').map(i =>
+            <option key={i.address} value={automationSpenderId(programId, i)}>Automation · {short(i.address)}</option>)}
+        </select>
+      </label>}
       {(kind === 'SetSpenderLimit' || kind === 'EvictMember') && selectedMember &&
         <p>Target wallet <CopyAddress address={selectedMember.wallet} label="target wallet address" /></p>}
+      {kind === 'SetSpenderLimit' && selectedInstallation && <p>
+        Installation <CopyAddress address={selectedInstallation.address} label="installation address" />
+        This limit expires at the next rollover after execution and grants no voting rights.
+      </p>}
       {kind === 'SetSpenderLimit' && <label>USDC limit per cycle<input required inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></label>}
       {kind === 'ApproveWithdrawal' && <label>Pending request<select required value={target} onChange={e => setTarget(e.target.value)}><option value="">Select request</option>{snapshot.withdrawals.filter(r => r.status === 'Pending' && r.requiresProposal).map(r => <option key={r.address} value={r.address}>{short(r.address)} · {formatUsdc(r.amount)} → {short(r.recipient)}</option>)}</select></label>}
       {kind === 'ApproveWithdrawal' && selectedRequest && <>

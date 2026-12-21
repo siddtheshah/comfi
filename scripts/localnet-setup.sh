@@ -174,7 +174,7 @@ install -m 0600 "$WORKSPACE_DIR/programs/reference-automations/localnet-keypair.
 # pool initializer below requests testing_enabled, so deploy the matching
 # feature-gated binary rather than the production binary.
 "$ANCHOR" build --program-name comfi -- --features testing
-"$ANCHOR" build --program-name reference_automations
+"$ANCHOR" build --program-name reference_automations -- --features testing
 "$ANCHOR" deploy --program-name comfi --provider.cluster localnet --provider.wallet "$PAYER"
 "$ANCHOR" deploy --program-name reference_automations --provider.cluster localnet --provider.wallet "$PAYER"
 

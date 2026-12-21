@@ -38,6 +38,10 @@ For complete, step-by-step setup instructions—including toolchain prerequisite
 
 ## Pool automations
 
+For USDC, install the provider on the pool, then open **Proposals → Create Proposal → SetSpenderLimit**. Select the active automation under **Target spender** and enter the USDC cap. The cap applies only to the cycle in which the proposal executes. Changing it preserves spending already recorded that cycle. Rollover requires a fresh grant, just as it does for members.
+
+The provider signs a withdrawal request. A funded member executes it from the pool treasury. A capped withdrawal pays the automation’s own USDC account in full. Paying a merchant directly requires an approved `ApproveWithdrawal` proposal. The automation has no membership or voting rights. Providers handle scheduling and fulfillment. For USDC-only providers, clear **Include a separate SOL allowance** when installing.
+
 Open a pool’s **Automations** tab to search the selected network’s registered `AutomationDeployer` catalog, configure and fund the pool’s dedicated `PoolAutomationVault` SOL balance, and inspect active `AutomationInstallation`s. Choosing a deployer lets pool members customize their per-pool **Instance configuration** and SOL spending caps, then select **Propose installation** to deploy the pool’s `Automation` instance from its parent `AutomationDeployer`, prepare `AutomationInstallation` and `AutomationProposalSpec`, and submit an `InstallAutomation` governance proposal. Executing the passed proposal dispatches `automation_install` via CPI with `parent_deployer` forwarded and activates the approved SOL pull allowance.
 
 The app’s **Automations** (`Automation deployers`) page allows service providers to initialize an on-chain `AutomationDeployer` factory (`programs/reference-automations` for weekly tennis court rentals and charity receipt rewards, or any custom provider program) and register `RegisteredAutomationDeployer` in ComFi’s catalog without baking in pool-specific configuration. Download the [ComFi automation skill](skills/comfi-automation/SKILL.md) from that page for the provider wire specification and per-pool configuration reference.

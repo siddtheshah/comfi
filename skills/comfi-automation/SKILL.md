@@ -49,3 +49,9 @@ node --input-type=module -e "import { automationDeployers } from './apps/web/src
 | `comfi/receipt-reward@1` | `H9vsDaGhtaWae7F1TvnQ8R8frNbeTdRUg3XYEvtqN1BK` | `category` (1–48 UTF-8 bytes), `reviewInstructions` (1–120 UTF-8 bytes), `rewardLamports`, `minimumReceiptLamports` |
 
 3. The wallet transaction deploys the per-pool `Automation` instance from its parent `AutomationDeployer` (if not yet created), prepares `AutomationInstallation`, stages `AutomationProposalSpec`, and submits the `InstallAutomation` governance proposal. For full localnet verification, run `node scripts/verify-automation-localnet.mjs`.
+
+## 5. Requesting pool USDC
+
+For USDC-only providers, clear **Include a separate SOL allowance**. Once active, use `automationSpenderId(programId, installation)` as the target of a standard `SetSpenderLimit` proposal. The pool records a `SpenderCycle` for the execution cycle only.
+
+Call `request_automation_withdrawal` by CPI with the instance authority PDA signer, rent payer and standard `WithdrawalArgs` in atomic USDC units. Use an instance-authority-owned USDC token account for capped payments. For a direct merchant payout set `requires_proposal` and obtain an `ApproveWithdrawal` vote for that request. A funded pool member executes `spend_automation`. See the testing-only `test_request_usdc` adapter and `scripts/verify-automation-localnet.mjs` for account order.

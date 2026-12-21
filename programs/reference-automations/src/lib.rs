@@ -545,9 +545,77 @@ fn cpi_pull_from_comfi<'info>(
     Ok(())
 }
 
+/// Localnet adapter for exercising the shared treasury interface without
+/// defining a merchant protocol or granting a service operator production access.
+#[cfg(feature = "testing")]
+#[derive(Accounts)]
+pub struct TestRequestUsdc<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    pub service_authority: Signer<'info>,
+    #[account(has_one = service_authority)]
+    pub parent_deployer: Box<Account<'info, AutomationDeployer>>,
+    #[account(has_one = parent_deployer, constraint = automation.installed)]
+    pub automation: Box<Account<'info, Automation>>,
+    /// CHECK: The instance PDA signs the ComFi request below.
+    #[account(seeds = [b"automation_authority", automation.key().as_ref()], bump = automation.authority_bump)]
+    pub instance_authority: UncheckedAccount<'info>,
+    /// CHECK: Bound when installed.
+    #[account(address = automation.comfi_program)]
+    pub comfi_program: UncheckedAccount<'info>,
+    /// CHECK: Bound when installed.
+    #[account(mut, address = automation.parent_pool)]
+    pub pool: UncheckedAccount<'info>,
+    /// CHECK: Bound when installed.
+    #[account(address = automation.comfi_installation)]
+    pub installation: UncheckedAccount<'info>,
+    /// CHECK: Executable and deployment checked by ComFi.
+    #[account(address = crate::ID)]
+    pub implementation_program: UncheckedAccount<'info>,
+    /// CHECK: Verified by ComFi.
+    pub implementation_program_data: UncheckedAccount<'info>,
+    /// CHECK: ComFi initializes the canonical request PDA.
+    #[account(mut)]
+    pub request: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
 #[program]
 pub mod reference_automations {
     use super::*;
+
+    #[cfg(feature = "testing")]
+    pub fn test_request_usdc(
+        ctx: Context<TestRequestUsdc>,
+        recipient: Pubkey,
+        amount: u64,
+        justification_hash: [u8; 32],
+        requires_proposal: bool,
+    ) -> Result<()> {
+        let a = ctx.accounts;
+        let mut data = ix_discriminator("request_automation_withdrawal").to_vec();
+        (recipient, amount, justification_hash, requires_proposal).serialize(&mut data)?;
+        let ix = Instruction {
+            program_id: a.comfi_program.key(),
+            accounts: vec![
+                AccountMeta::new(a.payer.key(), true),
+                AccountMeta::new_readonly(a.instance_authority.key(), true),
+                AccountMeta::new(a.pool.key(), false),
+                AccountMeta::new_readonly(a.installation.key(), false),
+                AccountMeta::new_readonly(a.implementation_program.key(), false),
+                AccountMeta::new_readonly(a.implementation_program_data.key(), false),
+                AccountMeta::new(a.request.key(), false),
+                AccountMeta::new_readonly(a.system_program.key(), false),
+            ],
+            data,
+        };
+        invoke_signed(
+            &ix,
+            &a.to_account_infos(),
+            &[&[b"automation_authority", a.automation.key().as_ref(), &[a.automation.authority_bump]]],
+        )?;
+        Ok(())
+    }
 
     pub fn create_deployer(
         ctx: Context<CreateDeployer>,

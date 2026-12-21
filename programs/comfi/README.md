@@ -54,6 +54,9 @@ granting an administrator a shortcut around governance.
 | `create_pool` | creator, creator USDC ATA, `CreatePoolArgs` | Pays the enrollment fee and creates the PDA vault and admin member. The initial deposit funds the admin only if it covers the obligation. |
 | `join_pool` | user, user USDC ATA, `JoinPoolArgs` | Adds a funded member and stores alias hash + encryption public key. |
 | `deposit` | member, source USDC ATA, amount | Transfers native USDC into that pool vault. |
+| `request_automation_withdrawal` | active installation, instance PDA signer, rent payer, `WithdrawalArgs` | Creates the same immutable USDC request as a member. |
+| `execute_automation_spender_limit` | executor, active installation, approved `SetSpenderLimit` | Sets the current `SpenderCycle` cap without adding a member. |
+| `spend_automation` | funded member, active installation, request, cap or approval | Uses the shared vault transfer and allocates accounting benefit across all funded members. |
 | `request_withdrawal` | spender/admin member, recipient, amount, hash, proposal flag | Records an immutable request; no funds move. |
 | `create_proposal`, `vote`, `finalize_proposal` | eligible member | Creates, votes on, then resolves an action after deadline/timelock. |
 | `execute_spender_limit` | any executor + passed `SetSpenderLimit` proposal | Creates/updates the spender's current-cycle cap. |

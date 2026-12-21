@@ -116,11 +116,11 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
         const remaining = limit.cap > limit.spent ? limit.cap - limit.spent : 0n
         return <article className="treasury-record" key={limit.address}>
           <div className="treasury-record-heading">
-            <strong>{member ? `${member.role} · ${member.status}` : 'Member record unavailable'}</strong>
+            <strong>{member ? `${member.role} · ${member.status}` : 'Spender'}</strong>
             {member && <span className={`tag${isFunded(member) ? '' : ' warning'}`}>{isFunded(member) ? 'Funded' : 'Unfunded'}</span>}
           </div>
           <dl className="treasury-record-details">
-            <div className="treasury-address"><dt>{member ? 'Member wallet' : 'Member account'}</dt><dd><CopyAddress address={member?.wallet ?? limit.member} label="spender address" /></dd></div>
+            <div className="treasury-address"><dt>{member ? 'Member wallet' : 'Spender account'}</dt><dd><CopyAddress address={member?.wallet ?? limit.member} label="spender address" /></dd></div>
             <div><dt>Authorized cap</dt><dd>{usdc(limit.cap)}</dd></div>
             <div><dt>Spent under cap</dt><dd>{usdc(limit.spent)}</dd></div>
             <div><dt>Remaining under cap</dt><dd>{usdc(remaining)}</dd></div>
@@ -143,7 +143,7 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
 
     <section aria-labelledby="treasury-benefits">
       <h3 id="treasury-benefits">Member benefit attribution</h3>
-      <p>Capped withdrawals pay the requester directly and allocate the accounting benefit to other funded members. Governance-approved withdrawals allocate the accounting benefit to all funded members. Settled accounting benefit includes group spending and sponsored action charges.</p>
+      <p>Capped withdrawals pay the requester directly. Capped member withdrawals allocate the accounting benefit to other funded members. Automation and governance-approved withdrawals share it across all funded members. Settled accounting benefit includes group spending and sponsored action charges.</p>
       {!members.length && <p>No member accounts are available.</p>}
       {members.map(member => {
         // During rollover, some members have moved into the next cycle and their
@@ -174,10 +174,10 @@ function RequestCard({ request, requester }: { request: Withdrawal; requester?: 
     </div>
     <dl className="treasury-record-details">
       <div><dt>Authorization</dt><dd>{authorization}</dd></div>
-      <div className="treasury-address"><dt>{requester ? 'Requester wallet' : 'Requester member account'}</dt><dd><CopyAddress address={requester?.wallet ?? request.requester} label="requester address" /></dd></div>
+      <div className="treasury-address"><dt>{requester ? 'Requester wallet' : 'Requester account'}</dt><dd><CopyAddress address={requester?.wallet ?? request.requester} label="requester address" /></dd></div>
       <div className="treasury-address"><dt>Recipient USDC account</dt><dd><CopyAddress address={request.recipient} label="recipient account address" /></dd></div>
       {!spent && <div className="treasury-address"><dt>Justification hash</dt><dd>{request.justificationHash}</dd></div>}
-      {spent && !request.requiresProposal && <div><dt>Direct member benefit</dt><dd>{usdc(request.amount)} paid to requester</dd></div>}
+      {spent && !request.requiresProposal && <div><dt>{requester ? 'Direct member benefit' : 'Direct payment'}</dt><dd>{usdc(request.amount)} paid to requester</dd></div>}
     </dl>
   </article>
 }

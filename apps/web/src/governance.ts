@@ -420,7 +420,16 @@ export function encodeAction(action: ProposalAction): Buffer {
   }
   return Buffer.concat([Buffer.from([tag]), ...payload])
 }
+export function automationSpenderId(programId: string, inst: AutomationInstallation) {
+  return PublicKey.findProgramAddressSync([
+    Buffer.from('automation_spender'), keyBytes(inst.address),
+    u64(inst.generation), u64(inst.approvedDeploymentSlot),
+  ], new PublicKey(programId))[0].toBase58()
+}
+
 const instructions = {
+  execute_automation_spender_limit: [4,199,4,254,5,61,159,29],
+  spend_automation: [127,151,63,101,47,48,208,209],
   create_proposal: [132,116,68,174,216,160,198,22], vote: [227,110,155,23,136,126,172,25], finalize_proposal: [23,68,51,167,109,173,187,164],
   execute_configure_automation_vault: [35,183,76,248,243,100,83,243],
   execute_install_automation: [58,170,252,189,225,158,78,191],
@@ -438,6 +447,7 @@ export function deriveAta(owner: PublicKey, mint: PublicKey): PublicKey {
   return PublicKey.findProgramAddressSync([owner.toBuffer(), new PublicKey(tokenProgram).toBuffer(), mint.toBuffer()], ASSOCIATED_TOKEN_PROGRAM)[0]
 }
 export type GovernanceOperation =
+  | { kind: 'spend'; request: string }
   | { kind: 'create'; action: ProposalAction }
   | { kind: 'vote'; proposal: Proposal; approve: boolean }
   | { kind: 'finalize'; proposal: Proposal }
@@ -454,7 +464,37 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
   const account = (address: string, writable = false, isSigner = false): AccountMeta => ({ pubkey: new PublicKey(address), isWritable: writable, isSigner })
   const optional = (address: string | null, writable = false) => account(address ?? programId, writable && address !== null)
   let name: keyof typeof instructions, keys: AccountMeta[], data: Buffer = Buffer.alloc(0)
-  if (operation.kind === 'create') {
+  const implProgramData = (impl: string) => snapshot.programDataByProgram && impl in snapshot.programDataByProgram
+    ? snapshot.programDataByProgram[impl] : deriveProgramDataAddress(new PublicKey(impl)).toBase58()
+  const automationAccounts = (spender: string) => {
+    const inst = snapshot.installations?.find(i => automationSpenderId(programId, i) === spender)
+    if (!inst) return null
+    if (inst.status !== 'Active') throw new Error('Automation installation is inactive')
+    const impl = inst.implementationProgram
+    return [account(inst.address), account(impl), optional(implProgramData(impl))]
+  }
+  const cycleFor = (spender: string) => account(pda('cycle', keyBytes(pool.address), keyBytes(spender), u64(pool.currentCycle)), true)
+  const withdrawal = (address: string, approval?: string) => {
+    const request = snapshot.withdrawals.find(r => r.address === address)
+    if (!request || request.status !== 'Pending' || request.requiresProposal !== Boolean(approval)) {
+      throw new Error(approval ? 'Withdrawal request is not pending governance approval' : 'Withdrawal is not pending a capped spend')
+    }
+    if (!own || own.status !== 'Active' || !own.isFunded || own.fundedCycle !== pool.currentCycle || own.depositedTotal < pool.memberObligationAmountAtomic) throw new Error('A funded active pool member must execute withdrawals')
+    const automation = automationAccounts(request.requester)
+    return {
+      name: automation ? 'spend_automation' as const : 'spend' as const,
+      keys: [
+        account(wallet, false, true), account(global), account(pool.address, true), account(request.address, true), account(member),
+        ...(automation ?? [account(request.requester, true)]), approval ? optional(null) : cycleFor(request.requester),
+        account(pool.vault, true), account(request.recipient, true), account(tokenProgram), optional(approval ?? null, true),
+      ],
+    }
+  }
+  if (operation.kind === 'spend') {
+    const spend = withdrawal(operation.request)
+    name = spend.name
+    keys = spend.keys
+  } else if (operation.kind === 'create') {
     encodeAction(operation.action)
     const action = operation.action
     if (action.kind === 'EvictMember' && (action.member === member || action.member === wallet)) throw new Error('You cannot propose your own eviction')
@@ -540,14 +580,16 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
         if (!inst) throw new Error('Automation installation missing from snapshot; refresh pool state')
         return inst
       }
-      const implProgramData = (impl: string) => {
-        if (snapshot.programDataByProgram && impl in snapshot.programDataByProgram) {
-          return snapshot.programDataByProgram[impl]
-        }
-        return deriveProgramDataAddress(new PublicKey(impl)).toBase58()
-      }
       switch (a.kind) {
-        case 'SetSpenderLimit': name = 'execute_spender_limit'; keys = [account(wallet,true,true),account(pool.address,true),account(p.address,true),account(a.member,true),account(pda('cycle',keyBytes(pool.address),keyBytes(a.member),u64(pool.currentCycle)),true),account(sys)]; break
+        case 'SetSpenderLimit': {
+          const automation = automationAccounts(a.member)
+          name = automation ? 'execute_automation_spender_limit' : 'execute_spender_limit'
+          keys = [
+            account(wallet, true, true), account(pool.address, true), account(p.address, true),
+            ...(automation ?? [account(a.member, true)]), cycleFor(a.member), account(sys),
+          ]
+          break
+        }
         case 'ConfigurationModification': name = 'execute_configuration_modification'; keys = [account(wallet,true,true),account(pool.address,true),account(p.address,true)]; break
         case 'ClosePool': name = 'execute_close_pool'; keys = [account(wallet,false,true),account(global),account(pool.address,true),account(p.address,true),account(pool.vault,true)]; break
         case 'ConfigureAutomationVault': {
@@ -637,10 +679,10 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
           name = 'execute_evict_member'; keys = [account(wallet,false,true),account(global),account(pool.address,true),account(p.address,true),account(a.member,true),optional(prev?.address ?? null, true),account(pool.vault,true),optional(null),account(tokenProgram)]; break
         }
         case 'ApproveWithdrawal': {
-          const request = snapshot.withdrawals.find(r => r.address === a.request)
-          if (!request || request.status !== 'Pending' || !request.requiresProposal) throw new Error('Withdrawal request is not pending governance approval')
-          if (!own || own.status !== 'Active' || !own.isFunded || own.fundedCycle !== pool.currentCycle || own.depositedTotal < pool.memberObligationAmountAtomic) throw new Error('A funded active pool member must execute withdrawals')
-          name = 'spend'; keys = [account(wallet,false,true),account(global),account(pool.address,true),account(request.address,true),account(member),account(request.requester,true),optional(null),account(pool.vault,true),account(request.recipient,true),account(tokenProgram),account(p.address,true)]; break
+          const spend = withdrawal(a.request, p.address)
+          name = spend.name
+          keys = spend.keys
+          break
         }
       }
     }

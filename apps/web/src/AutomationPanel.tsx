@@ -238,6 +238,7 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
   const [query, setQuery] = useState('')
   const [selectedAddress, setSelectedAddress] = useState('')
   const [configSource, setConfigSource] = useState('{}')
+  const [includeSol, setIncludeSol] = useState(true)
   const [lifetimeCapInput, setLifetimeCapInput] = useState('100000000')
   const [perDrawCapInput, setPerDrawCapInput] = useState('20000000')
   const [fundSolAmount, setFundSolAmount] = useState('0.05')
@@ -283,6 +284,7 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
     if (entry) {
       const defaults = initialInstallDefaults(entry.typeId)
       setConfigSource(defaults.configSource)
+      setIncludeSol(true)
       setLifetimeCapInput(defaults.lifetimeCapLamports)
       setPerDrawCapInput(defaults.perDrawCapLamports)
     }
@@ -304,8 +306,8 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
     if (!parsedConfig || typeof parsedConfig !== 'object' || Array.isArray(parsedConfig)) {
       throw new Error('Instance configuration must be a JSON object.')
     }
-    const lifetimeCapLamports = parsePositiveBigInt(lifetimeCapInput, 'SOL lifetime cap')
-    const perDrawCapLamports = parsePositiveBigInt(perDrawCapInput, 'Per-draw cap')
+    const lifetimeCapLamports = includeSol ? parsePositiveBigInt(lifetimeCapInput, 'SOL lifetime cap') : 0n
+    const perDrawCapLamports = includeSol ? parsePositiveBigInt(perDrawCapInput, 'Per-draw cap') : 0n
     if (perDrawCapLamports > lifetimeCapLamports) {
       throw new Error('Per-draw cap cannot exceed the SOL lifetime cap.')
     }
@@ -381,7 +383,7 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
       expiresAt: 0n,
       updateConfig: true,
       configBytes,
-      policy: {
+      policy: includeSol ? {
         recipient: instanceAuthority.toBase58(),
         startTs: snapshot.now,
         expiryTs: snapshot.now + durationSeconds,
@@ -389,7 +391,7 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
         perDrawCapLamports,
         windowSeconds,
         windowCapLamports,
-      },
+      } : null,
       governance: {
         voteThreshold: Math.max(snapshot.pool.voteThreshold, 6667),
         timelockSeconds: snapshot.pool.timelockSeconds,
@@ -513,8 +515,12 @@ export function AutomationPanel({ pool, canPropose, onViewProposals }: { pool: s
               ? <p>Installed on this pool (generation {linked.generation.toString()})</p>
               : <>
                 <label>Instance configuration (JSON)<textarea rows={6} spellCheck={false} disabled={working} value={configSource} onChange={e => setConfigSource(e.target.value)} /></label>
-                <label>SOL lifetime cap (lamports)<input inputMode="numeric" disabled={working} value={lifetimeCapInput} onChange={e => setLifetimeCapInput(e.target.value)} /></label>
-                <label>Per-draw cap (lamports)<input inputMode="numeric" disabled={working} value={perDrawCapInput} onChange={e => setPerDrawCapInput(e.target.value)} /></label>
+                <label><input type="checkbox" checked={includeSol} disabled={working} onChange={e => setIncludeSol(e.target.checked)} /> Include a separate SOL allowance</label>
+                <small>For USDC, install first, then propose a spender limit under Governance.</small>
+                {includeSol && <>
+                  <label>SOL lifetime cap (lamports)<input inputMode="numeric" disabled={working} value={lifetimeCapInput} onChange={e => setLifetimeCapInput(e.target.value)} /></label>
+                  <label>Per-draw cap (lamports)<input inputMode="numeric" disabled={working} value={perDrawCapInput} onChange={e => setPerDrawCapInput(e.target.value)} /></label>
+                </>}
                 <button type="button" className="primary" disabled={!canSign || !canPropose || working} onClick={() => void run(() => proposeInstallation(selected))}>Propose installation</button>
               </>}
           </>

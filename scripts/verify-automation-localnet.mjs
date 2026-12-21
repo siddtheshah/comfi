@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import anchor from '@coral-xyz/anchor'
 import BN from 'bn.js'
+import { getOrCreateAssociatedTokenAccount, getAccount } from '@solana/spl-token'
 const { AnchorProvider, Program, Wallet } = anchor
 import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
 import {
@@ -27,7 +28,7 @@ import {
   prepareDeployerSpec,
   sampleDeployers,
 } from '../apps/web/src/automation-deployers.ts'
-import { deriveAta, buildGovernanceTransaction, deriveCycleElectoratePda, encodeAction, fetchGovernance } from '../apps/web/src/governance.ts'
+import { automationSpenderId, deriveAta, buildGovernanceTransaction, deriveCycleElectoratePda, encodeAction, fetchGovernance } from '../apps/web/src/governance.ts'
 
 const rpc = new URL(process.env.COMFI_LOCALNET_RPC ?? 'http://127.0.0.1:8899')
 assert.ok(['127.0.0.1', 'localhost'].includes(rpc.hostname), 'Automation verification requires localnet.')
@@ -539,22 +540,87 @@ state = await snapshot()
 const createdAutoProp = state.proposals.find(p => p.address === autoProposalPda.toBase58())
 assert.ok(createdAutoProp && createdAutoProp.origin === 'automation')
 
+// Exercise the same USDC treasury limits and withdrawal requests as members.
+const booking = state.installations.find(i => i.address === bookingPrep.installation.toBase58())
+const spender = automationSpenderId(programId, booking)
+const usdcAccount = async owner => (await getOrCreateAssociatedTokenAccount(
+  connection, creator, new PublicKey(mintAddress), owner, true, 'confirmed',
+)).address
+const automationUsdc = await usdcAccount(bookingDeployInst.instanceAuthority)
+const venueUsdc = await usdcAccount(venueOperator.publicKey)
+const balance = async address => (await getAccount(connection, address, 'confirmed')).amount
+const requestUsdc = async (amount, recipient, requiresProposal = false, operator = venueOperator) => {
+  const { nextRequestId } = await comfi.account.pool.fetch(pool)
+  const [request] = PublicKey.findProgramAddressSync(
+    [Buffer.from('request'), pool.toBuffer(), nextRequestId.toArrayLike(Buffer, 'le', 8)], comfiKey,
+  )
+  await refProvider.methods.testRequestUsdc(recipient, new BN(amount), [...sha256('court fee')], requiresProposal)
+    .accounts({
+      payer: creator.publicKey, serviceAuthority: operator.publicKey,
+      parentDeployer: bookingPub.deployerAddress, automation: bookingDeployInst.instance,
+      instanceAuthority: bookingDeployInst.instanceAuthority, comfiProgram: comfiKey, pool,
+      installation: bookingPrep.installation, implementationProgram: providerKey,
+      implementationProgramData: deployment.programData, request, systemProgram: SystemProgram.programId,
+    }).signers([operator]).rpc()
+  assert.equal((await comfi.account.withdrawalRequest.fetch(request)).requester.toBase58(), spender)
+  return request.toBase58()
+}
+const requestIdBefore = (await comfi.account.pool.fetch(pool)).nextRequestId
+await assert.rejects(requestUsdc(0, automationUsdc), /InvalidAmount/)
+await assert.rejects(requestUsdc(1, automationUsdc, false, receiptReviewer), /ConstraintHasOne/)
+const [unauthorizedRequest] = PublicKey.findProgramAddressSync(
+  [Buffer.from('request'), pool.toBuffer(), requestIdBefore.toArrayLike(Buffer, 'le', 8)], comfiKey,
+)
+await assert.rejects(comfi.methods.requestAutomationWithdrawal({
+  recipient: automationUsdc, amount: new BN(1), justificationHash: [...sha256('invalid signer')], requiresProposal: false,
+}).accountsStrict({
+  payer: creator.publicKey, instanceAuthority: creator.publicKey, pool,
+  installation: bookingPrep.installation, implementationProgram: providerKey,
+  implementationProgramData: deployment.programData, request: unauthorizedRequest, systemProgram: SystemProgram.programId,
+}).rpc(), /Unauthorized/)
+assert.ok((await comfi.account.pool.fetch(pool)).nextRequestId.eq(requestIdBefore))
+assert.equal(await connection.getAccountInfo(unauthorizedRequest), null)
+const venueRequest = await requestUsdc(1_000_000, venueUsdc, true)
+for (const action of [
+  { kind: 'SetSpenderLimit', member: spender, cap: 3_000_000n },
+  { kind: 'SetSpenderLimit', member: member.toBase58(), cap: 3_000_000n },
+  { kind: 'ApproveWithdrawal', request: venueRequest },
+]) {
+  await send(build(await snapshot(), { kind: 'create', action }))
+}
+state = await snapshot()
 // Also propose UninstallAutomation on reward installation
 await send(build(state, { kind: 'create', action: { kind: 'UninstallAutomation', installation: rewardPrep.installation.toBase58() } }))
 
 await topUpCreator(10_000_000)
 await rollCycle()
 state = await snapshot()
+// A spending installation cannot substitute for a voter Member account.
+const invalidVote = build(state, {
+  kind: 'vote', proposal: state.proposals.find(p => p.action.kind === 'SetSpenderLimit'), approve: true,
+})
+invalidVote.instructions[0].keys[3].pubkey = bookingPrep.installation
+await assert.rejects(send(invalidVote), /AccountDiscriminatorMismatch/)
 for (const p of state.proposals.filter(p => p.state !== 'Executed')) {
   await send(build(state, { kind: 'vote', proposal: p, approve: true }))
   const afterVote = await snapshot()
   const updated = afterVote.proposals.find(item => item.address === p.address)
-  await send(build(afterVote, { kind: 'finalize', proposal: updated }))
+  if (['SetSpenderLimit', 'ApproveWithdrawal'].includes(p.action.kind)) {
+    await comfi.methods.testFinalizeProposal().accounts({ pool, proposal: new PublicKey(p.address) }).rpc()
+  } else {
+    await send(build(afterVote, { kind: 'finalize', proposal: updated }))
+  }
   state = await snapshot()
 }
 await topUpCreator(10_000_000)
 await rollCycle()
 state = await snapshot()
+// The member's approved proposal must not authorize an automation.
+const limitFor = address => state.proposals.find(p => p.action.kind === 'SetSpenderLimit' && p.action.member === address)
+const mismatchedGrant = build(state, { kind: 'execute', proposal: limitFor(spender) })
+mismatchedGrant.instructions[0].keys[2].pubkey = new PublicKey(limitFor(member.toBase58()).address)
+await assert.rejects(send(mismatchedGrant), /ProposalTargetMismatch/)
+assert.equal(await connection.getAccountInfo(mismatchedGrant.instructions[0].keys[6].pubkey), null)
 for (const p of state.proposals.filter(p => p.state === 'Executable').reverse()) {
   await send(build(state, { kind: 'execute', proposal: p }))
 }
@@ -570,4 +636,49 @@ vaultState = await fetchPoolAutomationVault(connection, comfiKey, pool)
 assert.equal(vaultState.creditedLamports, 70_000_000n)
 assert.equal(vaultState.unsolicitedLamports, 5_000_000n)
 
+assert.equal(await balance(venueUsdc), 1_000_000n)
+const spendTx = async request => build(await snapshot(), { kind: 'spend', request })
+// Exercise an independent member cap against the same treasury.
+const { nextRequestId } = await comfi.account.pool.fetch(pool)
+const [memberRequest] = PublicKey.findProgramAddressSync(
+  [Buffer.from('request'), pool.toBuffer(), nextRequestId.toArrayLike(Buffer, 'le', 8)], comfiKey,
+)
+await comfi.methods.requestWithdrawal({
+  recipient: creatorUsdc, amount: new BN(3_000_000), justificationHash: [...sha256('member')], requiresProposal: false,
+}).accounts({
+  memberWallet: creator.publicKey, pool, member, request: memberRequest, systemProgram: SystemProgram.programId,
+}).rpc()
+const memberBefore = await balance(creatorUsdc)
+await send(await spendTx(memberRequest.toBase58()))
+assert.equal(await balance(creatorUsdc), memberBefore + 3_000_000n)
+
+const wrongRecipient = await requestUsdc(1, venueUsdc)
+await assert.rejects(send(await spendTx(wrongRecipient)), /Unauthorized/)
+const vault = new PublicKey(initial.pool.vault)
+const before = await balance(vault)
+const first = await requestUsdc(2_000_000, automationUsdc)
+const beforeFirst = await snapshot()
+await send(build(beforeFirst, { kind: 'spend', request: first }))
+const excess = await requestUsdc(1_000_001, automationUsdc)
+const rejected = await spendTx(excess)
+await assert.rejects(send(rejected), /SpendLimitExceeded/)
+assert.equal(await balance(automationUsdc), 2_000_000n)
+assert.equal(await balance(vault), before - 2_000_000n)
+await send(await spendTx(await requestUsdc(1_000_000, automationUsdc)))
+assert.equal(await balance(automationUsdc), 3_000_000n)
+assert.equal(await balance(vault), before - 3_000_000n)
+await assert.rejects(spendTx(first), /not pending a capped spend/)
+await assert.rejects(send(build(beforeFirst, { kind: 'spend', request: first })), /RequestNotPending/)
+const paid = await snapshot()
+assert.equal(paid.members.length, initial.members.length)
+assert.equal(paid.withdrawals.find(r => r.address === first).status, 'Spent')
+assert.equal(paid.withdrawals.find(r => r.address === excess).status, 'Pending')
+assert.ok(!paid.members.some(m => m.wallet === booking.instanceAuthority))
+await topUpCreator(10_000_000)
+await rollCycle()
+// A previous cycle's authorization cannot fund a new withdrawal.
+const stale = await spendTx(excess)
+stale.instructions[0].keys[8] = rejected.instructions[0].keys[8]
+await assert.rejects(send(stale), /InvalidSpendCycle/)
+console.log('Verified non-voting automation, USDC treasury approval, independent member and automation caps, replay rejection, wrong-recipient and over-limit rejection, and cycle expiry.')
 console.log('Verified ADR 0007 AutomationDeployer, per-pool Automation instances, parent-deployer interaction, SOL vault pull settlement, automation-originated InvokeAutomation, and UninstallAutomation on localnet.')

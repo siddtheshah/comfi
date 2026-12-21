@@ -134,6 +134,21 @@ pub mod comfi {
         pool::pool_handlers::request_withdrawal(ctx, args)
     }
 
+    pub fn request_automation_withdrawal(
+        ctx: Context<RequestAutomationWithdrawal>,
+        args: WithdrawalArgs,
+    ) -> Result<()> {
+        pool::pool_handlers::request_automation_withdrawal(ctx, args)
+    }
+
+    pub fn execute_automation_spender_limit(ctx: Context<ExecuteAutomationSpenderLimit>) -> Result<()> {
+        pool::pool_handlers::execute_automation_spender_limit(ctx)
+    }
+
+    pub fn spend_automation(ctx: Context<SpendAutomation>) -> Result<()> {
+        pool::pool_handlers::spend_automation(ctx)
+    }
+
     pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> Result<()> {
         pool::pool_handlers::create_proposal(ctx, action)
     }

@@ -523,6 +523,35 @@ pub struct AutomationInstallation {
 }
 
 impl AutomationInstallation {
+    /// Identity only, never a Member account. Reinstallation or a new approved
+    /// binary invalidates both pending requests and previously granted limits.
+    pub fn usdc_spender(&self, installation: Pubkey) -> Pubkey {
+        Pubkey::find_program_address(
+            &[
+                b"automation_spender",
+                installation.as_ref(),
+                &self.generation.to_le_bytes(),
+                &self.approved_deployment_slot.to_le_bytes(),
+            ],
+            &crate::ID,
+        ).0
+    }
+
+    pub fn verify_active_provider(
+        &self,
+        program: &AccountInfo,
+        program_data: Option<&AccountInfo>,
+    ) -> Result<()> {
+        require!(
+            self.status == AutomationInstallationStatus::Active,
+            ComfiError::InvalidAutomationInstallation
+        );
+        require_keys_eq!(program.key(), self.implementation_program, ComfiError::InvalidAutomationProgram);
+        let (slot, _) = inspect_program_deployment(program, program_data)?;
+        require!(slot == self.approved_deployment_slot, ComfiError::AutomationDeploymentSuspended);
+        Ok(())
+    }
+
     pub const SPACE: usize = 8
         + 32 * 6
         + 1
@@ -2208,32 +2237,17 @@ pub fn pull_sol(
     request_id: [u8; 32],
 ) -> Result<u64> {
     let pool = &ctx.accounts.pool;
-    require!(!pool.is_closing, ComfiError::PoolIsClosing);
-    pool.ensure_not_locked()?;
-    pool.ensure_cycle_current()?;
+    pool.ensure_spending_open()?;
 
     let installation = &mut ctx.accounts.installation;
-    require!(
-        installation.status == AutomationInstallationStatus::Active,
-        ComfiError::InvalidAutomationInstallation
-    );
+    installation.verify_active_provider(
+        &ctx.accounts.implementation_program.to_account_info(),
+        ctx.accounts.implementation_program_data.as_deref(),
+    )?;
     require_keys_eq!(
         ctx.accounts.instance_authority.key(),
         installation.instance_authority,
         ComfiError::Unauthorized
-    );
-    require_keys_eq!(
-        ctx.accounts.implementation_program.key(),
-        installation.implementation_program,
-        ComfiError::InvalidAutomationProgram
-    );
-    let (live_slot, _) = inspect_program_deployment(
-        &ctx.accounts.implementation_program.to_account_info(),
-        ctx.accounts.implementation_program_data.as_deref(),
-    )?;
-    require!(
-        live_slot == installation.approved_deployment_slot,
-        ComfiError::AutomationDeploymentSuspended
     );
 
     let vault = &mut ctx.accounts.automation_vault;

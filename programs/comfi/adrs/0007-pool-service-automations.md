@@ -66,6 +66,12 @@ Governance can approve an ordered batch of calls encoded as program instructions
 
 Solana disallows `ComFi → Automation → ComFi` within one call stack. The funding path starts at an automation instruction, which calls ComFi's `pull_automation_sol` using its PDA. An approval can set a standing spend limit or a short-lived limit for a later funded run. Install, configure, and cleanup hooks use the governance dispatch path. [Solana cross-program invocation](https://solana.com/developers/docs/core/cpi).
 
+### USDC treasury withdrawals
+
+An active installation can receive the same cycle-specific `SetSpenderLimit` authorization as a member. Its spender identity is the ComFi PDA derived from `["automation_spender", installation, generation_le_u64, approved_deployment_slot_le_u64]`. The address identifies the spender in the proposal, `SpenderCycle.member` and `WithdrawalRequest.requester`. It has no member account or vote. Reinstallation or approval of another deployment invalidates previous grants and requests. ComFi verifies the live provider deployment when granting, requesting and settling.
+
+The instance authority signs a request by CPI. A funded member executes the exact amount through the common withdrawal logic. A capped transfer requires a USDC account owned by the instance authority. An approved withdrawal can pay the specified merchant account directly. A cap expires at rollover and pending requests are evaluated against the execution cycle. All funded members share the accounting benefit because there is no requesting member to exclude. The separate SOL policy has no effect on USDC.
+
 ### SOL policy and pull settlement
 
 Use a dedicated ComFi-owned SOL vault per pool. Members explicitly fund it with SOL designated for automation spending. Track credited SOL separately from the rent reserve and any unsolicited balance. Before accepting automation deposits, governance records the closure recipients for unused credited SOL, the rent reserve, and any unsolicited lamports. The existing USDC vault and member refund accounting are independent of this balance. [Solana account ownership and rent](https://solana.com/developers/docs/core/accounts/account-structure).
