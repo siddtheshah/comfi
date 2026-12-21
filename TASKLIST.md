@@ -5,8 +5,9 @@
 Follow [ADR 0009](programs/comfi/adrs/0009-execution-and-fee-payers.md). Completed entries record earlier work, including designs since replaced.
 
 - [x] [Completed: Codex-Execution] Record the execution and fee-payer decision, revise ADRs 0007 and 0008, and plan the automation, pool and wallet changes.
-- [ ] Replace rollover lamport reimbursements with an optional governance-set USDC reward, disabled by default. Account for the expense without touching protected surplus or claims. Test multi-batch completion, concurrent crankers, duplicate calls, insufficient funds and automatic closure. Allow unpaid progress.
-- [ ] Update the cycle keeper, console and web views to show the SOL payer, eligible USDC reward and actual settlement. Reconcile uncertain submissions by pool and ending cycle. Verify a nonmember can crank without gaining spending or voting rights.
+- [ ] Add an optional governance-set USDC rollover reward to `roll_cycle`, disabled (zero) by default (lamport reimbursement is already removed). Account for the expense without touching protected surplus, eviction escrow, or closure claims. Bound total payout per pool and ending cycle, paying at most once on completion. Test multi-batch completion, concurrent crankers, duplicate calls, insufficient funds, and automatic closure. Allow unpaid progress.
+- [ ] Add optional governance-set USDC caller rewards (defaulting to zero, with unpaid progress always allowed) and external execution support for the other pool execution operations (`finalize_proposal`, proposal `execute_*` instructions, `tally_closure_claims`, and eligible approved withdrawal settlements). Account for rewards as pool expenses without touching protected surplus or claims, prevent duplicate payouts on retries or concurrent callers, and verify nonmember callers gain no membership, voting, or spending rights.
+- [ ] Update the pool keeper (`scripts/crank-keeper.mjs`), console, and web views to handle cycle rollovers and the other pool execution operations, removing stale lamport-reimbursement messaging. Show the SOL payer, eligible USDC reward, and actual settlement, reconcile uncertain submissions against on-chain state before retry, and verify a nonmember can crank without gaining spending or voting rights.
 
 ## Wallets and onboarding
 
@@ -32,6 +33,9 @@ Keep the [pool interface](programs/comfi/adrs/0007-pool-service-automations.md) 
 - [x] [Completed: Antigravity] Build a provider keeper that discovers due work, pays SOL from its own wallet, monitors USDC funding and alerts on missed deadlines. Reconcile uncertain submissions before retry. Verify recovery after downtime and completion by an independent cranker.
 - [x] [Completed: Antigravity] Update automation adapters, governance previews, console, provider skill and guides for USDC funding and public cranks. Remove SOL allowance controls. Show cap, settled funds, caller costs, rewards and execution status separately.
 - [x] [Completed: Antigravity] Verify both reference services end to end on localnet with distinct member, provider and third-party wallets. Exercise funding, competing keepers, retries, deployment changes, uninstall and closure. Verify no pool SOL debit and no second pool withdrawal during execution.
+- [ ] Update ADRs 0007, 0008, and 0009 (and `skills/comfi-automation/SKILL.md`) to specify that automations decide their registered keeper internally (dedicated keeper or open crankers) while ComFi stays keeper-agnostic, and refresh stale Implementation References noting retired SOL vaults, lamport reimbursements, and old enrollment paths.
+- [ ] Let reference automations (`programs/reference-automations`) choose and update an optional internal `registered_keeper` (or leave execution open to any cranker). Enforce the registered keeper check during execution cranks while keeping USDC-only funding, optional internal SOL management, atomic USDC payouts, and caller rewards intact. Test designated-keeper execution, unauthorized caller rejection, keeper rotation, and open-cranker fallback.
+- [ ] Update the automation keeper (`scripts/automation-keeper.mjs`), web adapters/UI, testing console, and localnet E2E verification (`scripts/verify-automation-localnet.mjs`) to read, display, and respect each automation's internal keeper configuration (registered keeper vs. open crankers).
 
 ## Copilot
 
