@@ -2,7 +2,14 @@
 
 ## Wallets and onboarding
 
-- [ ] [Claimed: Codex-Wallet | Deadline: 2026-12-21T09:21:44Z] Record an ADR and update the backlog for bring-your-own-wallet signing, sponsored pool onboarding, removal of delegated transaction authority and personal USDC-to-SOL swaps.
+Follow [ADR 0008](programs/comfi/adrs/0008-wallet-funding-and-onboarding.md) for member transactions.
+
+- [x] [Completed: Codex-Wallet] Record an ADR and update the backlog for bring-your-own-wallet signing, sponsored pool onboarding, removal of delegated transaction authority and personal USDC-to-SOL swaps.
+- [ ] Support external Solana wallets throughout joining, contributing and signing member actions. Verify users can complete each flow without importing keys or creating a ComFi wallet.
+- [ ] Implement pool-sponsored enrollment with a separate fee and account creation payer. Enforce eligibility, slot limits and approved costs on-chain. Test a zero-SOL join, duplicate claims, exhausted capacity and missing member consent.
+- [ ] Retire routine sponsored actions across the program, sponsor API, clients and testing console. Plan account and client migration, retain enrollment support and verify ordinary actions need no sponsor quote or pool reimbursement.
+- [ ] Estimate fees and account creation costs before signing. Offer optional, capped percentage-based USDC-to-SOL top-ups from personal funds. Show the full debit and minimum SOL received. Preserve the requested contribution.
+- [ ] Test sufficient SOL, low SOL, zero SOL with and without a gasless route, expired quotes, rejected signatures and retries after a confirmed swap. Verify no duplicate conversion or pool debit.
 
 ## Pool automations
 
@@ -14,9 +21,9 @@ Keep the [pool interface](programs/comfi/adrs/0007-pool-service-automations.md) 
 
 <a id="5-browser-based-delegated-ai-pool-assistant-comfi-copilot-appsweb"></a>
 
-- [ ] Connect supported commands and manual approvals to wallet signing and transaction confirmation.
+- [ ] Remove delegated and autonomous member execution from Copilot, including saved permissions and UI controls. Verify background tasks cannot sign or initiate spending on a member's behalf.
+- [ ] Let Copilot advise and prepare transactions for explicit wallet approval. Test cancellation and confirm submission only after signing.
 - [ ] Record confirmed actions and failures in the audit log.
-- [ ] Let users choose advisory, supervised or delegated operation and opt into individual actions such as cycle rollover, proposal execution, vouching, voting and refund claims.
 
 ## Maintenance
 
