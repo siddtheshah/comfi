@@ -1,6 +1,6 @@
 import { expect, test, type Page, type TestInfo } from '@playwright/test'
 import { createHash } from 'node:crypto'
-import { Keypair, PublicKey, Transaction } from '@solana/web3.js'
+import { SystemProgram, TransactionInstruction, Keypair, PublicKey, Transaction } from '@solana/web3.js'
 import { STORAGE_KEY_WALLET_SECRET } from '../src/in-browser-wallet'
 import { TOKEN_PROGRAM, tokenAddress } from '../src/pool-setup'
 import { toBase58 } from '../src/solana'
@@ -44,6 +44,26 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
   const tag = (name: string) => createHash('sha256').update(name).digest().subarray(0, 8)
   const transactions = new Map<string, Transaction>()
   let joined = false
+  const provider = Keypair.fromSeed(new Uint8Array(32).fill(8))
+  let sol = extension === 'Backpack' ? 0 : 1_000_000_000
+  let swapSignature = ''
+  await page.route('**/test-reserve', route => {
+    const request = route.request().postDataJSON()
+    expect(request.maxInput).toBe('200000')
+    expect(request.maxOutput).toBe('5102200')
+    const tx = new Transaction({ feePayer: provider.publicKey, recentBlockhash: request.blockhash }).add(
+      SystemProgram.transfer({ fromPubkey: provider.publicKey, toPubkey: keypair.publicKey, lamports: 5102200 }),
+      new TransactionInstruction({ programId: TOKEN_PROGRAM, keys: [
+        { pubkey: source, isSigner: false, isWritable: true },
+        { pubkey: mint, isSigner: false, isWritable: false },
+        { pubkey: tokenAddress(provider.publicKey, mint), isSigner: false, isWritable: true },
+        { pubkey: keypair.publicKey, isSigner: true, isWritable: false },
+      ], data: Buffer.from([12, 160, 134, 1, 0, 0, 0, 0, 0, 6]) }),
+    )
+    tx.partialSign(provider)
+    return route.fulfill({ json: { inputMint: mint, outputMint: 'SOL', destination: wallet, provider: provider.publicKey,
+      input: '100000', output: request.maxOutput, expiresAt: Date.now() + 60000, signature: tx.signature!.toString('base64') } })
+  })
 
   // Keep the extension's private key outside the page.
   let prompts = 0
@@ -51,7 +71,7 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
     prompts++
     const tx = Transaction.from(Buffer.from(bytes))
     tx.partialSign(keypair)
-    return Array.from(tx.signature!)
+    return Array.from(tx.signatures.find(s => s.publicKey.equals(keypair.publicKey))!.signature!)
   })
   await page.addInitScript(({ address, extension }) => {
     const provider = {
@@ -66,7 +86,7 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
           Buffer: typeof import('buffer').Buffer
         }
         const signature = await requestSignature(Array.from(bytes))
-        transaction.addSignature(transaction.feePayer!, Buffer.from(signature))
+        transaction.addSignature(transaction.signatures.find(s => s.publicKey.toBase58() === address)!.publicKey, Buffer.from(signature))
         return transaction
       },
     }
@@ -88,6 +108,7 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
         case 'getAccountInfo':
           result = context(params[0] === poolAddress ? account(pool)
             : params[0] === global.toBase58() ? account(globalData.result())
+              : params[0] === source.toBase58() ? account(tokenData, TOKEN_PROGRAM.toBase58())
               : params[0] === mint.toBase58() ? account(mintData, TOKEN_PROGRAM.toBase58()) : null)
           break
         case 'getMultipleAccounts':
@@ -105,12 +126,24 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
           expect(params[1]).toEqual({ mint: mint.toBase58() })
           result = context([{ pubkey: source.toBase58(), account: account(tokenData, TOKEN_PROGRAM.toBase58()) }])
           break
+        case 'getFeeForMessage': result = { context: { slot: 1 }, value: 5000 }; break
+        case 'getBalance': result = { context: { slot: 1 }, value: sol }; break
+        case 'getMinimumBalanceForRentExemption': result = (128 + params[0]) * 6960; break
         case 'getLatestBlockhash':
           result = context({ blockhash: creator, lastValidBlockHeight: 1000 })
           break
         case 'sendTransaction': {
           const transaction = Transaction.from(Buffer.from(params[0], 'base64'))
           expect(transaction.verifySignatures()).toBe(true)
+          if (transaction.feePayer?.equals(provider.publicKey)) {
+            expect(sol).toBe(0)
+            expect(transaction.instructions).toHaveLength(2)
+            sol = 5102200
+            tokenData.writeBigUInt64LE(99_900_000n, 64)
+            swapSignature = toBase58(transaction.signature!)
+            result = swapSignature
+            break
+          }
           expect(transaction.feePayer?.toBase58()).toBe(wallet)
           expect(transaction.signatures).toHaveLength(1)
           expect(transaction.instructions).toHaveLength(1)
@@ -143,7 +176,7 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
         }
         case 'getSignatureStatuses':
           result = context(params[0].map((signature: string) =>
-            transactions.has(signature) ? { slot: 1, confirmations: 1, err: null, confirmationStatus: 'confirmed' } : null))
+            transactions.has(signature) || signature === swapSignature ? { slot: 1, confirmations: 1, err: null, confirmationStatus: 'confirmed' } : null))
           break
         case 'getSignaturesForAddress':
           expect(params[0]).toBe(poolAddress)
@@ -199,18 +232,33 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
   expect(prompts).toBe(0)
   await join.fill('10')
   await page.getByRole('button', { name: 'Join Pool', exact: true }).click()
+  if (extension === 'Backpack') {
+    await page.getByRole('button', { name: 'Get quote' }).click()
+    const review = page.getByRole('dialog', { name: 'Review SOL top-up' })
+    await expect(review).toContainText('10.10 USDC')
+    await expect(review).toContainText('0.0051022 SOL')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect(review.evaluate(node => node.scrollWidth <= node.clientWidth)).resolves.toBe(true)
+    await review.screenshot({ path: testInfo.outputPath('reserve-quote.png') })
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await review.getByText('Approve swap').click()
+    await expect(page.getByText(/Top-up confirmed/)).toBeVisible()
+  }
+  await page.getByRole('button', { name: 'Approve action' }).click()
   await expect(page.getByText('Confirmed transaction:')).toBeVisible()
   await expect(page.getByText('Your Membership Overview')).toBeVisible()
 
   await page.getByLabel('Amount (USDC)').fill('1.234567')
   await page.getByRole('button', { name: 'Deposit USDC', exact: true }).click()
+  await page.getByRole('button', { name: 'Approve action' }).click()
   await expect(page.getByText('Confirmed transaction:')).toBeVisible()
   expect(transactions.size).toBe(2)
   const pause = page.getByTestId('toggle-pause-btn')
   await pause.click()
+  await page.getByRole('button', { name: 'Approve action' }).click()
   await expect(pause).toContainText('Resume Rollover Participation')
   expect(transactions.size).toBe(3)
-  expect(prompts).toBe(3)
+  expect(prompts).toBe(extension === 'Backpack' ? 4 : 3)
   expect(await readSecret()).toBeNull()
   await page.getByTestId('subnav-audit').click()
   await expect(page.getByTestId('deposit-event')).toHaveCount(2)

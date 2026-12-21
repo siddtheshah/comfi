@@ -294,6 +294,9 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
       case 'getTokenAccountBalance': result = { context: { slot: 1 }, value: { amount: '100000000', decimals: 6, uiAmount: 100 } }; break
       case 'getSlot': result = 1; break
       case 'getBlockTime': result = 1_790_000_000; break
+      case 'getFeeForMessage': result = { context: { slot: 1 }, value: 5000 }; break
+      case 'getBalance': result = { context: { slot: 1 }, value: 1000000000 }; break
+      case 'getMinimumBalanceForRentExemption': result = (128 + params[0]) * 6960; break
       case 'getLatestBlockhash': result = { context: { slot: 1 }, value: { blockhash: creator, lastValidBlockHeight: 1000 } }; break
       case 'getBlockHeight': result = 1; break
       case 'getSignatureStatuses': result = { context: { slot: 1 }, value: [{ slot: 1, confirmations: 1, err: null, confirmationStatus: 'confirmed' }] }; break
@@ -368,6 +371,7 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
     await recipient.close()
   }
 
+  await page.getByRole('button', { name: 'Approve action' }).click()
   await expect(tracking.getByText('Proposal queued')).toBeVisible({ timeout: 25_000 })
   await expect(tracking.getByTestId('execute-admit-btn')).toHaveCount(0)
   expect(broadcasts).toEqual(['create'])
@@ -376,6 +380,7 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
   await expect(page.getByText('An admission proposal was approved.')).toBeVisible()
   await page.screenshot({ path: '/tmp/comfi-invite-tracking.png' })
   await tracking.getByTestId('execute-admit-btn').click()
+  await page.getByRole('button', { name: 'Approve action' }).click()
   await expect(tracking.getByText('Admitted', { exact: true })).toBeVisible({ timeout: 15_000 })
   await expect(page.getByText('An invitee’s admission was confirmed on Solana.')).toBeVisible()
   expect(admitted).toBe(true)
@@ -488,6 +493,9 @@ test('provider deploys and publishes an AutomationDeployer and pool tab proposes
       case 'getTokenAccountBalance': result = { context, value: { amount: '100000000', decimals: 6, uiAmount: 100 } }; break
       case 'getSlot': result = 1; break
       case 'getBlockTime': result = 1_790_000_000; break
+      case 'getFeeForMessage': result = { context: { slot: 1 }, value: 5000 }; break
+      case 'getBalance': result = { context: { slot: 1 }, value: 1000000000 }; break
+      case 'getMinimumBalanceForRentExemption': result = (128 + params[0]) * 6960; break
       case 'getLatestBlockhash': result = { context, value: { blockhash: creator, lastValidBlockHeight: 1000 } }; break
       case 'getSignatureStatuses': result = { context, value: [{ slot: 1, confirmations: 1, err: null, confirmationStatus: 'confirmed' }] }; break
       case 'getProgramAccounts': {
@@ -603,6 +611,7 @@ test('provider deploys and publishes an AutomationDeployer and pool tab proposes
   await expect(page.locator('.automation-deployer').getByText('Receipt reward', { exact: true })).toBeVisible()
   await expect(page.getByText(/Deploys per-pool charity receipt reward automation instances/)).toBeVisible()
   await page.getByRole('button', { name: 'Deploy & publish to catalog' }).click()
+  await page.getByRole('button', { name: 'Approve action' }).click()
   await expect(page.getByText(/Published automation deployer/)).toBeVisible()
   expect(publishingTransactions).toBe(1)
   expect(proposedInstallation).toBe('')
@@ -633,6 +642,7 @@ test('provider deploys and publishes an AutomationDeployer and pool tab proposes
   await expect(page.getByLabel('SOL lifetime cap (lamports)')).toHaveCount(0)
   await page.screenshot({ path: test.info().outputPath('automation-catalog.png'), fullPage: true })
   await page.getByRole('button', { name: 'Propose installation' }).click()
+  await page.getByRole('button', { name: 'Approve action' }).click()
   await expect(page.getByText(/Automation installation proposal submitted/)).toBeVisible()
   expect(proposedInstallation).not.toBe('')
   hideSpec = true

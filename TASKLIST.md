@@ -8,7 +8,7 @@ Follow [ADR 0008](programs/comfi/adrs/0008-wallet-funding-and-onboarding.md) for
 - [x] [Completed: Codex-External-Wallet] Support external Solana wallets throughout joining, contributing and signing member actions. Verify users can complete each flow without importing keys or creating a ComFi wallet.
 - [x] [Completed: Codex-Enrollment] Implement pool-sponsored enrollment with a separate fee and account creation payer. Enforce eligibility, slot limits and approved costs on-chain. Test a zero-SOL join, duplicate claims, exhausted capacity and missing member consent.
 - [x] [Completed: Codex-Retirement] Retire routine sponsored actions across the program, sponsor API, clients and testing console. Mark existing devnet contracts obsolete without migration or backwards compatibility, retain enrollment support and verify ordinary actions need no sponsor quote or pool reimbursement.
-- [ ] [Claimed: Codex-Reserve | Deadline: 2026-12-21T17:26:26Z] Estimate fees and account creation costs before signing. Offer optional, capped percentage-based USDC-to-SOL top-ups from personal funds. Show the full debit and minimum SOL received. Preserve the requested contribution.
+- [x] [Completed: Codex-Reserve] Estimate fees and account creation costs before signing. Offer optional, capped percentage-based USDC-to-SOL top-ups from personal funds. Show the full debit and minimum SOL received. Preserve the requested contribution.
 - [ ] Test sufficient SOL, low SOL, zero SOL with and without a gasless route, expired quotes, rejected signatures and retries after a confirmed swap. Verify no duplicate conversion or pool debit.
 
 ## Pool automations

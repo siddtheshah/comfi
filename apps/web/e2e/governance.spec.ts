@@ -29,6 +29,9 @@ async function setup(page: Page, signing = false) {
       case 'getTokenAccountBalance':result={context:{slot:1},value:{amount:'100000000',decimals:6,uiAmount:100}};break
       case 'getSlot':result=1;break
       case 'getBlockTime':result=1790000000;break
+      case 'getFeeForMessage': result = { context: { slot: 1 }, value: 5000 }; break
+      case 'getBalance': result = { context: { slot: 1 }, value: 1000000000 }; break
+      case 'getMinimumBalanceForRentExemption': result = (128 + params[0]) * 6960; break
       case 'getLatestBlockhash':result={context:{slot:1},value:{blockhash:creator,lastValidBlockHeight:1000}};break
       case 'getProgramAccounts': {
         const discriminator=params[1].filters[0].memcmp.bytes
@@ -65,6 +68,7 @@ test('governance displays chain lifecycle, voting breakdown and rejected signatu
  await expect(dialog).toContainText('3 cycles');await expect(dialog).toContainText('Funded members can vote for closure.')
  await page.screenshot({path:'/tmp/comfi-governance-verification/vote.png',fullPage:true})
  await dialog.getByRole('button',{name:'Vote YES',exact:true}).click()
+ await page.getByRole('button', { name: 'Approve action' }).click()
  await expect(dialog.getByRole('alert')).toHaveText('User rejected governance transaction.')
  await dialog.getByRole('button',{name:'Cancel',exact:true}).click()
  await page.getByRole('button',{name:'Create Proposal',exact:true}).click()
@@ -95,6 +99,7 @@ test('network change during approval prevents transaction broadcast',async({page
  let broadcasts=0
  await page.route('https://api.devnet.solana.com/',route=>{if(route.request().postDataJSON().method==='sendTransaction')broadcasts++;return route.fulfill({json:{jsonrpc:'2.0',id:route.request().postDataJSON().id,result:route.request().postDataJSON().method==='getProgramAccounts'?[]:'ok'}})})
  await page.getByRole('button',{name:'Vote',exact:true}).click();await page.getByRole('button',{name:'Vote YES',exact:true}).click()
+ await page.getByRole('button', { name: 'Approve action' }).click()
  await page.waitForFunction(()=>typeof (window as any).releaseSignature==='function')
  await page.evaluate(()=>{const select=document.querySelector('select[aria-label="Solana network"]') as HTMLSelectElement;select.value='devnet';select.dispatchEvent(new Event('change',{bubbles:true}))})
  await expect(page.getByTestId('localnet-wallet')).toContainText('api.devnet.solana.com')

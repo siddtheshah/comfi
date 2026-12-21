@@ -1,0 +1,12 @@
+.reserve-review { width: min(450px, 94vw); max-height: 92dvh; color: #1e2923; font-size: 13px; overflow-wrap: anywhere }
+.reserve-review::backdrop { background: rgba(18,28,23,.68) }
+.reserve-review h2 { margin: 4px 0 16px }
+.reserve-review p { margin: 10px 0 4px; line-height: 1.5 }
+.reserve-review code { color: #47594a; font-size: 12px }
+.reserve-review dl { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin: 18px 0; font-variant-numeric: tabular-nums }
+.reserve-review dd { margin: 0; text-align: right; font-weight: 600 }
+.reserve-review dl :nth-last-child(-n+2) { font-weight: bold; padding-top: 8px; border-top: 1px solid #dce0d9 }
+.reserve-review .form-note { font-size: 13px; color: #344039; margin-bottom: 16px }
+.reserve-review .two-fields { grid-template-columns: repeat(2,minmax(0,1fr)) }
+.reserve-review input { min-width: 0 }
+@media(max-width: 480px) { .reserve-review { padding: 18px } }

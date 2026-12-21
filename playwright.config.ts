@@ -13,6 +13,7 @@ export default defineConfig({
     url: 'http://127.0.0.1:4173',
     reuseExistingServer: true,
     env: {
+      VITE_RESERVE_QUOTE_URL: '/test-reserve',
       VITE_WALLET_MODE: 'mock',
       VITE_SOLANA_RPC: 'http://127.0.0.1:8899',
       VITE_PROGRAM_ID: '3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP',
