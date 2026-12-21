@@ -24,7 +24,7 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
   const globalData = writer('GlobalConfig')
   globalData.key(creator)
   globalData.key(mint.toBase58())
-  globalData.zeros(74)
+  globalData.zeros(42)
   const mintData = Buffer.alloc(82)
   mintData[44] = 6
   mintData[45] = 1

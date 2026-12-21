@@ -253,7 +253,7 @@ export async function fetchDeploymentUsdcMint(connection: Connection, programId:
   const [global] = PublicKey.findProgramAddressSync([new TextEncoder().encode('global')], program)
   const config = await connection.getAccountInfo(global, 'confirmed')
   if (!config) throw new Error('ComFi USDC is not configured on the selected network.')
-  if (!config.owner.equals(program) || config.data.length !== 146 ||
+  if (!config.owner.equals(program) || config.data.length !== 114 ||
     !GLOBAL_CONFIG_DISCRIMINATOR.every((byte, i) => config.data[i] === byte)) {
     throw new Error('Invalid ComFi global configuration for USDC.')
   }

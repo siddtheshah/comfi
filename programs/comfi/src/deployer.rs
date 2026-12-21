@@ -11,14 +11,13 @@ pub struct GlobalConfig {
     pub administrator: Pubkey,
     pub usdc_mint: Pubkey,
     pub treasury_usdc: Pubkey,
-    pub quote_authority: Pubkey,
     pub paused_new_pools: bool,
     pub next_pool_id: u64,
     pub bump: u8,
 }
 
 impl GlobalConfig {
-    pub const SPACE: usize = 8 + 32 * 4 + 1 + 8 + 1;
+    pub const SPACE: usize = 8 + 32 * 3 + 1 + 8 + 1;
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
@@ -32,8 +31,6 @@ pub struct CreatePoolArgs {
     pub voting_period_seconds: i64,
     pub timelock_seconds: i64,
     pub cycle_duration_seconds: i64,
-    pub action_allowance_per_cycle: u64,
-    pub max_sponsored_action_charge: u64,
     pub creator_alias_hash: [u8; 32],
     pub creator_encryption_public_key: [u8; 32],
     pub testing_enabled: bool,
@@ -210,7 +207,6 @@ pub mod deployer_handlers {
 
     pub fn initialize_global_config(
         ctx: Context<InitializeGlobalConfig>,
-        quote_authority: Pubkey,
     ) -> Result<()> {
         authenticate_program_upgrade_authority(
             &ctx.accounts.administrator.key(),
@@ -221,7 +217,6 @@ pub mod deployer_handlers {
         global.administrator = ctx.accounts.administrator.key();
         global.usdc_mint = ctx.accounts.usdc_mint.key();
         global.treasury_usdc = ctx.accounts.treasury_usdc.key();
-        global.quote_authority = quote_authority;
         global.paused_new_pools = false;
         global.next_pool_id = 0;
         global.bump = ctx.bumps.global;
@@ -231,11 +226,9 @@ pub mod deployer_handlers {
     pub fn update_global_config(
         ctx: Context<UpdateGlobalConfig>,
         new_treasury_usdc: Pubkey,
-        new_quote_authority: Pubkey,
     ) -> Result<()> {
         let global = &mut ctx.accounts.global;
         global.treasury_usdc = new_treasury_usdc;
-        global.quote_authority = new_quote_authority;
         Ok(())
     }
 
@@ -283,8 +276,6 @@ pub mod deployer_handlers {
         pool.current_cycle = 0;
         pool.cycle_duration_seconds = args.cycle_duration_seconds;
         pool.cycle_started_at = Clock::get()?.unix_timestamp;
-        pool.action_allowance_per_cycle = args.action_allowance_per_cycle;
-        pool.max_sponsored_action_charge = args.max_sponsored_action_charge;
         pool.next_request_id = 0;
         pool.next_proposal_id = 0;
         pool.bump = ctx.bumps.pool;
@@ -369,8 +360,6 @@ pub mod deployer_handlers {
         member.alias_hash = args.creator_alias_hash;
         member.encryption_public_key = args.creator_encryption_public_key;
         member.alias_version = 1;
-        member.allowance_cycle = 0;
-        member.action_allowance_used = 0;
         member.bump = ctx.bumps.creator_member;
         member.surplus_cycle = 0;
         member.funded_cycle = if is_funded { 0 } else { 0 };
@@ -403,8 +392,6 @@ mod tests {
             voting_period_seconds: 604800,
             timelock_seconds: 86400,
             cycle_duration_seconds: 2592000,
-            action_allowance_per_cycle: 1000,
-            max_sponsored_action_charge: 50,
             creator_alias_hash: [0u8; 32],
             creator_encryption_public_key: [0u8; 32],
             testing_enabled: false,
@@ -419,9 +406,8 @@ mod tests {
 
     #[test]
     fn test_global_config_space_constant() {
-        // 8 discriminator + 4 * 32 (admin, usdc_mint, treasury, quote_auth) + 1 (paused) + 8 (next_pool_id) + 1 (bump)
-        assert_eq!(GlobalConfig::SPACE, 8 + 32 * 4 + 1 + 8 + 1);
-        assert_eq!(GlobalConfig::SPACE, 146);
+        assert_eq!(GlobalConfig::SPACE, 8 + 32 * 3 + 1 + 8 + 1);
+        assert_eq!(GlobalConfig::SPACE, 114);
     }
 
     #[test]
@@ -564,19 +550,15 @@ mod tests {
             administrator: Pubkey::new_unique(),
             usdc_mint: Pubkey::new_unique(),
             treasury_usdc: Pubkey::new_unique(),
-            quote_authority: Pubkey::new_unique(),
             paused_new_pools: false,
             next_pool_id: 0,
             bump: 254,
         };
 
-        // Update treasury and quote authority
+        // Update treasury
         let new_treasury = Pubkey::new_unique();
-        let new_quote_auth = Pubkey::new_unique();
         config.treasury_usdc = new_treasury;
-        config.quote_authority = new_quote_auth;
         assert_eq!(config.treasury_usdc, new_treasury);
-        assert_eq!(config.quote_authority, new_quote_auth);
 
         // Toggle pause
         config.paused_new_pools = true;

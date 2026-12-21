@@ -1,4 +1,5 @@
 {
+  "status": "obsolete",
   "cluster": "devnet",
   "rpcUrl": "https://api.devnet.solana.com",
   "deployedAt": "2026-12-02",

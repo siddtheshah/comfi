@@ -86,7 +86,6 @@ const administrator = await keypair('administrator');
 // This signer matches the development-only public key exposed by the mock wallet.
 // It never leaves .localnet and is never emitted to a browser bundle.
 const creator = await keypair('creator', Keypair.fromSeed(Uint8Array.from({ length: 32 }, () => 7)));
-const quoteAuthority = await keypair('quote-authority');
 await fund(administrator);
 
 const idl = JSON.parse(await readFile(resolve(root, 'target/idl/comfi.json'), 'utf8'));
@@ -106,7 +105,7 @@ if (!globalAccount) {
   const bpfLoaderUpgradeable = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
   const [programData] = PublicKey.findProgramAddressSync([programId.toBuffer()], bpfLoaderUpgradeable);
   await program.methods
-    .initializeGlobalConfig(quoteAuthority.publicKey)
+    .initializeGlobalConfig()
     .accounts({
       administrator: administrator.publicKey,
       usdcMint: mint,
@@ -176,8 +175,6 @@ if (!poolAccount) {
     votingPeriodSeconds: new BN(604800),
     timelockSeconds: new BN(86400),
     cycleDurationSeconds: new BN(parsedCycleDuration),
-    actionAllowancePerCycle: new BN(5n * oneUsdc),
-    maxSponsoredActionCharge: new BN(1n * oneUsdc),
     creatorAliasHash: Array(32).fill(0),
     creatorEncryptionPublicKey: Array(32).fill(0),
     testingEnabled: true,

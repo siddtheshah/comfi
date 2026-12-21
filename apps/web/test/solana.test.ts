@@ -31,32 +31,24 @@ for (const head of [false, true]) for (const cursor of [false, true]) for (const
   })
 }
 
-test('legacy layouts keep governance/accounting unavailable; malformed layouts reject', () => {
-  for (const length of [206, 235, 283, 289]) {
-    assert.equal(decodePoolAccountData(poolAddress, poolBytes().subarray(0, length)).metrics, null)
+test('rejects obsolete and malformed pool accounts', () => {
+  for (const length of [206, 235, 283, 289, 575, 632]) {
+    assert.throws(() => decodePoolAccountData(poolAddress, Buffer.concat([poolBytes()], length)), /Invalid pool account data length/)
   }
   assert.throws(() => decodePoolAccountData(poolAddress, new Uint8Array(205)), /Invalid pool account data length/)
-  assert.throws(() => decodePoolAccountData(poolAddress, poolBytes().subarray(0, 230)), /Unsupported or truncated/)
-  assert.throws(() => decodePoolAccountData(poolAddress, poolBytes().subarray(0, 300)), /Truncated pool metrics/)
+  assert.throws(() => decodePoolAccountData(poolAddress, poolBytes().subarray(0, 230)), /Invalid pool account data length/)
+  assert.throws(() => decodePoolAccountData(poolAddress, poolBytes().subarray(0, 300)), /Invalid pool account data length/)
   const bad = poolBytes(); bad[0] = 0
   assert.throws(() => decodePoolAccountData(poolAddress, bad), /Invalid Pool account discriminator/)
-  const enumBad = poolBytes(); enumBad[283] = 2
+  const enumBad = poolBytes(); enumBad[267] = 2
   assert.throws(() => decodePoolAccountData(poolAddress, enumBad), /Invalid pool execution mode/)
-  const optionBad = poolBytes(); optionBad[368] = 2
+  const optionBad = poolBytes(); optionBad[352] = 2
   assert.throws(() => decodePoolAccountData(poolAddress, optionBad), /Invalid pool boolean or option tag/)
   assert.throws(() => decodePoolAccountData('invalid', poolBytes()), /Non-base58 character/)
   const hugeId = poolBytes(); hugeId.writeBigUInt64LE(1n << 63n, 40)
   assert.throws(() => decodePoolAccountData(poolAddress, hugeId), /Pool ID exceeds safe integer range/)
-  const badCounts = poolBytes(); badCounts.writeUInt32LE(99, 315)
+  const badCounts = poolBytes(); badCounts.writeUInt32LE(99, 299)
   assert.throws(() => decodePoolAccountData(poolAddress, badCounts), /Invalid quorum/)
-  const legacy = Buffer.concat([poolBytes().subarray(0, 128), poolBytes().subarray(136, 214)])
-  const old = decodePoolAccountData(poolAddress, legacy)
-  assert.equal(old.voteThreshold, 2)
-  assert.equal(old.memberObligationAmountAtomic, 10_000_000n)
-  assert.equal(old.currentCycle, 9n)
-  assert.equal(old.metrics, null)
-  const padded = Buffer.alloc(575); poolBytes({ head: false, cursor: false }).copy(padded)
-  assert.equal(decodePoolAccountData(poolAddress, padded).metrics!.admissionMode, 'InviteVouched')
   const withPrev = decodePoolAccountData(poolAddress, poolBytes({ prev: true }))
   assert.equal(withPrev.metrics!.rolloverPrevMember, creator)
   assert.throws(() => toBase58(new Uint8Array()), /expected non-empty/)

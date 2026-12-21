@@ -5,7 +5,6 @@ import type {
   MemberInfo,
   PoolInfo,
   ProposalInfo,
-  SponsorQuoteResult,
   SystemStatus,
   WithdrawalRequestInfo,
 } from './types.js'
@@ -31,8 +30,6 @@ export function App() {
     enrollmentFee: 1,
     voteThreshold: 5001,
     cycleDurationSeconds: 2592000,
-    actionAllowancePerCycle: 5,
-    maxSponsoredActionCharge: 1,
     testingEnabled: true,
     spenderLimitDeadlineCycles: 1,
     withdrawalDeadlineCycles: 1,
@@ -98,11 +95,6 @@ export function App() {
     proposalAddress: '',
   })
 
-  const [quoteArgs, setQuoteArgs] = useState({
-    action: 'set_alias',
-    chargeAtomic: '900',
-  })
-  const [quoteResult, setQuoteResult] = useState<SponsorQuoteResult | null>(null)
 
   const addLog = useCallback((type: 'info' | 'success' | 'error', title: string, details?: any) => {
     const entry: DevLogEntry = {
@@ -254,10 +246,6 @@ export function App() {
                 <tr>
                   <td>Treasury</td>
                   <td className="mono">{status.global.treasuryUsdc || '—'}</td>
-                </tr>
-                <tr>
-                  <td>Quote Authority</td>
-                  <td className="mono">{status.global.quoteAuthority || '—'}</td>
                 </tr>
                 <tr>
                   <td>Next Pool ID</td>
@@ -419,15 +407,6 @@ export function App() {
                 type="number"
                 value={createPoolArgs.cycleDurationSeconds}
                 onChange={e => setCreatePoolArgs({ ...createPoolArgs, cycleDurationSeconds: parseInt(e.target.value) || 60 })}
-                style={{ width: '120px' }}
-              />
-            </div>
-            <div className="form-group">
-              <label>Action Allowance ($)</label>
-              <input
-                type="number"
-                value={createPoolArgs.actionAllowancePerCycle}
-                onChange={e => setCreatePoolArgs({ ...createPoolArgs, actionAllowancePerCycle: parseFloat(e.target.value) || 0 })}
                 style={{ width: '120px' }}
               />
             </div>
@@ -1053,7 +1032,6 @@ export function App() {
                   onChange={e => setProposalArgs({ ...proposalArgs, candidateWalletName: e.target.value })}
                 >
                   <option value="member2">Member 2</option>
-                  <option value="quote-authority">Quote Authority</option>
                   <option value="administrator">Administrator</option>
                 </select>
               </div>
@@ -1509,76 +1487,10 @@ export function App() {
         </div>
       </div>
 
-      {/* Section 7: Sponsor API */}
-      <div className="dashboard-grid">
-        <div className="panel" style={{ gridColumn: 'span 3' }}>
-          <div className="panel-header">
-            <h2>8. Sponsor API Service Quote Verification (@comfi/sponsor-api)</h2>
-            <span className="badge blue">SERVICE INTEGRATION</span>
-          </div>
-          <div className="form-row">
-            <div className="form-group">
-              <label>Action</label>
-              <select
-                value={quoteArgs.action}
-                onChange={e => setQuoteArgs({ ...quoteArgs, action: e.target.value })}
-              >
-                <option value="set_alias">set_alias</option>
-              </select>
-            </div>
-            <div className="form-group">
-              <label>Charge Atomic</label>
-              <input
-                type="text"
-                value={quoteArgs.chargeAtomic}
-                onChange={e => setQuoteArgs({ ...quoteArgs, chargeAtomic: e.target.value })}
-                style={{ width: '120px' }}
-              />
-            </div>
-            <button
-              className="btn primary small"
-              disabled={loading || !selectedPoolAddress || poolMembers.length === 0}
-              style={{ marginTop: '16px' }}
-              onClick={async () => {
-                if (!poolMembers[0]) return
-                const res = await runAction(
-                  'sponsor_quote',
-                  {
-                    poolAddress: selectedPoolAddress,
-                    memberAddress: poolMembers[0].address,
-                    action: quoteArgs.action,
-                    chargeAtomic: quoteArgs.chargeAtomic,
-                  },
-                  'Issue & Verify Sponsor Action Quote'
-                )
-                setQuoteResult(res)
-              }}
-            >
-              Issue & Verify Quote
-            </button>
-          </div>
-
-          {quoteResult && (
-            <div style={{ marginTop: '10px', background: 'var(--surface-alt)', padding: '10px', borderRadius: '4px' }}>
-              <div style={{ display: 'flex', gap: '16px', alignItems: 'center', marginBottom: '6px' }}>
-                <strong>Quote ID:</strong> <span className="mono">{quoteResult.quoteId}</span>
-                <strong>Charge:</strong> <span>{quoteResult.chargeUsdc}</span>
-                <strong>Expires:</strong> <span>{quoteResult.expiresAt}</span>
-                <strong>Verified:</strong>{' '}
-                {quoteResult.verified ? <span className="badge green">SIGNATURE VALID</span> : <span className="badge red">INVALID</span>}
-              </div>
-              <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                <strong>Signature:</strong> <span className="mono">{quoteResult.signature}</span>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
       {/* Bottom Section: Dev Action & Transaction Log */}
       <div className="log-panel">
         <div className="log-controls">
-          <h2>9. Dev Execution & Transaction Log</h2>
+          <h2>8. Dev Execution & Transaction Log</h2>
           <button className="btn small" onClick={() => setLogs([])}>
             Clear Logs
           </button>

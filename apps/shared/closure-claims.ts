@@ -1,8 +1,8 @@
 import { Buffer } from 'buffer'
 import { PublicKey, Transaction, TransactionInstruction, type Connection } from '@solana/web3.js'
 
-// Pool's fixed closure tally extension follows the maximum legacy Pool size.
-const TALLY_OFFSET = 575
+// Pool's fixed closure tally extension follows the maximum serialized Pool size.
+const TALLY_OFFSET = 559
 const TALLY_SIZE = 57
 const TALLY_DISCRIMINATOR = Buffer.from([103, 240, 219, 167, 221, 24, 183, 153])
 const CHUNK_SIZE = 20
@@ -19,8 +19,8 @@ export async function prepareClosureClaims(
   for (let start = 0; start <= members.size; start += CHUNK_SIZE) {
     const info = await connection.getAccountInfo(pool, 'confirmed')
     if (!info?.owner.equals(programId)) throw new Error('Pool account missing or owned by another program')
-    if (info.data.length < TALLY_OFFSET + TALLY_SIZE) {
-      throw new Error('The program upgrade authority must migrate this pool before closure refunds can be claimed')
+    if (info.data.length !== TALLY_OFFSET + TALLY_SIZE) {
+      throw new Error('Unsupported pool account size')
     }
     const phase = info.data[TALLY_OFFSET]
     if (phase === 2) return

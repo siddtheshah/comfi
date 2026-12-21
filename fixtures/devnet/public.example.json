@@ -8,7 +8,6 @@
   "testMint": null,
   "treasuryAuthority": null,
   "treasuryTokenAccount": null,
-  "quoteAuthority": null,
   "members": [],
   "transactions": {}
 }

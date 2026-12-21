@@ -25,10 +25,12 @@ This monorepo is organized into the following packages and services:
 | :--- | :--- | :--- |
 | **`@comfi/web`** | [`apps/web`](./apps/web) | Member web application (React, Vite, TypeScript) for pool exploration, multi-wallet connections, governance voting, and treasury management. |
 | **`@comfi/testing`** | [`apps/testing`](./apps/testing) | Developer test console and governance action simulator for localnet fixtures. |
-| **`@comfi/sponsor-api`** | [`services/sponsor-api`](./services/sponsor-api) | Ed25519 quotes and transaction construction for sponsored aliases. Enrollment quotes are off-chain only. |
+| **`@comfi/sponsor-api`** | [`services/sponsor-api`](./services/sponsor-api) | Off-chain enrollment and capacity quotes. Member actions are wallet-funded. |
 | **`comfi`** | [`programs/comfi`](./programs/comfi) | Anchor smart contract guarding USDC vaults, member accounts, cycles, and governance proposals. |
 
 ---
+
+The [existing devnet contracts](fixtures/devnet/README.md) are obsolete. Use a fresh localnet deployment for ADR 0008.
 
 ## Installation & Setup
 

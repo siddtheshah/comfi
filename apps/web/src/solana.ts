@@ -46,8 +46,6 @@ export type OnChainPool = {
   currentCycle: bigint
   cycleDurationSeconds: bigint
   cycleStartedAt: bigint
-  actionAllowancePerCycle: bigint
-  maxSponsoredActionCharge: bigint
   nextRequestId: bigint
   nextProposalId: bigint
   testingEnabled: boolean
@@ -69,7 +67,7 @@ export type OnChainPool = {
   pendingConfigModificationExecutionMode: ExecutionMode
   balanceUsdc: string
   vaultBalanceAtomic: bigint
-  metrics: PoolMetrics | null
+  metrics: PoolMetrics
 }
 
 export type PoolMetrics = {
@@ -122,10 +120,9 @@ function base64ToUint8Array(base64: string): Uint8Array {
 }
 
 // Borsh options are variable length: fields after linked-list pointers cannot use fixed offsets.
-function decodeMetrics(bytes: Uint8Array): PoolMetrics | null {
-  if ([206, 235, 283, 289].includes(bytes.length)) return null
+function decodeMetrics(bytes: Uint8Array): PoolMetrics {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  let offset = 289
+  let offset = 273
   const take = (size: number) => {
     if (offset + size > bytes.length) throw new Error(`Truncated pool metrics at byte ${offset}`)
     const start = offset
@@ -159,13 +156,12 @@ function decodeMetrics(bytes: Uint8Array): PoolMetrics | null {
 }
 
 export function decodePoolAccountData(address: string, dataBytes: Uint8Array): Omit<OnChainPool, 'balanceUsdc' | 'vaultBalanceAtomic'> {
-  if (dataBytes.length < 206) {
-    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected at least 206 bytes)`)
+  if (dataBytes.length !== 616) {
+    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 616 bytes)`)
   }
 
   new PublicKey(address)
   if (toBase58(dataBytes.subarray(0, 8)) !== POOL_DISCRIMINATOR_BS58) throw new Error('Invalid Pool account discriminator')
-  if (dataBytes.length < 289 && ![206, 235, 283].includes(dataBytes.length)) throw new Error('Unsupported or truncated pool account layout')
 
   const view = new DataView(dataBytes.buffer, dataBytes.byteOffset, dataBytes.byteLength)
 
@@ -177,45 +173,39 @@ export function decodePoolAccountData(address: string, dataBytes: Uint8Array): O
   const memberCount = view.getUint32(116, true)
   const minimumDepositAtomic = view.getBigUint64(120, true)
 
-  // Backward-compatible decode if an older 206-byte pool exists
-  const isNewLayout = dataBytes.length >= 235
-  const isDeadlineCyclesLayout = dataBytes.length >= 283
-  const isExecutionModeLayout = dataBytes.length >= 289
   const parseModeByte = (byte: number): ExecutionMode => {
     if (byte > 1) throw new Error('Invalid pool execution mode')
     return byte === 1 ? 'threshold_met' : 'on_deadline'
   }
-  const spenderLimitExecutionMode = isExecutionModeLayout ? parseModeByte(view.getUint8(283)) : 'on_deadline'
-  const withdrawalExecutionMode = isExecutionModeLayout ? parseModeByte(view.getUint8(284)) : 'on_deadline'
-  const configModificationExecutionMode = isExecutionModeLayout ? parseModeByte(view.getUint8(285)) : 'on_deadline'
-  const pendingSpenderLimitExecutionMode = isExecutionModeLayout ? parseModeByte(view.getUint8(286)) : spenderLimitExecutionMode
-  const pendingWithdrawalExecutionMode = isExecutionModeLayout ? parseModeByte(view.getUint8(287)) : withdrawalExecutionMode
-  const pendingConfigModificationExecutionMode = isExecutionModeLayout ? parseModeByte(view.getUint8(288)) : configModificationExecutionMode
-  const memberObligationAmountAtomic = isNewLayout ? view.getBigUint64(128, true) : minimumDepositAtomic
-  const voteThreshold = isNewLayout ? view.getUint32(136, true) : view.getUint32(128, true)
-  const votingPeriodSeconds = isNewLayout ? view.getBigInt64(140, true) : view.getBigInt64(132, true)
-  const timelockSeconds = isNewLayout ? view.getBigInt64(148, true) : view.getBigInt64(140, true)
-  const currentCycle = isNewLayout ? view.getBigUint64(156, true) : view.getBigUint64(148, true)
-  const cycleDurationSeconds = isNewLayout ? view.getBigInt64(164, true) : view.getBigInt64(156, true)
-  const cycleStartedAt = isNewLayout ? view.getBigInt64(172, true) : view.getBigInt64(164, true)
-  const actionAllowancePerCycle = isNewLayout ? view.getBigUint64(180, true) : view.getBigUint64(172, true)
-  const maxSponsoredActionCharge = isNewLayout ? view.getBigUint64(188, true) : view.getBigUint64(180, true)
-  const nextRequestId = isNewLayout ? view.getBigUint64(196, true) : view.getBigUint64(188, true)
-  const nextProposalId = isNewLayout ? view.getBigUint64(204, true) : view.getBigUint64(196, true)
-  const testingEnabled = isNewLayout ? view.getUint8(213) === 1 : (dataBytes.length >= 206 ? view.getUint8(205) === 1 : false)
-  const hasPendingConfig = isNewLayout ? view.getUint8(214) === 1 : false
-  const pendingVoteThreshold = isNewLayout ? view.getUint32(215, true) : voteThreshold
-  const pendingCycleDurationSeconds = isNewLayout ? view.getBigInt64(219, true) : cycleDurationSeconds
-  const pendingMemberObligationAmountAtomic = isNewLayout ? view.getBigUint64(227, true) : memberObligationAmountAtomic
-  const spenderLimitDeadlineCycles = isDeadlineCyclesLayout ? view.getBigUint64(235, true) : 1n
-  const withdrawalDeadlineCycles = isDeadlineCyclesLayout ? view.getBigUint64(243, true) : 1n
-  const configModificationDeadlineCycles = isDeadlineCyclesLayout ? view.getBigUint64(251, true) : 1n
-  const pendingSpenderLimitDeadlineCycles = isDeadlineCyclesLayout ? view.getBigUint64(259, true) : spenderLimitDeadlineCycles
-  const pendingWithdrawalDeadlineCycles = isDeadlineCyclesLayout ? view.getBigUint64(267, true) : withdrawalDeadlineCycles
-  const pendingConfigModificationDeadlineCycles = isDeadlineCyclesLayout ? view.getBigUint64(275, true) : configModificationDeadlineCycles
+  const spenderLimitExecutionMode = parseModeByte(view.getUint8(267))
+  const withdrawalExecutionMode = parseModeByte(view.getUint8(268))
+  const configModificationExecutionMode = parseModeByte(view.getUint8(269))
+  const pendingSpenderLimitExecutionMode = parseModeByte(view.getUint8(270))
+  const pendingWithdrawalExecutionMode = parseModeByte(view.getUint8(271))
+  const pendingConfigModificationExecutionMode = parseModeByte(view.getUint8(272))
+  const memberObligationAmountAtomic = view.getBigUint64(128, true)
+  const voteThreshold = view.getUint32(136, true)
+  const votingPeriodSeconds = view.getBigInt64(140, true)
+  const timelockSeconds = view.getBigInt64(148, true)
+  const currentCycle = view.getBigUint64(156, true)
+  const cycleDurationSeconds = view.getBigInt64(164, true)
+  const cycleStartedAt = view.getBigInt64(172, true)
+  const nextRequestId = view.getBigUint64(180, true)
+  const nextProposalId = view.getBigUint64(188, true)
+  const testingEnabled = view.getUint8(197) === 1
+  const hasPendingConfig = view.getUint8(198) === 1
+  const pendingVoteThreshold = view.getUint32(199, true)
+  const pendingCycleDurationSeconds = view.getBigInt64(203, true)
+  const pendingMemberObligationAmountAtomic = view.getBigUint64(211, true)
+  const spenderLimitDeadlineCycles = view.getBigUint64(219, true)
+  const withdrawalDeadlineCycles = view.getBigUint64(227, true)
+  const configModificationDeadlineCycles = view.getBigUint64(235, true)
+  const pendingSpenderLimitDeadlineCycles = view.getBigUint64(243, true)
+  const pendingWithdrawalDeadlineCycles = view.getBigUint64(251, true)
+  const pendingConfigModificationDeadlineCycles = view.getBigUint64(259, true)
 
   const metrics = decodeMetrics(dataBytes)
-  if (metrics) quorumHealth(metrics, memberCount)
+  quorumHealth(metrics, memberCount)
   if (idBig > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Pool ID exceeds safe integer range')
   return {
     metrics,
@@ -233,8 +223,6 @@ export function decodePoolAccountData(address: string, dataBytes: Uint8Array): O
     currentCycle,
     cycleDurationSeconds,
     cycleStartedAt,
-    actionAllowancePerCycle,
-    maxSponsoredActionCharge,
     nextRequestId,
     nextProposalId,
     testingEnabled,
@@ -397,7 +385,7 @@ export function onChainPoolToPoolItem(pool: OnChainPool, currentWalletPubkey?: s
     accent,
     name: `Community Pool #${pool.id}`,
     role: 'Membership not loaded',
-    status: `${pool.metrics?.isClosing ? 'Closing' : pool.metrics?.isLocked ? 'Locked' : pool.metrics ? 'Active' : 'Status unavailable'} · Cycle ${pool.currentCycle.toString()}`,
+    status: `${pool.metrics?.isClosing ? 'Closing' : pool.metrics?.isLocked ? 'Locked' : 'Active'} · Cycle ${pool.currentCycle.toString()}`,
     balance: pool.balanceUsdc,
     funds: `${pool.memberCount} of ${pool.memberCap}`,
     nextDate: pool.metrics?.isClosing ? 'Pool closing' : new Date(Number(pool.cycleStartedAt + pool.cycleDurationSeconds) * 1000).toLocaleString(),

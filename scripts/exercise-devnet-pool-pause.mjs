@@ -6,6 +6,7 @@ import { Connection, Keypair, PublicKey } from '@solana/web3.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const fixture = JSON.parse(await readFile(resolve(root, 'fixtures/devnet/public.json'), 'utf8'));
+if (fixture.status === 'obsolete') throw new Error('Obsolete devnet contracts. Use a fresh deployment and fixture manifest.')
 const poolFixture = fixture.pools?.[0];
 if (!poolFixture) throw new Error('No test pool is recorded in fixtures/devnet/public.json.');
 const creator = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(await readFile(resolve(root, 'fixtures/devnet/runtime/pool-creator.keypair.json'), 'utf8'))));

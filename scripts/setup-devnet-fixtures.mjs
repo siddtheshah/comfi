@@ -27,7 +27,6 @@ function argumentValue(name) {
 }
 
 const deployerPath = argumentValue('deployer');
-const quoteAuthorityPath = argumentValue('quote-authority') ?? resolve(runtimeDirectory, 'quote-authority.keypair.json');
 if (!deployerPath) throw new Error('Pass the funded Devnet deployer with --deployer=/absolute/path/to/keypair.json');
 
 async function loadKeypair(path) {
@@ -61,7 +60,6 @@ async function readJson(path, fallback) {
 }
 
 const deployer = await loadKeypair(deployerPath);
-const quoteAuthority = await loadOrCreateKeypair(quoteAuthorityPath);
 const connection = new Connection(rpcUrl, 'confirmed');
 const balance = await connection.getBalance(deployer.publicKey, 'confirmed');
 if (balance === 0) throw new Error(`Deployer ${deployer.publicKey.toBase58()} has no Devnet SOL.`);
@@ -69,7 +67,11 @@ if (balance === 0) throw new Error(`Deployer ${deployer.publicKey.toBase58()} ha
 const provider = new anchor.AnchorProvider(connection, new anchor.Wallet(deployer), { commitment: 'confirmed' });
 const program = new anchor.Program(idl, provider);
 const [globalConfig] = PublicKey.findProgramAddressSync([Buffer.from('global')], programId);
-const existingGlobal = await program.account.globalConfig.fetchNullable(globalConfig);
+const globalInfo = await connection.getAccountInfo(globalConfig);
+if (globalInfo && (!globalInfo.owner.equals(programId) || globalInfo.data.length !== 114)) {
+  throw new Error('Unsupported devnet GlobalConfig. Use a fresh deployment.');
+}
+const existingGlobal = globalInfo && program.coder.accounts.decode('globalConfig', globalInfo.data);
 
 let testMint;
 let treasuryTokenAccount;
@@ -82,9 +84,6 @@ if (existingGlobal) {
   if (!existingGlobal.administrator.equals(deployer.publicKey)) {
     throw new Error(`GlobalConfig is already administered by ${existingGlobal.administrator.toBase58()}, not this deployer.`);
   }
-  if (!existingGlobal.quoteAuthority.equals(quoteAuthority.publicKey)) {
-    throw new Error(`GlobalConfig already uses quote authority ${existingGlobal.quoteAuthority.toBase58()}; refusing to replace it.`);
-  }
 } else {
   testMint = await createMint(connection, deployer, deployer.publicKey, null, decimals);
   createMintSignature = await latestSignature(connection, testMint);
@@ -92,7 +91,7 @@ if (existingGlobal) {
   treasuryTokenAccount = treasury.address;
   createTreasuryTokenAccountSignature = await latestSignature(connection, treasuryTokenAccount);
   initializeGlobalConfig = await program.methods
-    .initializeGlobalConfig(quoteAuthority.publicKey)
+    .initializeGlobalConfig()
     .accounts({
       administrator: deployer.publicKey,
       usdcMint: testMint,
@@ -117,7 +116,6 @@ const manifest = {
   testMint: testMint.toBase58(),
   treasuryAuthority: deployer.publicKey.toBase58(),
   treasuryTokenAccount: treasuryTokenAccount.toBase58(),
-  quoteAuthority: quoteAuthority.publicKey.toBase58(),
   members: [],
   transactions: {
     createMint: createMintSignature ?? previousManifest.transactions?.createMint ?? null,

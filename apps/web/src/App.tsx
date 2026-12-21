@@ -511,7 +511,7 @@ function Overview({
         <div>
           <small>Pool health</small>
           <strong>{pools.filter(p => p.chain.metrics?.isLocked).length} locked pools</strong>
-          <em>{pools.filter(p => p.chain.metrics?.isClosing).length} closing · {pools.filter(p => !p.chain.metrics).length} unavailable</em>
+          <em>{pools.filter(p => p.chain.metrics?.isClosing).length} closing</em>
         </div>
       </article>
       <article>
@@ -663,7 +663,6 @@ function Pool({
 
 function PoolHealth({ pool }: { pool: PoolItem }) {
   const { metrics, memberCount } = pool.chain
-  if (!metrics) return <p role="status">This pool uses a legacy account layout. Pool health is unavailable.</p>
   const health = quorumHealth(metrics, memberCount)
 
   return <section className="pool-metrics" aria-labelledby="pool-health-heading">

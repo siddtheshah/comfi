@@ -305,7 +305,7 @@ test('fetchDeploymentUsdcMint verifies the selected program config and mint acco
   const program = Keypair.generate().publicKey
   const mint = new PublicKey(usdcMint)
   const [global] = PublicKey.findProgramAddressSync([Buffer.from('global')], program)
-  const configData = Buffer.alloc(146)
+  const configData = Buffer.alloc(114)
   Buffer.from('95089ccaa0fcb0d9', 'hex').copy(configData)
   mint.toBuffer().copy(configData, 40)
   const mintData = Buffer.alloc(82)

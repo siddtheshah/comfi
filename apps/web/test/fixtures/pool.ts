@@ -17,7 +17,7 @@ export function poolBytes({ head = true, cursor = false, prev = false, pending =
   key(creator); u64(0n); key(creator); key(poolAddress)
   u32(24); u32(4); u64(10_000_000n); u64(25_000_000n); u32(2)
   u64(604800n); u64(86400n); u64(9n); u64(2592000n); u64(1790051252n)
-  u64(10n); u64(1000n); u64(7n); u64(5n)
+  u64(7n); u64(5n)
   byte(255); byte(1); byte(+pending); u32(3); u64(30n); u64(30_000_000n)
   for (const n of [1n, 2n, 3n, 4n, 5n, 6n]) u64(n)
   for (const n of [0, 1, 0, 1, 0, 1]) byte(n)
@@ -30,5 +30,5 @@ export function poolBytes({ head = true, cursor = false, prev = false, pending =
   u64(2n); u64(1n); u32(1)
   byte(+pending); if (pending) byte(1)
   optionU64(pending, 3n); optionU64(pending, 2n)
-  return Buffer.concat(parts)
+  return Buffer.concat(parts, 616)
 }

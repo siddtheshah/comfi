@@ -255,9 +255,8 @@ export function prepareActionLink(appUrl: string, input: PrepareActionLinkInput)
 }
 
 function decodePoolMetrics(bytes: Uint8Array): DecodedPoolMetrics | null {
-  if ([206, 235, 283, 289].includes(bytes.length)) return null
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  let offset = 289
+  let offset = 273
   const take = (size: number) => {
     if (offset + size > bytes.length) throw new Error(`Truncated pool metrics at byte ${offset}`)
     const start = offset
@@ -340,8 +339,8 @@ export function decodePoolSummary(
   vaultBalanceAtomic: bigint,
   nowSeconds = Math.floor(Date.now() / 1000)
 ): DecodedPoolSummary {
-  if (dataBytes.length < 206) {
-    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected at least 206).`)
+  if (dataBytes.length !== 616) {
+    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 616).`)
   }
   assertValidPublicKey(address, 'poolAddress')
   if (toBase58(dataBytes.subarray(0, 8)) !== POOL_DISCRIMINATOR_BS58) {
@@ -355,12 +354,11 @@ export function decodePoolSummary(
   const memberCap = view.getUint32(112, true)
   const memberCount = view.getUint32(116, true)
   const minimumDepositAtomic = view.getBigUint64(120, true)
-  const isNewLayout = dataBytes.length >= 235
-  const memberObligationAtomic = isNewLayout ? view.getBigUint64(128, true) : minimumDepositAtomic
-  const voteThresholdBps = isNewLayout ? view.getUint32(136, true) : view.getUint32(128, true)
-  const currentCycle = isNewLayout ? view.getBigUint64(156, true) : view.getBigUint64(148, true)
-  const cycleDurationSeconds = isNewLayout ? view.getBigInt64(164, true) : view.getBigInt64(156, true)
-  const cycleStartedAt = isNewLayout ? view.getBigInt64(172, true) : view.getBigInt64(164, true)
+  const memberObligationAtomic = view.getBigUint64(128, true)
+  const voteThresholdBps = view.getUint32(136, true)
+  const currentCycle = view.getBigUint64(156, true)
+  const cycleDurationSeconds = view.getBigInt64(164, true)
+  const cycleStartedAt = view.getBigInt64(172, true)
   const metrics = decodePoolMetrics(dataBytes)
 
   let quorumHealth: { participationBps: number; satisfied: boolean } | null = null
@@ -549,13 +547,14 @@ export function decodeProposal(address: string, bytes: Uint8Array): DecodedPropo
 
 export function decodeMember(address: string, bytes: Uint8Array): DecodedMember {
   assertValidPublicKey(address, 'memberAddress')
+  if (bytes.length !== 317) throw new Error('Truncated or unsupported Member account')
   const r = new AccountReader(bytes, 'Member')
   const pool = r.key()
   const wallet = r.key()
   const role = r.enum(['Member', 'Spender', 'Admin'] as const)
   const isFunded = r.bool()
   const depositedTotal = r.u64()
-  r.take(32 + 32 + 4 + 8 + 8 + 1)
+  r.take(32 + 32 + 4 + 1)
   const surplusAmount = r.u64()
   const totalWithdrawn = r.u64()
   const closureClaimed = r.bool()

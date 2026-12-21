@@ -141,13 +141,6 @@ test('executeAction escalates on missing required poolAddress parameter for pool
 
   await assert.rejects(
     async () => {
-      await executeAction('test_reset_member_allowance', {})
-    },
-    { message: /Missing poolAddress/ }
-  )
-
-  await assert.rejects(
-    async () => {
       await executeAction('execute_configuration_modification', {})
     },
     { message: /Missing proposalAddress/ }
@@ -254,16 +247,9 @@ test('executeAction escalates on invalid wallet names', async () => {
   )
 })
 
-test('sponsor quote action issues and verifies canonical HMAC quote', async () => {
-  const result = await executeAction('sponsor_quote', {
-    poolAddress: '11111111111111111111111111111111',
-    memberAddress: 'SysvarRent111111111111111111111111111111111',
-    action: 'set_alias',
-    chargeAtomic: '900',
-  })
-  assert.equal(result.verified, true)
-  assert.equal(result.action, 'set_alias')
-  assert.ok(result.signature)
+test('retired sponsorship actions are unavailable', async () => {
+  await assert.rejects(executeAction('test_reset_member_allowance', {}), /Unknown action/)
+  await assert.rejects(executeAction('sponsor_quote', {}), /Unknown action/)
 })
 
 test('parseExecutionMode correctly converts Rust enum representations to ExecutionMode string', () => {

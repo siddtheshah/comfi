@@ -104,7 +104,7 @@ const creator = payer.publicKey;
 const treasury = await getOrCreateAssociatedTokenAccount(connection, payer, mint, Keypair.generate().publicKey);
 const source = await getOrCreateAssociatedTokenAccount(connection, payer, mint, creator);
 await mintTo(connection, payer, mint, source.address, payer, 100_000_000n);
-await comfi.methods.initializeGlobalConfig(creator).accounts({
+await comfi.methods.initializeGlobalConfig().accounts({
   administrator: creator, global, usdcMint: mint, treasuryUsdc: treasury.address,
   programData: pda(loader, comfi.programId.toBuffer()),
 }).rpc();
@@ -117,7 +117,6 @@ async function createPool(id) {
     memberCap: 3, minimumDeposit: number(1_000_000), memberObligationAmount: number(10_000_000),
     initialDeposit: number(10_000_000), enrollmentFee: number(1_000_000),
     voteThreshold: 5001, votingPeriodSeconds: number(3600), timelockSeconds: number(0), cycleDurationSeconds: number(3600),
-    actionAllowancePerCycle: number(5_000_000), maxSponsoredActionCharge: number(1_000_000),
     creatorAliasHash: Array(32).fill(0), creatorEncryptionPublicKey: Array(32).fill(0), testingEnabled: false,
     spenderLimitDeadlineCycles: number(1), withdrawalDeadlineCycles: number(1), configModificationDeadlineCycles: number(2),
     spenderLimitExecutionMode: { thresholdMet: {} }, withdrawalExecutionMode: { onDeadline: {} },

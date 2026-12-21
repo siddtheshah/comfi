@@ -34,7 +34,7 @@ function fixture(balance = 40_000_000n) {
   const w = writer('GlobalConfig')
   w.key(creator)
   w.key(mint.toBase58())
-  w.zeros(74)
+  w.zeros(42)
   const mintData = Buffer.alloc(82)
   mintData[44] = 6
   mintData[45] = 1
@@ -184,7 +184,7 @@ test('deposit history paginates confirmed pool transactions, finds direct and in
   const deposit = instruction('deposit', [wallet, global, poolKey, member, ata, vault], 1n, 20)
   const join = instruction('join_pool', [wallet, global, poolKey, ata, vault, member], 10_000_000n, 80)
   const sponsored = instruction('sponsored_join_pool', [wallet, global, poolKey, ata, vault, member], 2_000_000n, 80)
-  const founder = instruction('create_pool', [wallet, global, ata, alternate, poolKey, vault, mint, member], 11_000_000n, 180, 28)
+  const founder = instruction('create_pool', [wallet, global, ata, alternate, poolKey, vault, mint, member], 11_000_000n, 164, 28)
   const wrongPool = instruction('deposit', [wallet, global, mint, member, ata, vault], 12n)
   const wrongProgram = { ...deposit, programId: SystemProgram.programId }
   const rows = Array.from({ length: 20 }, (_, i) => ({

@@ -37,8 +37,8 @@ async function setupPool(page: Page) {
 
   const pool = poolBytes({ locked: false })
   pool.writeUInt32LE(5001, 136)
-  pool.writeBigUInt64LE(3_000_000_000_000_000_000n, 319)
-  pool.writeBigUInt64LE(0n, 327)
+  pool.writeBigUInt64LE(3_000_000_000_000_000_000n, 303)
+  pool.writeBigUInt64LE(0n, 311)
 
   const proposals = [proposalBytes(3, 0), proposalBytes(0, 1)]
 

@@ -9,6 +9,7 @@ import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, sendAndConfirmTransac
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const runtimeDirectory = resolve(root, 'fixtures/devnet/runtime');
 const fixture = JSON.parse(await readFile(resolve(root, 'fixtures/devnet/public.json'), 'utf8'));
+if (fixture.status === 'obsolete') throw new Error('Obsolete devnet contracts. Use a fresh deployment and fixture manifest.')
 const deployerPath = process.argv.find((argument) => argument.startsWith('--deployer='))?.slice('--deployer='.length);
 if (!deployerPath) throw new Error('Pass --deployer=/absolute/path/to/the-funded-devnet-deployer.json');
 
@@ -78,8 +79,6 @@ const signature = await program.methods.createPool({
   votingPeriodSeconds: new BN(604800),
   timelockSeconds: new BN(86400),
   cycleDurationSeconds: new BN(2592000),
-  actionAllowancePerCycle: new BN(1_000_000),
-  maxSponsoredActionCharge: new BN(100_000),
   creatorAliasHash: Array(32).fill(0),
   creatorEncryptionPublicKey: Array(32).fill(0),
   testingEnabled: false,

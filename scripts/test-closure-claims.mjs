@@ -53,7 +53,7 @@ async function verifyRefundOrder(order, signers) {
   await program.methods.createPool({
     memberCap: 3, minimumDeposit: units(1), memberObligationAmount: units(10), initialDeposit: units(10),
     enrollmentFee: units(1), voteThreshold: 5001, votingPeriodSeconds: new BN(60), timelockSeconds: new BN(0),
-    cycleDurationSeconds: new BN(60), actionAllowancePerCycle: units(1), maxSponsoredActionCharge: units(1),
+    cycleDurationSeconds: new BN(60),
     creatorAliasHash: zeros, creatorEncryptionPublicKey: zeros, testingEnabled: true,
     spenderLimitDeadlineCycles: new BN(1), withdrawalDeadlineCycles: new BN(1), configModificationDeadlineCycles: new BN(1),
     spenderLimitExecutionMode: { thresholdMet: {} }, withdrawalExecutionMode: { onDeadline: {} },

@@ -8,24 +8,19 @@ import BN from 'bn.js';
 import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js';
 import { getOrCreateAssociatedTokenAccount, mintTo } from '@solana/spl-token';
 import { requireTestRpc } from './client.mjs';
-import { testSponsoredAlias } from './test-sponsored-alias.mjs';
 import { confirmWalletTransaction } from '../../apps/web/src/transaction-confirmation.ts';
 
 let rawRpcUrl;
 let allowDevnet = false;
-let sponsorOnly = false;
 let enrollmentOnly = false;
 let administratorPath;
 let creatorPath;
-let quoteAuthorityPath;
 for (const arg of process.argv.slice(2)) {
   if (arg === '--enrollment-only') { enrollmentOnly = true; continue; }
-  if (arg === '--sponsor-only') { sponsorOnly = true; continue; }
   if (arg === '--allow-devnet') { allowDevnet = true; continue; }
   if (arg.startsWith('--rpc-url=')) { rawRpcUrl = arg.slice('--rpc-url='.length); continue; }
   if (arg.startsWith('--administrator=')) { administratorPath = arg.slice('--administrator='.length); continue; }
   if (arg.startsWith('--creator=')) { creatorPath = arg.slice('--creator='.length); continue; }
-  if (arg.startsWith('--quote-authority=')) { quoteAuthorityPath = arg.slice('--quote-authority='.length); continue; }
   if (!arg.startsWith('--') && !rawRpcUrl) { rawRpcUrl = arg; continue; }
   throw new Error(`Unsupported argument: ${arg}`);
 }
@@ -35,7 +30,6 @@ const loadKeypair = async path => Keypair.fromSecretKey(Uint8Array.from(JSON.par
 const keypair = async name => {
   if (name === 'administrator' && administratorPath) return loadKeypair(administratorPath);
   if (name === 'creator' && creatorPath) return loadKeypair(creatorPath);
-  if (name === 'quote-authority' && quoteAuthorityPath) return loadKeypair(quoteAuthorityPath);
   assert(process.env.COMFI_LOCALNET_STATE_DIR, 'An isolated fixture directory or explicit keypair paths are required');
   return loadKeypair(resolve(process.env.COMFI_LOCALNET_STATE_DIR, `${name}.json`));
 };
@@ -73,7 +67,7 @@ async function createPool(initialDeposit, cycleDuration = 15) {
   await program.methods.createPool({
     memberCap: 3, minimumDeposit: new BN(enrollmentOnly ? 0 : 1_000_000), memberObligationAmount: new BN(10_000_000), initialDeposit: new BN(initialDeposit), enrollmentFee: new BN(1_000_000),
     voteThreshold: 5001, votingPeriodSeconds: new BN(cycleDuration), timelockSeconds: new BN(0), cycleDurationSeconds: new BN(cycleDuration),
-    actionAllowancePerCycle: new BN(5_000_000), maxSponsoredActionCharge: new BN(1_000_000), creatorAliasHash: Array(32).fill(0), creatorEncryptionPublicKey: Array(32).fill(0), testingEnabled: false,
+    creatorAliasHash: Array(32).fill(0), creatorEncryptionPublicKey: Array(32).fill(0), testingEnabled: false,
     spenderLimitDeadlineCycles: new BN(1), withdrawalDeadlineCycles: new BN(1), configModificationDeadlineCycles: new BN(2),
     spenderLimitExecutionMode: { thresholdMet: {} }, withdrawalExecutionMode: enrollmentOnly ? { thresholdMet: {} } : { onDeadline: {} }, configModificationExecutionMode: { onDeadline: {} },
   }).accounts({ creator: creator.publicKey, global, creatorUsdc: source.address, treasuryUsdc: config.treasuryUsdc, pool, vault, usdcMint: config.usdcMint, creatorMember: member }).rpc();
@@ -82,15 +76,21 @@ async function createPool(initialDeposit, cycleDuration = 15) {
 function deposit({ pool, member, vault }, amount) {
   return program.methods.deposit(new BN(amount)).accounts({ memberWallet: creator.publicKey, global, pool, member, sourceUsdc: source.address, vault }).rpc();
 }
-const { pool, member, vault } = await createPool(20_000_000, sponsorOnly ? 300 : enrollmentOnly ? 20 : 15);
-if (sponsorOnly) {
-  await testSponsoredAlias(program, {
-    quoteAuthority: await keypair('quote-authority'), memberWallet: creator.publicKey,
-    global, pool, member, vault, treasuryUsdc: config.treasuryUsdc, userUsdc: source.address,
-  });
-  console.log('ComFi sponsor API transaction checks passed.');
-  process.exit(0);
-}
+const { pool, member, vault } = await createPool(20_000_000, enrollmentOnly ? 20 : 15);
+// The member pays the network fee. No quote signer, receipt, or token CPI is needed.
+const unchanged = [pool, vault, config.treasuryUsdc, source.address];
+const beforeAlias = await connection.getMultipleAccountsInfo(unchanged);
+const alias = Array(32).fill(7);
+const setAlias = wallet => program.methods.setAlias(alias, Array(32).fill(8))
+  .accounts({ memberWallet: wallet, member, pool });
+await assert.rejects(setAlias(administrator.publicKey).signers([administrator]).rpc(), /ConstraintSeeds|Unauthorized/);
+const signature = await setAlias(creator.publicKey).rpc();
+const confirmed = await connection.getTransaction(signature, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
+assert.equal(confirmed.transaction.message.accountKeys[0].toBase58(), creator.publicKey.toBase58());
+assert.equal(confirmed.meta.preBalances[0] - confirmed.meta.postBalances[0], confirmed.meta.fee);
+assert.deepEqual((await program.account.member.fetch(member)).aliasHash, alias);
+assert.deepEqual(await connection.getMultipleAccountsInfo(unchanged), beforeAlias);
+console.log('Member-funded alias update preserved pool and token accounts.');
 if (enrollmentOnly) {
   const { testEnrollment } = await import('./test-enrollment.mjs');
   await testEnrollment({ program, administrator, creator, global, pool, member, vault, mint: config.usdcMint, roll, deposit, pda, number });
@@ -160,11 +160,6 @@ assert.deepEqual((await program.account.withdrawalRequest.fetch(request)).status
 console.log('ComFi ordinary-build localnet: capped token transfer tracks withdrawal and preserves the spender’s benefit balance.');
 
 await assert.rejects(() => execute(2), /ProposalNotExecutable/);
-await testSponsoredAlias(program, {
-  quoteAuthority: await keypair('quote-authority'), memberWallet: creator.publicKey,
-  global, pool, member, vault, treasuryUsdc: config.treasuryUsdc, userUsdc: source.address,
-});
-console.log('ComFi localnet: active sponsored alias succeeded and Leaving member was rejected atomically.');
 console.log('ComFi ordinary-build localnet: pool, proposal, vote, two real cycle rolls, spender-limit execution, and 3 rejection/rollback checks passed.');
 
 const partial = await createPool(4_000_000, 10);

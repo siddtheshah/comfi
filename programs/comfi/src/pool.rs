@@ -96,68 +96,6 @@ pub fn assert_executable(proposal: &Proposal, pool: &Pool) -> Result<()> {
     Ok(())
 }
 
-pub fn verify_preceding_ed25519_quote(
-    instructions: &UncheckedAccount,
-    signer: &Pubkey,
-    quote: &SponsorQuote,
-) -> Result<()> {
-    use solana_instructions_sysvar::{load_current_index_checked, load_instruction_at_checked};
-    use solana_sdk_ids::ed25519_program;
-    let current = load_current_index_checked(&instructions.to_account_info())?;
-    require!(current > 0, ComfiError::MissingQuoteVerification);
-    let ix = load_instruction_at_checked((current - 1) as usize, &instructions.to_account_info())?;
-    require_keys_eq!(
-        ix.program_id,
-        ed25519_program::id(),
-        ComfiError::MissingQuoteVerification
-    );
-    require!(
-        ix.data.len() >= 16 && ix.data[0] == 1,
-        ComfiError::InvalidQuoteSignature
-    );
-    let offset = |start: usize| -> Result<u16> {
-        ix.data
-            .get(start..start + 2)
-            .and_then(|v| v.try_into().ok())
-            .map(u16::from_le_bytes)
-            .ok_or(error!(ComfiError::InvalidQuoteSignature))
-    };
-    let signature_offset = offset(2)?;
-    let sig_ix = offset(4)?;
-    let key_offset = offset(6)?;
-    let key_ix = offset(8)?;
-    let message_offset = offset(10)?;
-    let message_size = offset(12)?;
-    let message_ix = offset(14)?;
-    require!(
-        sig_ix == u16::MAX && key_ix == u16::MAX && message_ix == u16::MAX,
-        ComfiError::InvalidQuoteSignature
-    );
-    let key_start = key_offset as usize;
-    let signature_start = signature_offset as usize;
-    let message_start = message_offset as usize;
-    let message_end = message_start
-        .checked_add(message_size as usize)
-        .ok_or(ComfiError::InvalidQuoteSignature)?;
-    require!(
-        ix.data.get(signature_start..signature_start + 64).is_some(),
-        ComfiError::InvalidQuoteSignature
-    );
-    require!(
-        ix.data.get(key_start..key_start + 32) == Some(signer.as_ref()),
-        ComfiError::InvalidQuoteSignature
-    );
-    let mut serialized_quote = Vec::new();
-    quote
-        .serialize(&mut serialized_quote)
-        .map_err(|_| error!(ComfiError::InvalidQuoteSignature))?;
-    require!(
-        ix.data.get(message_start..message_end) == Some(serialized_quote.as_slice()),
-        ComfiError::InvalidQuoteSignature
-    );
-    Ok(())
-}
-
 #[derive(Accounts)]
 pub struct JoinPool<'info> {
     #[account(mut)]
@@ -239,55 +177,6 @@ pub struct MemberOnly<'info> {
     )]
     pub member: Account<'info, Member>,
     pub pool: Account<'info, Pool>,
-}
-
-#[derive(Accounts)]
-#[instruction(quote: SponsorQuote)]
-pub struct RunSponsoredSetAlias<'info> {
-    #[account(mut)]
-    pub member_wallet: Signer<'info>,
-    #[account(seeds = [b"global"], bump = global.bump)]
-    pub global: Box<Account<'info, GlobalConfig>>,
-    #[account(
-        mut,
-        has_one = global,
-        constraint = !pool.is_closing @ ComfiError::PoolIsClosing,
-        constraint = vault.key() == pool.vault @ ComfiError::InvalidVault
-    )]
-    pub pool: Box<Account<'info, Pool>>,
-    #[account(
-        mut,
-        seeds = [b"member", pool.key().as_ref(), member_wallet.key().as_ref()],
-        bump = member.bump,
-        has_one = pool,
-        constraint = member.wallet == member_wallet.key() @ ComfiError::Unauthorized
-    )]
-    pub member: Box<Account<'info, Member>>,
-    #[account(
-        mut,
-        address = pool.vault @ ComfiError::InvalidVault,
-        constraint = vault.mint == global.usdc_mint @ ComfiError::WrongMint
-    )]
-    pub vault: Box<Account<'info, TokenAccount>>,
-    #[account(
-        mut,
-        address = global.treasury_usdc @ ComfiError::InvalidTreasury,
-        constraint = treasury_usdc.mint == global.usdc_mint @ ComfiError::WrongMint
-    )]
-    pub treasury_usdc: Box<Account<'info, TokenAccount>>,
-    /// CHECK: Anchor's instructions sysvar parser validates this account.
-    #[account(address = solana_instructions_sysvar::ID)]
-    pub instructions: UncheckedAccount<'info>,
-    #[account(
-        init,
-        payer = member_wallet,
-        space = SponsorQuoteReceipt::SPACE,
-        seeds = [b"quote", pool.key().as_ref(), quote.quote_id.as_ref()],
-        bump
-    )]
-    pub quote_receipt: Box<Account<'info, SponsorQuoteReceipt>>,
-    pub token_program: Program<'info, Token>,
-    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -777,14 +666,6 @@ pub struct TestFinalizeProposal<'info> {
     pub proposal: Account<'info, Proposal>,
 }
 
-#[cfg(any(test, feature = "testing"))]
-#[derive(Accounts)]
-pub struct TestMemberOnly<'info> {
-    pub pool: Account<'info, Pool>,
-    #[account(mut, has_one = pool)]
-    pub member: Account<'info, Member>,
-}
-
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExecutionMode {
     OnDeadline,
@@ -822,8 +703,6 @@ pub struct Pool {
     pub current_cycle: u64,
     pub cycle_duration_seconds: i64,
     pub cycle_started_at: i64,
-    pub action_allowance_per_cycle: u64,
-    pub max_sponsored_action_charge: u64,
     pub next_request_id: u64,
     pub next_proposal_id: u64,
     pub bump: u8,
@@ -981,7 +860,7 @@ impl Pool {
             .ok_or_else(|| error!(ComfiError::MathOverflow))
     }
 
-    pub const BASE_SPACE: usize = 8 + 567;
+    pub const BASE_SPACE: usize = 8 + 551;
     pub const SPACE: usize = Self::BASE_SPACE + ClosureClaims::SPACE;
 
     pub fn space(_member_cap: u32) -> usize {
@@ -1314,8 +1193,6 @@ pub struct Member {
     pub alias_hash: [u8; 32],
     pub encryption_public_key: [u8; 32],
     pub alias_version: u32,
-    pub allowance_cycle: u64,
-    pub action_allowance_used: u64,
     pub bump: u8,
     /// Outstanding principal that has not been conferred into the pool.
     pub surplus_amount: u64,
@@ -1341,16 +1218,10 @@ pub struct Member {
 }
 
 impl Member {
-    pub const SPACE: usize = 8 + 325;
+    pub const SPACE: usize = 8 + 309;
 
     fn ensure_active(&self) -> Result<()> {
         require!(self.status == MemberStatus::Active, ComfiError::MemberNotActive);
-        Ok(())
-    }
-
-    fn ensure_sponsored_alias_eligible(&self, pool: &Pool) -> Result<()> {
-        self.ensure_active()?;
-        require!(self.is_funded_for_pool(pool), ComfiError::MemberNotFunded);
         Ok(())
     }
 
@@ -1671,20 +1542,6 @@ impl VoteReceipt {
     pub const SPACE: usize = 8 + 32 + 32 + 1 + 1;
 }
 
-/// PDA seeds: ["quote", pool, quote_id]. Its existence makes a sponsor quote
-/// single-use even if a signed client transaction is submitted twice.
-#[account]
-pub struct SponsorQuoteReceipt {
-    pub pool: Pubkey,
-    pub member: Pubkey,
-    pub quote_id: [u8; 32],
-    pub bump: u8,
-}
-
-impl SponsorQuoteReceipt {
-    pub const SPACE: usize = 8 + 32 + 32 + 32 + 1;
-}
-
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MemberRole {
     Member,
@@ -1800,27 +1657,6 @@ impl ProposalAction {
             _ => None,
         }
     }
-}
-
-/// Exact message signed by the sponsor API. `quote_id` permits off-chain audit
-/// and replay monitoring; on-chain expiry and allowance checks are decisive.
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq)]
-pub struct SponsorQuote {
-    pub version: u8,
-    pub program_id: Pubkey,
-    pub quote_id: [u8; 32],
-    pub pool: Pubkey,
-    pub member: Pubkey,
-    pub action: SponsoredAction,
-    pub action_digest: [u8; 32],
-    pub charge_usdc: u64,
-    pub expires_at: i64,
-    pub treasury_usdc: Pubkey,
-}
-
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq)]
-pub enum SponsoredAction {
-    SetAlias,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
@@ -1954,8 +1790,6 @@ pub(crate) fn record_join(
         alias_hash: args.alias_hash,
         encryption_public_key: args.encryption_public_key,
         alias_version: 1,
-        allowance_cycle: pool.current_cycle,
-        action_allowance_used: 0,
         bump,
         surplus_cycle: pool.current_cycle,
         funded_cycle: 0,
@@ -2076,115 +1910,6 @@ pub fn set_paused(ctx: Context<MemberOnly>, paused: bool) -> Result<()> {
     // `is_funded` remains unchanged for this cycle. Rollover applies this
     // pause choice before calculating the next cycle's funded cohort.
     member.is_paused = paused;
-    Ok(())
-}
-
-pub fn run_sponsored_set_alias(
-    ctx: Context<RunSponsoredSetAlias>,
-    quote: SponsorQuote,
-    alias_hash: [u8; 32],
-    encryption_public_key: [u8; 32],
-) -> Result<()> {
-    ctx.accounts.pool.ensure_not_closing()?;
-    ctx.accounts.pool.ensure_not_locked()?;
-    ctx.accounts.pool.ensure_cycle_current()?;
-    ctx.accounts.member.ensure_sponsored_alias_eligible(&ctx.accounts.pool)?;
-    require!(
-        quote.version == 1 && quote.program_id == crate::ID,
-        ComfiError::InvalidQuoteSignature
-    );
-    let digest = solana_sha256_hasher::hashv(&[&alias_hash, &encryption_public_key]);
-    require!(
-        quote.action_digest == digest.to_bytes(),
-        ComfiError::InvalidQuoteSignature
-    );
-    require!(
-        quote.action == SponsoredAction::SetAlias,
-        ComfiError::WrongSponsoredAction
-    );
-    require_keys_eq!(
-        quote.pool,
-        ctx.accounts.pool.key(),
-        ComfiError::QuotePoolMismatch
-    );
-    require_keys_eq!(
-        quote.member,
-        ctx.accounts.member.key(),
-        ComfiError::QuoteMemberMismatch
-    );
-    require_keys_eq!(
-        quote.treasury_usdc,
-        ctx.accounts.treasury_usdc.key(),
-        ComfiError::InvalidTreasury
-    );
-    require!(
-        quote.expires_at >= Clock::get()?.unix_timestamp,
-        ComfiError::QuoteExpired
-    );
-    require!(
-        quote.charge_usdc <= ctx.accounts.pool.max_sponsored_action_charge,
-        ComfiError::SponsorChargeTooHigh
-    );
-    verify_preceding_ed25519_quote(
-        &ctx.accounts.instructions,
-        &ctx.accounts.global.quote_authority,
-        &quote,
-    )?;
-    let member = &mut ctx.accounts.member;
-    if member.allowance_cycle != ctx.accounts.pool.current_cycle {
-        member.allowance_cycle = ctx.accounts.pool.current_cycle;
-        member.action_allowance_used = 0;
-    }
-    let next_used = member
-        .action_allowance_used
-        .checked_add(quote.charge_usdc)
-        .ok_or(ComfiError::MathOverflow)?;
-    require!(
-        next_used <= ctx.accounts.pool.action_allowance_per_cycle,
-        ComfiError::ActionAllowanceExceeded
-    );
-    require!(
-        ctx.accounts.vault.amount.saturating_sub(quote.charge_usdc)
-            >= ctx.accounts.pool.total_non_conferred_capital,
-        ComfiError::InsufficientVaultForSurplus
-    );
-
-    let signer_seeds: &[&[u8]] = &[
-        b"pool",
-        &ctx.accounts.pool.id.to_le_bytes(),
-        &[ctx.accounts.pool.bump],
-    ];
-    token::transfer(
-        CpiContext::new_with_signer(
-            Token::id(),
-            Transfer {
-                from: ctx.accounts.vault.to_account_info(),
-                to: ctx.accounts.treasury_usdc.to_account_info(),
-                authority: ctx.accounts.pool.to_account_info(),
-            },
-            &[signer_seeds],
-        ),
-        quote.charge_usdc,
-    )?;
-    ctx.accounts.pool.total_conferred_capital = ctx.accounts.pool
-        .total_conferred_capital
-        .saturating_sub(quote.charge_usdc);
-    member.cumulative_benefit_received = member
-        .cumulative_benefit_received
-        .checked_add(quote.charge_usdc)
-        .ok_or(ComfiError::MathOverflow)?;
-    member.action_allowance_used = next_used;
-    member.alias_hash = alias_hash;
-    member.encryption_public_key = encryption_public_key;
-    member.alias_version = member
-        .alias_version
-        .checked_add(1)
-        .ok_or(ComfiError::MathOverflow)?;
-    let receipt = &mut ctx.accounts.quote_receipt;
-    receipt.pool = ctx.accounts.pool.key();
-    receipt.member = member.key();
-    receipt.quote_id = quote.quote_id;
-    receipt.bump = ctx.bumps.quote_receipt;
     Ok(())
 }
 
@@ -2652,15 +2377,6 @@ pub fn test_finalize_proposal(ctx: Context<TestFinalizeProposal>) -> Result<()> 
     } else {
         proposal.state = ProposalState::Rejected;
     }
-    Ok(())
-}
-
-#[cfg(any(test, feature = "testing"))]
-pub fn test_reset_member_allowance(ctx: Context<TestMemberOnly>) -> Result<()> {
-    ctx.accounts.pool.ensure_testing_enabled()?;
-    let member = &mut ctx.accounts.member;
-    member.allowance_cycle = ctx.accounts.pool.current_cycle;
-    member.action_allowance_used = 0;
     Ok(())
 }
 
@@ -3741,8 +3457,6 @@ pub fn execute_admit_member(ctx: Context<ExecuteAdmitMember>) -> Result<()> {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: current_cycle,
-            action_allowance_used: 0,
             bump: member_bump,
             surplus_cycle: current_cycle,
             funded_cycle: 0,
@@ -3883,8 +3597,6 @@ mod tests {
             current_cycle: 0,
             cycle_duration_seconds: 1000,
             cycle_started_at: 0,
-            action_allowance_per_cycle: 100,
-            max_sponsored_action_charge: 10,
             next_request_id: 0,
             next_proposal_id: 0,
             bump: 255,
@@ -3981,8 +3693,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -4014,7 +3724,7 @@ mod tests {
     }
 
     #[test]
-    fn test_alias_eligibility_tracks_current_member_status_and_funding() {
+    fn test_alias_eligibility_tracks_current_member_status() {
         let mut pool = create_test_pool();
         pool.current_cycle = 1;
         let mut member_data = vec![0; Member::SPACE];
@@ -4033,32 +3743,12 @@ mod tests {
 
         // Active members can set an alias directly before they fund a cycle.
         member.ensure_active().unwrap();
-        assert_eq!(
-            member.ensure_sponsored_alias_eligible(&pool).unwrap_err(),
-            ComfiError::MemberNotFunded.into()
-        );
-
-        member.is_funded = true;
-        member.funded_cycle = pool.current_cycle;
-        member.deposited_total = pool.member_obligation_amount;
-        member.ensure_sponsored_alias_eligible(&pool).unwrap();
-
         // Status changes revoke eligibility immediately, even with current funding.
         for status in [MemberStatus::Leaving, MemberStatus::Exited, MemberStatus::Evicted] {
             member.status = status;
             assert_eq!(member.ensure_active().unwrap_err(), ComfiError::MemberNotActive.into());
-            assert_eq!(
-                member.ensure_sponsored_alias_eligible(&pool).unwrap_err(),
-                ComfiError::MemberNotActive.into()
-            );
         }
 
-        member.status = MemberStatus::Active;
-        pool.current_cycle += 1;
-        assert_eq!(
-            member.ensure_sponsored_alias_eligible(&pool).unwrap_err(),
-            ComfiError::MemberNotFunded.into()
-        );
     }
 
     #[test]
@@ -4074,8 +3764,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -4167,11 +3855,11 @@ mod tests {
 
     #[test]
     fn test_account_space_constants() {
-        assert_eq!(Pool::BASE_SPACE, 8 + 567);
+        assert_eq!(Pool::BASE_SPACE, 8 + 551);
         assert_eq!(Pool::SPACE, Pool::BASE_SPACE + ClosureClaims::SPACE);
         assert_eq!(
             Member::SPACE,
-            8 + 325
+            8 + 309
         );
         assert_eq!(SpenderCycle::SPACE, 8 + 32 + 32 + 8 + 8 + 8 + 1);
         assert_eq!(
@@ -4183,7 +3871,6 @@ mod tests {
             8 + 32 + 8 + 32 + 65 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 1 + 4 + 1
         );
         assert_eq!(VoteReceipt::SPACE, 8 + 32 + 32 + 1 + 1);
-        assert_eq!(SponsorQuoteReceipt::SPACE, 8 + 32 + 32 + 32 + 1);
     }
 
     #[test]
@@ -4786,8 +4473,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -4819,8 +4504,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -4947,8 +4630,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -4982,8 +4663,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -5056,8 +4735,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -5089,8 +4766,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -5152,8 +4827,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -5185,8 +4858,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -5263,8 +4934,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -5340,8 +5009,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 1,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 1,
             funded_cycle: 1,
@@ -5371,8 +5038,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 1,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 1,
             funded_cycle: 1,
@@ -5446,8 +5111,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 3,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 3,
             funded_cycle: 3,
@@ -5481,8 +5144,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 3,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 3,
             funded_cycle: 3,
@@ -5675,8 +5336,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -5707,8 +5366,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -5776,8 +5433,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 1,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 1, // Deposited in Cycle 1
             funded_cycle: 1,
@@ -5833,8 +5488,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -5939,8 +5592,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -5971,8 +5622,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -6045,8 +5694,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -6077,8 +5724,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -6109,8 +5754,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -6353,8 +5996,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -6409,8 +6050,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -6551,8 +6190,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 1,
             funded_cycle: 1,
@@ -6679,8 +6316,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 1,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0, // Lower than pool.current_cycle
             funded_cycle: 0,
@@ -6822,8 +6457,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 1, // Cycle 1 < pool.current_cycle (2)
             funded_cycle: 1,
@@ -6866,8 +6499,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -6954,8 +6585,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -7058,8 +6687,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -7090,8 +6717,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -7155,8 +6780,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -7223,8 +6846,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -7294,8 +6915,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -7453,8 +7072,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -7566,8 +7183,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: pool.current_cycle,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: pool.current_cycle,
             funded_cycle: 0,
@@ -7662,8 +7277,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -7726,8 +7339,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -7812,8 +7423,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -7849,8 +7458,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -7886,8 +7493,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -8406,8 +8011,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -8437,8 +8040,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -8468,8 +8069,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -8569,8 +8168,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 50,
             total_withdrawn: 0,
@@ -8601,8 +8198,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 50,
             total_withdrawn: 0,
@@ -8696,8 +8291,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 50,
             total_withdrawn: 0,
@@ -8728,8 +8321,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 50,
             total_withdrawn: 0,
@@ -8836,8 +8427,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 50,
             total_withdrawn: 0,
@@ -8879,8 +8468,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -8911,8 +8498,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -8943,8 +8528,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -8997,8 +8580,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 150,
             total_withdrawn: 0,
@@ -9038,8 +8619,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 10,
             bump: 255,
             surplus_amount: 50,
             total_withdrawn: 500, // Member has spent/withdrawn funds previously
@@ -9083,8 +8662,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -9193,8 +8770,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 200,
             total_withdrawn: 0,
@@ -9356,8 +8931,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 3,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -9395,8 +8968,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: pool.current_cycle,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: pool.current_cycle,
             funded_cycle: 0,
@@ -9536,8 +9107,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -9683,8 +9252,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 1,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -9740,8 +9307,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -9834,8 +9399,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -9925,8 +9488,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -9974,8 +9535,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 50,
             total_withdrawn: 0,
@@ -10444,13 +10003,11 @@ mod tests {
             total_withdrawn: 0,
             closure_claimed: false,
             last_benefit_index: 0,
-            cumulative_benefit_received: 15, // Earlier sponsored action.
+            cumulative_benefit_received: 15, // Earlier withdrawal.
             total_contributions: 50,
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -10517,8 +10074,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -10588,8 +10143,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -10649,8 +10202,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -10708,8 +10259,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -10779,8 +10328,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -10828,8 +10375,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -10920,8 +10465,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 1,
             funded_cycle: 1,
@@ -11045,8 +10588,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 1,
             funded_cycle: 1,
@@ -11307,8 +10848,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 0,
-            action_allowance_used: 0,
             bump: 255,
             surplus_cycle: 0,
             funded_cycle: 0,
@@ -12024,8 +11563,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 2,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -12131,8 +11668,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 2,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -12229,8 +11764,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 2,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -12326,8 +11859,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 2,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -12426,8 +11957,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 2,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,
@@ -12526,8 +12055,6 @@ mod tests {
             alias_hash: [0u8; 32],
             encryption_public_key: [0u8; 32],
             alias_version: 1,
-            allowance_cycle: 2,
-            action_allowance_used: 0,
             bump: 255,
             surplus_amount: 0,
             total_withdrawn: 0,

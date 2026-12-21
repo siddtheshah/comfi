@@ -1,13 +1,6 @@
 /** Atomic native-USDC units (six decimal places), represented as a decimal string. */
 export type AtomicUsdc = string;
 
-/**
- * V0 allowlist. The Anchor scaffold currently implements only the matching
- * `run_sponsored_set_alias` instruction; add an action here only alongside an
- * on-chain verifier and integration test for it.
- */
-export type ActionKind = "set_alias";
-
 export type EnrollmentOperation = "join_pool" | "increase_member_cap";
 
 export interface PoolSponsorPolicy {
@@ -19,16 +12,6 @@ export interface PoolSponsorPolicy {
   currentMemberCount: number;
   /** Minimum native-USDC deposit needed when no approved invitation is supplied. */
   minimumJoinDepositAtomic: AtomicUsdc;
-  actionAllowanceRemainingAtomicByMember: Readonly<Record<string, AtomicUsdc>>;
-  actionChargeCapAtomicByKind: Readonly<Partial<Record<ActionKind, AtomicUsdc>>>;
-}
-
-export interface ActionQuoteRequest {
-  pool: string;
-  member: string;
-  action: ActionKind;
-  /** Hash of the typed action's canonical arguments, never arbitrary transaction bytes. */
-  actionDigest: string;
 }
 
 export interface JoinEnrollmentQuoteRequest {
@@ -63,16 +46,6 @@ export interface QuoteBase {
   signer: string;
 }
 
-export interface SponsoredActionQuote extends QuoteBase {
-  type: "sponsored_action";
-  pool: string;
-  member: string;
-  action: ActionKind;
-  actionDigest: string;
-  /** Native USDC atomic units (six decimal places). */
-  chargeUsdc: AtomicUsdc;
-}
-
 export interface JoinEnrollmentQuote extends QuoteBase {
   type: "enrollment";
   operation: "join_pool";
@@ -92,16 +65,13 @@ export interface CapacityEnrollmentQuote extends QuoteBase {
   enrollmentFeeAtomic: AtomicUsdc;
 }
 
-export type Quote = SponsoredActionQuote | JoinEnrollmentQuote | CapacityEnrollmentQuote;
+export type Quote = JoinEnrollmentQuote | CapacityEnrollmentQuote;
 
 export interface SignedQuote<T extends Quote = Quote> {
   quote: T;
   /** Detached signature over the canonical quote payload. */
   signature: string;
 }
-
-/** Wire shape consumed by `apps/web` and included in `run_sponsored_action`. */
-export type SponsoredActionQuoteResponse = SponsoredActionQuote & { signature: string };
 
 export interface QuoteSigner {
   readonly publicKey: string;
@@ -112,10 +82,6 @@ export interface QuoteSigner {
 export interface SponsorPolicyRepository {
   getPool(pool: string): Promise<PoolSponsorPolicy | undefined>;
   isInvitationApproved?(pool: string, invitationId: string, member: string): Promise<boolean>;
-}
-
-export interface ActionPricing {
-  chargeFor(action: ActionKind): AtomicUsdc;
 }
 
 export interface EnrollmentPricing {
@@ -130,7 +96,6 @@ export interface SponsorServiceOptions {
   programId: string;
   signer: QuoteSigner;
   policies: SponsorPolicyRepository;
-  actionPricing: ActionPricing;
   enrollmentPricing: EnrollmentPricing;
   quoteTtlSeconds?: number;
   now?: () => Date;

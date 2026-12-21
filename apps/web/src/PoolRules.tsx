@@ -32,7 +32,6 @@ export function PoolRules({ pool }: { pool: OnChainPool }) {
   return <section className="pool-rules pool-metrics" aria-labelledby="pool-rules-heading">
     <div className="section-head compact"><h2 id="pool-rules-heading">Pool rules</h2></div>
     {hasPendingConfig && <p role="status">Pending changes take effect after cycle rollover.</p>}
-    {!metrics && <p role="status">Some rules are unavailable in this legacy pool layout.</p>}
 
     <h3>Membership &amp; contributions</h3>
     <div className="pool-chain-grid">
@@ -74,11 +73,6 @@ export function PoolRules({ pool }: { pool: OnChainPool }) {
       <p>Both quorum minimums must be met when the cycle is evaluated to avoid a lock.</p>
     </>}
 
-    <h3>Sponsored actions</h3>
-    <div className="pool-chain-grid">
-      {spec('Allowance per member per cycle', formatExactUsdc(pool.actionAllowancePerCycle))}
-      {spec('Maximum charge per action', formatExactUsdc(pool.maxSponsoredActionCharge))}
-    </div>
     {pool.testingEnabled && <p>Testing mode is enabled.</p>}
   </section>
 }

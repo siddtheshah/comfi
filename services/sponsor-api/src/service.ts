@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { canonicalQuote } from "./canonical.js";
 import {
-  type ActionQuoteRequest,
   type AtomicUsdc,
   type CapacityEnrollmentQuote,
   type EnrollmentQuoteRequest,
@@ -10,11 +9,9 @@ import {
   type SignedQuote,
   type SponsorServiceOptions,
   SponsorError,
-  type SponsoredActionQuote,
 } from "./types.js";
 
 const BASE58_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-const HEX_DIGEST = /^[a-f0-9]{64}$/i;
 const atomic = (value: AtomicUsdc, field: string): bigint => {
   if (!/^(0|[1-9]\d*)$/.test(value)) throw new SponsorError("INVALID_REQUEST", `${field} must be an unsigned atomic-USDC integer`);
   return BigInt(value);
@@ -67,26 +64,6 @@ export class SponsorQuoteService {
     }
     this.now = options.now ?? (() => new Date());
     this.nextQuoteId = options.nextQuoteId ?? randomUUID;
-  }
-
-  async issueActionQuote(request: ActionQuoteRequest): Promise<SignedQuote<SponsoredActionQuote>> {
-    if (request?.action !== "set_alias") throw new SponsorError("INVALID_REQUEST", "unsupported sponsored action");
-    address(request.pool, "pool");
-    address(request.member, "member");
-    if (typeof request.actionDigest !== "string" || !HEX_DIGEST.test(request.actionDigest)) throw new SponsorError("INVALID_REQUEST", "actionDigest must be a SHA-256 hex digest");
-    const policy = await this.poolOrThrow(request.pool);
-    const cap = policy.actionChargeCapAtomicByKind[request.action];
-    const remaining = policy.actionAllowanceRemainingAtomicByMember[request.member];
-    if (cap === undefined || remaining === undefined) throw new SponsorError("POLICY_DENIED", "member or action is not eligible for sponsorship");
-    const charge = this.options.actionPricing.chargeFor(request.action);
-    if (atomic(charge, "charge") > atomic(cap, "action charge cap") || atomic(charge, "charge") > atomic(remaining, "remaining action allowance")) {
-      throw new SponsorError("POLICY_DENIED", "quoted charge exceeds the on-chain policy snapshot");
-    }
-    const quote: SponsoredActionQuote = {
-      ...this.base(policy.treasuryUsdcAccount), type: "sponsored_action", pool: request.pool, member: request.member,
-      action: request.action, actionDigest: request.actionDigest.toLowerCase(), chargeUsdc: charge,
-    };
-    return this.sign(quote);
   }
 
   async issueEnrollmentQuote(body: unknown): Promise<SignedQuote<JoinEnrollmentQuote | CapacityEnrollmentQuote>> {

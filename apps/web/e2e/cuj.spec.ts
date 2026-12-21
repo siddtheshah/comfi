@@ -9,7 +9,20 @@ import { creator, poolAddress, poolBytes } from '../test/fixtures/pool'
 async function showTestPool(page: Page, options: Parameters<typeof poolBytes>[0] = {}) {
   const data = poolBytes(options)
   data.writeUInt32LE(5001, 136)
-  data.writeUInt32LE(6000, 215)
+  data.writeUInt32LE(6000, 199)
+  await page.route('http://127.0.0.1:8899/', route => {
+    const { method, params, id } = route.request().postDataJSON()
+    const context = { slot: 1 }
+    if (method === 'getBlockTime') return route.fulfill({ json: { jsonrpc: '2.0', id, result: 1790051252 } })
+    if (method === 'getAccountInfo' && params[0] === poolAddress) {
+      const value = { owner: programId, lamports: 1, rentEpoch: 0, executable: false, data: [data.toString('base64'), 'base64'] }
+      return route.fulfill({ json: { jsonrpc: '2.0', id, result: { context, value } } })
+    }
+    if (method === 'getProgramAccounts' && params[1]?.withContext) {
+      return route.fulfill({ json: { jsonrpc: '2.0', id, result: { context, value: [] } } })
+    }
+    return route.fallback()
+  })
   await page.route('**/__comfi/mock-wallet/pools', route => route.fulfill({ json: { pools: [{
     address: poolAddress,
     data: data.toString('base64'),
@@ -75,10 +88,13 @@ test('pool displays live metrics and contains no fabricated activity or actions'
   await expect(page.getByRole('button', { name: 'Activity', exact: true })).toHaveCount(0)
   await page.getByTestId('tab-rules').click()
   const rules = page.getByRole('region', { name: 'Pool rules' })
+  await expect(rules.getByText('Sponsored actions')).toHaveCount(0)
   await expect(rules.locator('.chain-spec').filter({ hasText: 'Voting threshold' })).toContainText('50.01%')
   await expect(rules.getByText('$10.00', { exact: true })).toBeVisible()
   await expect(rules.getByText('2 cycles funded in a row', { exact: true })).toBeVisible()
   await page.getByTestId('tab-treasury').click()
+  await expect(page.getByText('Loading treasury\u2026')).toHaveCount(0)
+  await expect(page.getByText(/Unable to load treasury/)).toHaveCount(0)
   const accounting = page.getByRole('region', { name: 'Financial accounting' })
   await expect(accounting.getByText('$9,007,199,254.74', { exact: true })).toBeVisible()
   await expect(page.getByText(/Yasmine|Maya|Jordan|August contribution/)).toHaveCount(0)
@@ -100,22 +116,12 @@ test('closing pool shows closure accounting and pending admission rules', async 
   await expect(page.getByText('Pending: 60.00%').first()).toBeVisible()
 })
 
-test('legacy pool metrics stay unavailable', async ({ page }) => {
-  await page.route('**/__comfi/mock-wallet/pools', route => route.fulfill({ json: { pools: [{
-    address: poolAddress, data: poolBytes().subarray(0, 289).toString('base64'), vaultBalanceAtomic: '100000000',
-  }] } }))
-  await page.goto('/')
-  await page.getByTestId('pool-pool-0').click()
-  await expect(page.getByText(/This pool uses a legacy account layout/)).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Financial accounting' })).toHaveCount(0)
-})
-
 test('malformed account data surfaces a load error', async ({ page }) => {
   await page.route('**/__comfi/mock-wallet/pools', route => route.fulfill({ json: { pools: [{
     address: poolAddress, data: poolBytes().subarray(0, 300).toString('base64'), vaultBalanceAtomic: '100000000',
   }] } }))
   await page.goto('/')
-  await expect(page.locator('.pool-error')).toContainText('Truncated pool metrics')
+  await expect(page.locator('.pool-error')).toContainText('Invalid pool account data length')
   await expect(page.locator('.pool-card')).toHaveCount(0)
 })
 
@@ -464,6 +470,7 @@ test('provider deploys and publishes an AutomationDeployer and pool tab proposes
   await page.route('http://127.0.0.1:8899/', route => {
     const { method, params, id } = route.request().postDataJSON()
     const context = { slot: 1 }
+    if (method === 'getBlockTime') return route.fulfill({ json: { jsonrpc: '2.0', id, result: 1790051252 } })
     let result: unknown
     switch (method) {
       case 'getHealth': result = 'ok'; break

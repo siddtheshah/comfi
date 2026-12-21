@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { ed25519 } from "@noble/curves/ed25519";
 import { PublicKey } from "@solana/web3.js";
 import { SponsorError, type Quote, type QuoteSigner } from "./types.js";
@@ -14,35 +14,9 @@ export function canonicalize(value: unknown): string {
     .join(",")}}`;
 }
 
-export function quoteIdBytes(id: string): Buffer {
-  if (typeof id !== "string" || !id.length) throw new SponsorError("INVALID_REQUEST", "missing quote ID");
-  return createHash("sha256").update(id, "utf8").digest();
-}
-
-/** Borsh SponsorQuote v1. issuedAt is display metadata. The Ed25519 key identifies the signer. */
 export function canonicalQuote(quote: Quote): Buffer {
   if (quote.type === "enrollment") return Buffer.from(canonicalize(quote));
-  if (quote.type !== "sponsored_action" || quote.chain !== "solana" || quote.version !== 1 || quote.action !== "set_alias") {
-    throw new SponsorError("INVALID_REQUEST", "unsupported sponsor quote");
-  }
-  if (typeof quote.actionDigest !== "string" || !/^[a-f0-9]{64}$/.test(quote.actionDigest)) {
-    throw new SponsorError("INVALID_REQUEST", "invalid action digest");
-  }
-  if (typeof quote.chargeUsdc !== "string" || !/^(0|[1-9]\d{0,19})$/.test(quote.chargeUsdc) || BigInt(quote.chargeUsdc) > 0xffffffffffffffffn) {
-    throw new SponsorError("INVALID_REQUEST", "charge must fit u64");
-  }
-  const expiry = Date.parse(quote.expiresAt);
-  if (!Number.isFinite(expiry) || new Date(expiry).toISOString() !== quote.expiresAt) {
-    throw new SponsorError("INVALID_REQUEST", "invalid quote expiry");
-  }
-  const amounts = Buffer.alloc(16);
-  amounts.writeBigUInt64LE(BigInt(quote.chargeUsdc));
-  amounts.writeBigInt64LE(BigInt(Math.floor(expiry / 1000)), 8);
-  return Buffer.concat([
-    Buffer.from([quote.version]), new PublicKey(quote.programId).toBuffer(), quoteIdBytes(quote.quoteId),
-    new PublicKey(quote.pool).toBuffer(), new PublicKey(quote.member).toBuffer(), Buffer.from([0]),
-    Buffer.from(quote.actionDigest, "hex"), amounts, new PublicKey(quote.treasuryUsdcAccount).toBuffer(),
-  ]);
+  throw new SponsorError("INVALID_REQUEST", "unsupported sponsor quote");
 }
 
 export class Ed25519QuoteSigner implements QuoteSigner {

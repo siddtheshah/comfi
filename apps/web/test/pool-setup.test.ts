@@ -17,7 +17,7 @@ function fixture() {
   const userData = Buffer.alloc(102); tag('account:UserAccount').copy(userData); userData[8] = 1; userId.copy(userData, 9)
   const linkData = Buffer.concat([tag('account:WalletLink'), user.toBuffer(), wallet.toBuffer(), Buffer.from([1, 255])])
   const account = { owner: USER_ACCOUNT_PROGRAM, data: userData }, link = { owner: USER_ACCOUNT_PROGRAM, data: linkData }
-  const config = { owner: program, data: Buffer.alloc(146) }; tag('account:GlobalConfig').copy(config.data)
+  const config = { owner: program, data: Buffer.alloc(114) }; tag('account:GlobalConfig').copy(config.data)
   const mint = Keypair.generate().publicKey; mint.toBuffer().copy(config.data, 40); Keypair.generate().publicKey.toBuffer().copy(config.data, 72)
   const token = { owner: TOKEN_PROGRAM, data: Buffer.alloc(165) }; mint.toBuffer().copy(token.data); wallet.toBuffer().copy(token.data, 32); token.data.writeBigUInt64LE(50_000_000n, 64); token.data[108] = 1
   const connection = {
@@ -77,6 +77,7 @@ test('pool setup binds creator, funding ATA, deposit and canonical accounts to t
   assert(ix.programId.equals(program)); assert(ix.keys[0].pubkey.equals(f.wallet)); assert(ix.keys[0].isSigner)
   assert(ix.keys[2].pubkey.equals(tokenAddress(f.wallet, f.mint)))
   assert(ix.data.subarray(0, 8).equals(tag('global:create_pool')))
+  assert.equal(ix.data.length, 164)
   assert.equal(ix.data.readBigUInt64LE(28), 10_000_000n)
   assert.equal(ix.data.readBigUInt64LE(36), 1_000_000n)
   assert.equal(ix.keys.filter(k => k.isSigner).length, 1)
@@ -84,10 +85,18 @@ test('pool setup binds creator, funding ATA, deposit and canonical accounts to t
   await assert.rejects(() => poolSetupTransaction(f.connection, program, f.user, f.wallet, defaultPoolSetup), /Insufficient deployment USDC/)
   f.token.data[0] ^= 1
   await assert.rejects(() => poolSetupTransaction(f.connection, program, f.user, f.wallet, defaultPoolSetup), /Fund the selected wallet/)
-  f.config.data[136] = 1
+  f.config.data[104] = 1
   await assert.rejects(() => poolSetupTransaction(f.connection, program, f.user, f.wallet, defaultPoolSetup), /paused/)
-  f.config.data[136] = 0; f.config.data[0] ^= 1
+  f.config.data[104] = 0; f.config.data[0] ^= 1
   await assert.rejects(() => poolSetupTransaction(f.connection, program, f.user, f.wallet, defaultPoolSetup), /Invalid global/)
+})
+test('obsolete GlobalConfig and Member allocations are rejected', async () => {
+  const f = fixture()
+  f.config.data = Buffer.concat([f.config.data], 146)
+  await assert.rejects(poolSetupTransaction(f.connection, program, f.user, f.wallet, defaultPoolSetup), /Invalid global/)
+  const account = { owner: program, data: Buffer.concat([memberBytes()], 333) }
+  const connection = { getMultipleAccountsInfo: async () => [account] } as unknown as Connection
+  await assert.rejects(walletMemberships(connection, program, [poolAddress], new PublicKey(creator)), /unsupported Member/)
 })
 test('wallet membership comes from Member state and rejects wrong ownership and bindings', async () => {
   const account = { owner: program, data: memberBytes() }, wallet = new PublicKey(creator)

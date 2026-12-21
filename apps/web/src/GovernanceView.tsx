@@ -92,7 +92,6 @@ export function GovernanceView({ address }: { address: string }) {
     {error && <p className="pool-error" role="alert">{error}<button className="outline" onClick={() => setRefresh(n => n + 1)}>Retry</button></p>}
     {message && <p role="status" className="transaction-result">{message}</p>}
     {!snapshot && !error && <p role="status">Loading governance…</p>}
-    {snapshot && !snapshot.pool.metrics && <p>Governance is unavailable for this legacy pool layout.</p>}
     {snapshot?.pool.metrics && <>
       {snapshot.withdrawals.filter(r => r.status === 'Pending' && !r.requiresProposal).map(r =>
         <article key={r.address} className="governance-proposal">

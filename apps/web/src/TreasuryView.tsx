@@ -68,20 +68,18 @@ function FinancialAccounting({ pool }: { pool: Pick<OnChainPool, 'metrics' | 'va
   return <section aria-labelledby="treasury-accounting">
     <h3 id="treasury-accounting">Financial accounting</h3>
     <p className="vault-address">Vault account <CopyAddress address={pool.vault} label="vault address" /></p>
-    {!metrics ? <p role="status">Accounting details are unavailable in this legacy pool layout.</p> : <>
-      <div className="pool-chain-grid">
-        {spec('Total conferred capital', metrics.totalConferredCapital)}
-        {spec('Non-conferred capital / surplus', metrics.totalNonConferredCapital)}
-        {spec('Escrowed surplus', metrics.totalEscrowedSurplus)}
-        {spec('Settled capital', metrics.totalSettledCapital)}
-      </div>
-      <p className="accounting-note">Conferred capital tracks pool-owned funds. Non-conferred capital includes refundable surplus and unfunded deposits.</p>
-      {metrics.hasSnapshottedClosure && <div className="pool-chain-grid">
-        {spec('Closure vault basis', metrics.closingVaultBasis)}
-        {spec('Closure non-conferred basis', metrics.closingNonConferredBasis)}
-        {spec('Closure conferred capital', metrics.closingConferredPoolCapital)}
-      </div>}
-    </>}
+    <div className="pool-chain-grid">
+      {spec('Total conferred capital', metrics.totalConferredCapital)}
+      {spec('Non-conferred capital / surplus', metrics.totalNonConferredCapital)}
+      {spec('Escrowed surplus', metrics.totalEscrowedSurplus)}
+      {spec('Settled capital', metrics.totalSettledCapital)}
+    </div>
+    <p className="accounting-note">Conferred capital tracks pool-owned funds. Non-conferred capital includes refundable surplus and unfunded deposits.</p>
+    {metrics.hasSnapshottedClosure && <div className="pool-chain-grid">
+      {spec('Closure vault basis', metrics.closingVaultBasis)}
+      {spec('Closure non-conferred basis', metrics.closingNonConferredBasis)}
+      {spec('Closure conferred capital', metrics.closingConferredPoolCapital)}
+    </div>}
   </section>
 }
 
@@ -143,7 +141,7 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
 
     <section aria-labelledby="treasury-benefits">
       <h3 id="treasury-benefits">Member benefit attribution</h3>
-      <p>Capped withdrawals pay the requester directly. Capped member withdrawals allocate the accounting benefit to other funded members. Automation and governance-approved withdrawals share it across all funded members. Settled accounting benefit includes group spending and sponsored action charges.</p>
+      <p>Capped withdrawals pay the requester directly. Capped member withdrawals allocate the accounting benefit to other funded members. Automation and governance-approved withdrawals share it across all funded members. Settled accounting benefit includes group spending.</p>
       {!members.length && <p>No member accounts are available.</p>}
       {members.map(member => {
         // During rollover, some members have moved into the next cycle and their

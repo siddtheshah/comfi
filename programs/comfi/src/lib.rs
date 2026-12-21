@@ -53,17 +53,15 @@ pub mod comfi {
 
     pub fn initialize_global_config(
         ctx: Context<InitializeGlobalConfig>,
-        quote_authority: Pubkey,
     ) -> Result<()> {
-        deployer::deployer_handlers::initialize_global_config(ctx, quote_authority)
+        deployer::deployer_handlers::initialize_global_config(ctx)
     }
 
     pub fn update_global_config(
         ctx: Context<UpdateGlobalConfig>,
         new_treasury_usdc: Pubkey,
-        new_quote_authority: Pubkey,
     ) -> Result<()> {
-        deployer::deployer_handlers::update_global_config(ctx, new_treasury_usdc, new_quote_authority)
+        deployer::deployer_handlers::update_global_config(ctx, new_treasury_usdc)
     }
 
     pub fn pause_new_pool_creation(ctx: Context<UpdateGlobalConfig>, paused: bool) -> Result<()> {
@@ -112,15 +110,6 @@ pub mod comfi {
         pool::pool_handlers::set_paused(ctx, paused)
     }
 
-    pub fn run_sponsored_set_alias(
-        ctx: Context<RunSponsoredSetAlias>,
-        quote: SponsorQuote,
-        alias_hash: [u8; 32],
-        encryption_public_key: [u8; 32],
-    ) -> Result<()> {
-        pool::pool_handlers::run_sponsored_set_alias(ctx, quote, alias_hash, encryption_public_key)
-    }
-
     pub fn roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
         pool::pool_handlers::roll_cycle(ctx)
     }
@@ -143,11 +132,6 @@ pub mod comfi {
     #[cfg(any(test, feature = "testing"))]
     pub fn test_finalize_proposal(ctx: Context<TestFinalizeProposal>) -> Result<()> {
         pool::pool_handlers::test_finalize_proposal(ctx)
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn test_reset_member_allowance(ctx: Context<TestMemberOnly>) -> Result<()> {
-        pool::pool_handlers::test_reset_member_allowance(ctx)
     }
 
     pub fn request_withdrawal(ctx: Context<RequestWithdrawal>, args: WithdrawalArgs) -> Result<()> {
@@ -369,22 +353,6 @@ pub enum ComfiError {
     InvalidCycleDuration,
     #[msg("The current funding cycle has not ended.")]
     CycleNotReady,
-    #[msg("Sponsor quote action is not permitted by this instruction.")]
-    WrongSponsoredAction,
-    #[msg("Sponsor quote is for a different pool.")]
-    QuotePoolMismatch,
-    #[msg("Sponsor quote is for a different member.")]
-    QuoteMemberMismatch,
-    #[msg("Sponsor quote has expired.")]
-    QuoteExpired,
-    #[msg("Sponsor charge exceeds this pool's action limit.")]
-    SponsorChargeTooHigh,
-    #[msg("Sponsor charge would exceed the member's cycle allowance.")]
-    ActionAllowanceExceeded,
-    #[msg("Missing the required preceding Ed25519 quote verification.")]
-    MissingQuoteVerification,
-    #[msg("Sponsor quote signature or signed message is invalid.")]
-    InvalidQuoteSignature,
     #[msg("This pool is not enabled for testing.")]
     TestingNotEnabled,
     #[msg("Proposal deadline must be between 1 and 366 cycles.")]

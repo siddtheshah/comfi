@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { PublicKey } from '@solana/web3.js'
 
 function pool(id: number) {
-  const data = Buffer.alloc(206)
+  const data = Buffer.alloc(616)
   createHash('sha256').update('account:Pool').digest().copy(data, 0, 0, 8)
   data.writeBigUInt64LE(BigInt(id), 40)
   data.writeUInt32LE(24, 112)
@@ -109,7 +109,7 @@ test('balance refresh uses the selected RPC and ignores a late previous-network 
     ['https://api.devnet.solana.com/', 9],
   ] as const) {
     const mint = new PublicKey(Buffer.alloc(32, balance))
-    const configData = Buffer.alloc(146)
+    const configData = Buffer.alloc(114)
     createHash('sha256').update('account:GlobalConfig').digest().copy(configData, 0, 0, 8)
     mint.toBuffer().copy(configData, 40)
     const mintData = Buffer.alloc(82)

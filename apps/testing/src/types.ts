@@ -1,5 +1,5 @@
 export interface WalletInfo {
-  name: 'administrator' | 'creator' | 'member2' | 'quote-authority'
+  name: 'administrator' | 'creator' | 'member2'
   label: string
   publicKey: string
   solBalance: string
@@ -12,7 +12,6 @@ export interface GlobalConfigInfo {
   address: string
   usdcMint: string
   treasuryUsdc: string
-  quoteAuthority: string
   nextPoolId: number
   pausedNewPools: boolean
 }
@@ -33,8 +32,6 @@ export interface PoolInfo {
   currentCycle: number
   cycleDurationSeconds: number
   cycleStartedAt: number
-  actionAllowancePerCycle: string
-  maxSponsoredActionCharge: string
   nextRequestId: number
   nextProposalId: number
   testingEnabled: boolean
@@ -80,8 +77,6 @@ export interface MemberInfo {
   aliasHashHex: string
   encryptionPubKeyHex: string
   aliasVersion: number
-  allowanceCycle: number
-  actionAllowanceUsed: string
   spendLimit?: string
   spentCurrentCycle?: string
   isPaused?: boolean
@@ -127,17 +122,6 @@ export interface WithdrawalRequestInfo {
   justificationHashHex: string
   requiresProposal: boolean
   status: 'Pending' | 'Spent' | 'Cancelled'
-}
-
-export interface SponsorQuoteResult {
-  quoteId: string
-  pool: string
-  member: string
-  action: string
-  chargeUsdc: string
-  expiresAt: string
-  signature: string
-  verified: boolean
 }
 
 export interface SystemStatus {

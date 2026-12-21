@@ -6,7 +6,7 @@ use anchor_spl::{
     token::{self, Mint, Token, TokenAccount},
 };
 
-/// Optional SOL budget, independent of pool USDC and routine action allowances.
+/// Optional SOL budget for enrollment, independent of the pool USDC vault.
 #[account]
 #[derive(InitSpace)]
 pub struct EnrollmentBudget {

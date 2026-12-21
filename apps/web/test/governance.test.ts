@@ -17,7 +17,7 @@ test('closure preparation rejects an incomplete member chain before sending a tr
   const owner = new PublicKey(programId)
   const pool = new PublicKey(poolAddress)
   const vault = new PublicKey(snapshot().pool.vault)
-  const data = Buffer.alloc(632)
+  const data = Buffer.alloc(616)
   const connection = {
     getAccountInfo: async () => ({ owner, data, executable: false, lamports: 1, rentEpoch: 0 }),
   }

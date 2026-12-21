@@ -6,9 +6,8 @@ import * as anchor from '@coral-xyz/anchor'
 import BN from 'bn.js'
 import { createMint, getAccount, getOrCreateAssociatedTokenAccount, mintTo } from '@solana/spl-token'
 import { Connection, Keypair, LAMPORTS_PER_SOL, PACKET_DATA_SIZE, PublicKey } from '@solana/web3.js'
-import { canonicalQuote, HmacSha256QuoteSigner, InMemorySponsorPolicyRepository, SponsorQuoteService } from '@comfi/sponsor-api'
 import { prepareClosureClaims } from '../../../shared/closure-claims.ts'
-import type { ExecutionMode, GlobalConfigInfo, MemberInfo, PoolInfo, ProposalInfo, SponsorQuoteResult, SystemStatus, WalletInfo, WithdrawalRequestInfo } from '../types.js'
+import type { ExecutionMode, GlobalConfigInfo, MemberInfo, PoolInfo, ProposalInfo, SystemStatus, WalletInfo, WithdrawalRequestInfo } from '../types.js'
 
 export function parseExecutionMode(mode: any): ExecutionMode {
   if (!mode) return 'on_deadline'
@@ -462,13 +461,11 @@ export async function getLocalWallets(): Promise<{
   administrator: Keypair
   creator: Keypair
   member2: Keypair
-  quoteAuthority: Keypair
 }> {
   const administrator = await loadKeypair('administrator')
   const creator = await loadKeypair('creator', Keypair.fromSeed(Uint8Array.from({ length: 32 }, () => 7)).secretKey.slice(0, 32))
   const member2 = await loadKeypair('member2', Keypair.fromSeed(Uint8Array.from({ length: 32 }, () => 42)).secretKey.slice(0, 32))
-  const quoteAuthority = await loadKeypair('quote-authority')
-  return { administrator, creator, member2, quoteAuthority }
+  return { administrator, creator, member2 }
 }
 
 async function getProgram(): Promise<any> {
@@ -500,7 +497,6 @@ export async function getSystemStatus(): Promise<SystemStatus> {
       address: globalPda.toBase58(),
       usdcMint: '',
       treasuryUsdc: '',
-      quoteAuthority: '',
       nextPoolId: 0,
       pausedNewPools: false,
     }
@@ -510,7 +506,6 @@ export async function getSystemStatus(): Promise<SystemStatus> {
       address: globalPda.toBase58(),
       usdcMint: globalAccount.usdcMint.toBase58(),
       treasuryUsdc: globalAccount.treasuryUsdc.toBase58(),
-      quoteAuthority: globalAccount.quoteAuthority.toBase58(),
       nextPoolId: Number(globalAccount.nextPoolId),
       pausedNewPools: Boolean(globalAccount.pausedNewPools),
     }
@@ -520,7 +515,6 @@ export async function getSystemStatus(): Promise<SystemStatus> {
     { name: 'administrator', label: 'Administrator', kp: wallets.administrator },
     { name: 'creator', label: 'Demo Creator / Member 1', kp: wallets.creator },
     { name: 'member2', label: 'Test Member 2', kp: wallets.member2 },
-    { name: 'quote-authority', label: 'Quote Authority', kp: wallets.quoteAuthority },
   ]
 
   const walletsMap: Record<string, WalletInfo> = {}
@@ -582,8 +576,6 @@ export async function getSystemStatus(): Promise<SystemStatus> {
         currentCycle: Number(p.currentCycle),
         cycleDurationSeconds: Number(p.cycleDurationSeconds),
         cycleStartedAt: Number(p.cycleStartedAt),
-        actionAllowancePerCycle: formatUsdc(p.actionAllowancePerCycle.toString()),
-        maxSponsoredActionCharge: formatUsdc(p.maxSponsoredActionCharge.toString()),
         nextRequestId: Number(p.nextRequestId),
         nextProposalId: Number(p.nextProposalId),
         testingEnabled: Boolean(p.testingEnabled),
@@ -673,8 +665,6 @@ export async function getPoolDetails(poolAddress: string): Promise<{
         aliasHashHex: Buffer.from(m.aliasHash).toString('hex'),
         encryptionPubKeyHex: Buffer.from(m.encryptionPublicKey).toString('hex'),
         aliasVersion: Number(m.aliasVersion),
-        allowanceCycle: Number(m.allowanceCycle),
-        actionAllowanceUsed: formatUsdc(m.actionAllowanceUsed.toString()),
         spendLimit,
         spentCurrentCycle,
         isPaused: Boolean(m.isPaused),
@@ -831,7 +821,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       const [programData] = PublicKey.findProgramAddressSync([programId.toBuffer()], bpfLoaderUpgradeable)
 
       const tx = await program.methods
-        .initializeGlobalConfig(wallets.quoteAuthority.publicKey)
+        .initializeGlobalConfig()
         .accounts({
           administrator: wallets.administrator.publicKey,
           usdcMint: mint,
@@ -902,8 +892,6 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         votingPeriodSeconds = 604800,
         timelockSeconds = 86400,
         cycleDurationSeconds = 2592000,
-        actionAllowancePerCycle = 5,
-        maxSponsoredActionCharge = 1,
       } = payload
 
       const program = await getProgram()
@@ -942,8 +930,6 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           votingPeriodSeconds: new BN(votingPeriodSeconds),
           timelockSeconds: new BN(timelockSeconds),
           cycleDurationSeconds: new BN(cycleDurationSeconds),
-          actionAllowancePerCycle: new BN(BigInt(Math.floor(actionAllowancePerCycle * 1e6)).toString()),
-          maxSponsoredActionCharge: new BN(BigInt(Math.floor(maxSponsoredActionCharge * 1e6)).toString()),
           creatorAliasHash: Array(32).fill(0),
           creatorEncryptionPublicKey: Array(32).fill(0),
           testingEnabled: payload.testingEnabled ?? true,
@@ -1304,30 +1290,6 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         .rpc()
 
       return { tx, pool: poolAddress, proposal: proposalAddress }
-    }
-
-    case 'test_reset_member_allowance': {
-      const { poolAddress, walletName = 'creator' } = payload
-      if (!poolAddress) throw new Error('Missing poolAddress for test_reset_member_allowance')
-      const targetWallet = wallets[walletName as keyof typeof wallets]
-      if (!targetWallet) throw new Error(`Invalid walletName: ${walletName}`)
-
-      const poolPubkey = new PublicKey(poolAddress)
-      const [memberPda] = PublicKey.findProgramAddressSync(
-        [Buffer.from('member'), poolPubkey.toBuffer(), targetWallet.publicKey.toBuffer()],
-        programId
-      )
-
-      const program = await getProgram()
-      const tx = await program.methods
-        .testResetMemberAllowance()
-        .accounts({
-          pool: poolPubkey,
-          member: memberPda,
-        })
-        .rpc()
-
-      return { tx, pool: poolAddress, member: memberPda.toBase58() }
     }
 
     case 'create_proposal': {
@@ -1905,55 +1867,6 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         .rpc()
 
       return { tx, request: requestAddress, amount: requestAccount.amount.toString() }
-    }
-
-    case 'sponsor_quote': {
-      const { poolAddress, memberAddress, action = 'set_alias', chargeAtomic = '900' } = payload
-      if (!poolAddress || !memberAddress) throw new Error('Missing poolAddress or memberAddress for sponsor_quote')
-
-      const policies = new InMemorySponsorPolicyRepository()
-      policies.upsertPool({
-        pool: poolAddress,
-        treasuryUsdcAccount: '7xLyWQHj83iVL161iwpByc8TJZbxEhBJ1nnyfKbSGT1D',
-        sponsoredEnrollmentSlots: 5,
-        memberCap: 24,
-        currentMemberCount: 1,
-        minimumJoinDepositAtomic: '10000000',
-        actionAllowanceRemainingAtomicByMember: { [memberAddress]: '5000000' },
-        actionChargeCapAtomicByKind: { [action]: '2000000' },
-      })
-      const signer = new HmacSha256QuoteSigner('dev-secret-quote-authority', 'ComFiQuoteAuthority')
-      const service = new SponsorQuoteService({
-        programId: poolAddress,
-        signer,
-        policies,
-        actionPricing: { chargeFor: () => chargeAtomic },
-        enrollmentPricing: { quoteCapacityIncrease: ({ additionalSponsoredSlots }) => String(additionalSponsoredSlots * 250000) },
-        now: () => new Date(),
-        nextQuoteId: () => `quote-${Date.now()}`,
-      })
-
-      const signed = await service.issueActionQuote({
-        pool: poolAddress,
-        member: memberAddress,
-        action,
-        actionDigest: 'e'.repeat(64),
-      })
-
-      const verified = await signer.verify!(canonicalQuote(signed.quote), signed.signature)
-
-      const result: SponsorQuoteResult = {
-        quoteId: signed.quote.quoteId,
-        pool: signed.quote.pool,
-        member: signed.quote.member,
-        action: signed.quote.action,
-        chargeUsdc: formatUsdc(signed.quote.chargeUsdc),
-        expiresAt: signed.quote.expiresAt,
-        signature: signed.signature,
-        verified,
-      }
-
-      return result
     }
 
     default:

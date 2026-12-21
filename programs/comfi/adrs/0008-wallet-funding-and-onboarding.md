@@ -99,11 +99,14 @@ Members can use ComFi without a permanent sponsor service. They manage a
 small SOL balance and may see an extra wallet prompt. A swap can succeed
 even when the subsequent pool action fails.
 
-## Implementation References
+## Deployment and implementation
 
-The current [pool program](../src/pool.rs) charges the joining user for
-member account creation and supports sponsored alias updates. The
-[sponsor API](../../../services/sponsor-api/README.md) issues enrollment
-quotes that the program cannot yet verify. These paths require migration.
-The web client already has [balance queries](../../../apps/web/src/in-browser-wallet.ts)
-and [Copilot execution settings](../../../apps/web/src/copilot-engine.ts).
+The [existing devnet deployments](../../../fixtures/devnet/README.md) are
+obsolete. Start with fresh accounts and the matching IDL. There is no account
+migration or compatibility path. GlobalConfig no longer stores a quote
+authority. Pool and Member no longer store action pricing or allowances.
+
+[Enrollment](../src/enrollment.rs) uses a dedicated SOL budget and the
+signatures of both the joining member and payer. The [sponsor API](../../../services/sponsor-api/README.md)
+provides off-chain enrollment and capacity estimates. Ordinary actions such
+as `set_alias` require no quote or treasury transfer.

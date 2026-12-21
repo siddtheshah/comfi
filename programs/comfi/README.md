@@ -39,11 +39,7 @@ deployment check. Do not deploy to Devnet or Mainnet without explicit approval.
 - One `VoteReceipt` PDA prevents double voting. Proposal approval is delayed by
   an explicit timelock.
 
-This scaffold is **not audited** and must not manage production funds. The
-allowlisted alias-update path verifies sponsor quotes; enrollment-cap quote
-payment, member removal, and governance execution for role/action-allowance
-changes remain intentionally deferred to reviewed follow-up work instead of
-granting an administrator a shortcut around governance.
+This scaffold is **not audited** and must not manage production funds.
 
 ## Public instruction contract
 
@@ -61,8 +57,8 @@ granting an administrator a shortcut around governance.
 | `create_proposal`, `vote`, `finalize_proposal` | eligible member | Creates, votes on, then resolves an action after deadline/timelock. |
 | `execute_spender_limit` | any executor + passed `SetSpenderLimit` proposal | Creates/updates the spender's current-cycle cap. |
 | `spend` | eligible executor, requester's member/cycle, optional passed proposal | Performs the guarded vault transfer. |
-| `set_alias`, `roll_cycle` | member / any cranker signer | Unsponsored alias update / advances a monotonic accounting cycle. |
-| `run_sponsored_set_alias` | member + sponsor quote | Verifies a preceding Ed25519 sponsor quote, charges the vault-to-treasury USDC fee, then updates opaque alias metadata atomically. |
+| `set_alias`, `roll_cycle` | member / any cranker signer | Member-funded alias update / advances a monotonic accounting cycle. |
+| `sponsored_join_pool` | member and funded payer | Uses an approved enrollment slot and reimburses capped joining costs from the enrollment budget. |
 
 Clients should derive accounts from the PDA seeds documented beside each account
 type in `src/lib.rs`, fetch the pool's vault ATA from `Pool.vault`, and pass
@@ -97,32 +93,6 @@ surplus, the program reconciles the balance when an active creator is the sole
 linked member. It excludes unpaid eviction escrow from the aggregate reserve.
 Older pools that still have multiple linked members need a verified
 reconciliation of member balances before the missing principal can be assigned.
-
-### Sponsored instruction layout
-
-The sponsor API response maps to `SponsorQuote` as follows: `quoteId` is a
-32-byte identifier, `pool` and `member` are PDAs, `action` is currently the
-allowlisted `SetAlias` enum value, `chargeUsdc` is `u64`, and `expiresAt` is an
-`i64` Unix timestamp. `treasuryUsdc` is included in the signed bytes to prevent
-redirection. The API's `signature` is not accepted as an ordinary instruction
-argument: the client must put it in an Ed25519-program instruction immediately
-before `run_sponsored_set_alias`; the program reads that instruction and checks
-its signer and exact signed message against `GlobalConfig.quote_authority`. A
-`SponsorQuoteReceipt` PDA makes each `quoteId` single-use.
-
-This gives the frontend/API a stable construction order:
-
-1. Ask the sponsor API for `{ quoteId, pool, member, action, chargeUsdc,
-   expiresAt, signature }`.
-2. Serialize the corresponding `SponsorQuote` using Anchor/Borsh and create
-   one Ed25519 verification instruction from its signature.
-3. Append `run_sponsored_set_alias(quote, aliasHash, encryptionPublicKey)` in
-   the same transaction, directly after that verification instruction.
-
-Sponsored alias changes require active membership and funding for the current
-cycle. Active members can update their alias directly without current funding.
-The program independently checks the signed pool, member, action, expiry,
-charge cap, member allowance, treasury, and quote signer before its CPI charge.
 
 ## Architecture Decision Records (ADRs)
 

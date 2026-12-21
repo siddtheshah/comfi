@@ -154,9 +154,10 @@ export function decodeProposal(address: string, bytes: Uint8Array, automationPro
 }
 export function decodeVotingMember(address: string, bytes: Uint8Array): VotingMember {
   new PublicKey(address)
+  if (bytes.length !== 317) throw new Error('Truncated or unsupported Member account')
   const r = new Reader(bytes, 'Member')
   const pool = r.key(), wallet = r.key(), role = r.enum(['Member', 'Spender', 'Admin']), isFunded = r.bool(), depositedTotal = r.u64()
-  r.take(32 + 32 + 4 + 8 + 8 + 1)
+  r.take(32 + 32 + 4 + 1)
   const surplusAmount = r.u64()
   const totalWithdrawn = r.u64()
   const closureClaimed = r.bool()

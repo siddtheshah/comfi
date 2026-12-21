@@ -94,7 +94,7 @@ async function poolCreationInstruction(
   const [global] = PublicKey.findProgramAddressSync([seed('global')], program)
   const vault = tokenAddress(pool, mint)
   const data = Buffer.concat([await tag('global:create_pool'), integer(BigInt(params.memberCap), 4), integer(minimum), integer(obligation), integer(deposit), integer(enrollmentFee),
-    integer(BigInt(params.voteThreshold), 4), integer(604800n), integer(86400n), integer(BigInt(params.cycleDays) * 86400n), integer(5_000_000n), integer(1_000_000n),
+    integer(BigInt(params.voteThreshold), 4), integer(604800n), integer(86400n), integer(BigInt(params.cycleDays) * 86400n),
     Buffer.alloc(64), Buffer.from([0]), integer(1n), integer(1n), integer(2n), Buffer.from([0, 0, 0])])
   const keys = [wallet, global, source, treasury, pool, vault, mint, member, TOKEN_PROGRAM, ASSOCIATED_TOKEN_PROGRAM, SystemProgram.programId, SYSVAR_RENT_PUBKEY]
     .map((pubkey, i) => ({ pubkey, isSigner: i === 0, isWritable: [0, 1, 2, 3, 4, 5, 7].includes(i) }))
@@ -107,10 +107,10 @@ export async function poolSetupTransaction(connection: Connection, program: Publ
   const [global] = PublicKey.findProgramAddressSync([seed('global')], program)
   const [deployment, config] = await connection.getMultipleAccountsInfo([program, global], 'confirmed')
   if (!deployment?.executable || !config || !config.owner.equals(program)) throw new Error('Initialize and deploy ComFi on this localnet before pool setup.')
-  if (config.data.length !== 146 || !same(config.data.subarray(0, 8), await tag('account:GlobalConfig'))) throw new Error('Invalid global pool configuration.')
-  if (config.data[136] !== 0) throw new Error('New pool creation is paused.')
+  if (config.data.length !== 114 || !same(config.data.subarray(0, 8), await tag('account:GlobalConfig'))) throw new Error('Invalid global pool configuration.')
+  if (config.data[104] !== 0) throw new Error('New pool creation is paused.')
   const mint = new PublicKey(config.data.subarray(40, 72)), treasury = new PublicKey(config.data.subarray(72, 104))
-  const id = new DataView(config.data.buffer, config.data.byteOffset, config.data.byteLength).getBigUint64(137, true)
+  const id = new DataView(config.data.buffer, config.data.byteOffset, config.data.byteLength).getBigUint64(105, true)
   const [pool] = PublicKey.findProgramAddressSync([seed('pool'), integer(id)], program)
   const source = tokenAddress(wallet, mint)
   const member = creatorMember(program, pool, wallet)
