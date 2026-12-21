@@ -41,7 +41,7 @@ Keep the [pool interface](programs/comfi/adrs/0007-pool-service-automations.md) 
 
 <a id="5-browser-based-delegated-ai-pool-assistant-comfi-copilot-appsweb"></a>
 
-- [ ] Move copilot capabilities to browser extension panel.
+- [ ] [Claimed: Subagent-Copilot-Panel | Deadline: 2026-12-21T22:38:00Z] Move copilot capabilities to browser extension panel.
 - [ ] Define automation capabilities ('propose', 'submit', 'reject') based on user policy.
 - [ ] Ensure browser extension gets permission lease from user's actual wallet to act.
 - [ ] Record confirmed actions and failures in the audit log.
