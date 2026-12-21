@@ -1,112 +1,100 @@
-# ADR 0008: Member Wallet Funding and Sponsored Pool Onboarding
+# ADR 0008: Member Wallet Funding and Onboarding
 
 ## Status
 
-Accepted — 2026-12-21. Implementation is tracked in [TASKLIST.md](../../../TASKLIST.md).
+Accepted — 2026-12-21. Revised under [ADR 0009](0009-execution-and-fee-payers.md).
+This replaces pool-sponsored joins and automatic reserve top-ups in the original
+decision. See the [backlog](../../../TASKLIST.md) for outstanding changes.
 
 ## Context and Problem Statement
 
-Members contribute USDC, but Solana charges fees in SOL. A new member may
-have enough USDC to join and no SOL to create the required accounts. Pools
-want to help people join while members retain control of their wallets and
-pay for their own subsequent transactions.
+Members contribute USDC and pay Solana network fees in SOL. A wallet can hold
+enough USDC for a contribution and still lack the SOL to join. Members need to
+know the shortfall before signing and be able to retry without changing their
+contribution.
 
 ## Decision Drivers
 
-Keep existing wallets usable, limit pool expenses to approved onboarding
-costs and let members acquire SOL without giving anyone continuing access
-to personal funds.
+Keep existing wallets usable, preserve member control over both assets and
+keep conversion, liquidity and fee sponsorship outside pool operations.
 
 ## Considered Options
 
-Routine pool reimbursement requires sponsor pricing and allowance accounting
-for everyday actions. Requiring every member to obtain SOL independently
-adds friction at enrollment. We choose optional pool sponsorship at enrollment
-and wallet-funded transactions thereafter.
+Pool-sponsored enrollment requires a funded SOL budget and a separate payer.
+Embedding a swap in the contribution flow adds pricing, approvals and recovery
+for partial completion. We choose wallet-managed balances and an explicit
+funding check for every member action, including the first join.
 
 ## Decision Outcome
 
 ### Bring your own wallet
 
-Members can connect a compatible external Solana wallet without importing a
-seed phrase or creating a ComFi wallet. ComFi prepares the transaction and
-the member reviews and signs it in their chosen wallet. Copilot can suggest
-actions and prepare drafts. Neither Copilot, a sponsor nor a swap provider
-may sign for the member or use a standing spending permission. Remove
-delegated execution modes and ignore previously saved delegation settings.
+Connect a compatible external wallet without importing keys or creating a
+ComFi wallet. The member reviews and signs each transaction in their selected
+wallet. Copilot can advise and prepare drafts. Remove delegated execution
+modes and ignore previously saved delegation settings.
 
-This narrows the fee-payer choices for routine member actions in
+This narrows the member fee-payer options in
 [ADR 0005](0005-user-accounts-wallet-authority-and-social-verification.md).
-Executing an already authorized [withdrawal ticket](0006-passkey-user-account-administration-and-withdrawal-tickets.md),
-running a permissionless crank and operating a [pool automation](0007-pool-service-automations.md)
-under its own authority remain separate from signing as a member.
+Executing an already authorized [withdrawal ticket](0006-passkey-user-account-administration-and-withdrawal-tickets.md)
+or cranking eligible work grants no authority to sign as the member.
 
-### Sponsored enrollment
+### Check funding before approval
 
-A pool can cover an eligible join's network fee and required account creation
-costs, including a USDC token account when needed. A funded payer supplies
-SOL up front. The joining wallet still signs the join and authorizes any
-personal deposit. Sponsorship grants no membership, voting or spending rights
-to the payer and does not fund a personal SOL reserve.
+1. Build the requested transaction for the selected wallet and network.
+   Estimate the transaction fee and required account creation costs, including
+   membership and token accounts when applicable. Show SOL balance, estimated
+   debit, any required remaining balance, and the full USDC contribution and
+   applicable USDC charges separately.
+2. The joining wallet funds its own enrollment. Preserve admission, invitation,
+   capacity and minimum deposit rules. Retire sponsored slots, fee allowances,
+   enrollment quotes and reimbursement. A zero-SOL join requires funding first.
+3. If SOL is insufficient, show the exact estimated shortfall and the wallet
+   address on the selected network. Offer cancellation and a balance recheck.
+   Do not sign, initiate a swap, reduce the deposit or debit the pool.
+4. On retry, refresh balances, eligibility, fees, account state and blockhash.
+   Require fresh approval. Check any uncertain prior submission before resending.
 
-Enforce eligibility, available slots and approved sponsorship limits on-chain.
-Consume a slot once, atomically with successful enrollment. Keep enrollment
-and capacity management separate from routine action pricing. If sponsorship
-is unavailable, show the cost and offer a self-funded join or cancellation.
+### Wallet conversions
 
-### Personal network reserve
+External wallet users manage SOL and USDC in their chosen wallet. Offer
+USDC ↔ native SOL conversion as a standalone ComFi browser wallet feature,
+available without selecting a pool. The user chooses the direction and amount.
+Show the source, destination, full debit, fees, minimum received and expiration
+before explicit approval. Refresh balances on confirmation. Completing a swap
+never submits a pending pool action.
 
-For ordinary member transactions, the member pays fees in SOL. Retire
-routine sponsor quotes, quote receipts and pool-funded action allowances.
-No deployment key or ComFi quote signer participates in a personal swap.
-
-1. Estimate the SOL needed for fees and account creation. Check the paying
-   wallet's native SOL balance. Skip conversion when sufficiently funded.
-2. With the user's opt-in, prepare a USDC-to-native-SOL swap when the reserve
-   is low. For contributions, cap the suggested spend at a small percentage
-   of the contribution and the amount needed to refill the reserve, whichever
-   is lower. For other actions offer a separately priced top-up. The percentage
-   and reserve target are wallet preferences.
-3. Show the personal USDC source, contribution, additional swap spend, total
-   debit, fees and minimum SOL output to the same wallet. Preserve the full
-   contribution. If the cap or available funds are insufficient, ask the
-   member to revise the top-up or fund the wallet directly.
-4. Obtain wallet approval for every transaction. When a swap confirms
-   separately, refresh balances before preparing or retrying the pool action.
-   Unused SOL stays in the wallet even if the member cancels the next step.
-
-[Solana deducts fees before execution](https://solana.com/developers/docs/core/fees/fee-structure).
-If the wallet cannot pay for the swap itself, offer an eligible gasless swap
-with a separate fee payer or a direct SOL deposit. Never assume a route
-exists for a small amount. Members can always fund SOL independently.
+No exchange provider is selected here. If the wallet cannot pay the swap fee,
+do not assume a gasless route exists. Always allow direct funding. Providers
+must never use pool funds, deployment keys or standing access to member assets.
 
 ## Threat Model and Attack Mitigations
 
-Check the quoted mints, input limit, output destination, minimum received
-and expiry against the proposed swap before signing. Reject unexpected
-transfers and delegate approvals. A changed quote requires fresh consent.
-Check confirmation status before retrying an uncertain submission.
+Reject wallet or network changes during review and invalid RPC estimates.
+For standalone swaps, validate the actual transaction against the quoted mints,
+input ceiling, destination, minimum output and expiry. Reject unexpected
+transfers and delegate approvals. Changed terms require fresh consent.
+Reconcile ambiguous submissions before retrying a conversion.
 
 ## Invariants and Properties
 
-- Paying fees never authorizes a member action or a transfer of member funds.
-- A reserve top-up spends only the selected wallet's personal USDC.
-- An ordinary member transaction cannot charge the pool for network costs.
+- The signing wallet pays for its own member actions. The pool holds no
+  enrollment SOL budget.
+- The requested contribution remains intact. Pool actions have no swap or
+  quote dependency.
+- Paying fees never grants membership, voting or transfer authority.
 
 ## Consequences
 
-Members can use ComFi without a permanent sponsor service. They manage a
-small SOL balance and may see an extra wallet prompt. A swap can succeed
-even when the subsequent pool action fails.
+Members must obtain SOL before their first transaction. A user can fund a
+wallet independently and return to the same action. Pool availability does
+not depend on a swap provider or enrollment service.
 
-## Deployment and implementation
+## Implementation References
 
-The [existing devnet deployments](../../../fixtures/devnet/README.md) are
-obsolete. Start with fresh accounts and the matching IDL. There is no account
-migration or compatibility path. GlobalConfig no longer stores a quote
-authority. Pool and Member no longer store action pricing or allowances.
-
-[Enrollment](../src/enrollment.rs) uses a dedicated SOL budget and the
-signatures of both the joining member and payer. The [sponsor API](../../../services/sponsor-api/README.md)
-provides off-chain enrollment and capacity estimates. Ordinary actions such
-as `set_alias` require no quote or treasury transfer.
+The current [enrollment program](../src/enrollment.rs) and
+[sponsor API](../../../services/sponsor-api/README.md) still support the earlier
+model. The [wallet](../../../apps/web/src/wallet.tsx) currently includes a
+[reserve quote flow](../../../apps/web/RESERVE.md). Retain cost estimation and
+remove the coupled conversion path. The [old devnet deployments](../../../fixtures/devnet/README.md)
+remain obsolete. Use fresh accounts and matching IDLs.

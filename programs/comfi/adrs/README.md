@@ -25,7 +25,8 @@ Architecture Decision Records (ADRs) capture important architectural decisions a
 | [0005](0005-user-accounts-wallet-authority-and-social-verification.md) | User Accounts, Wallet Selection, and Social Verification | Proposed | 2026-10-04 |
 | [0006](0006-passkey-user-account-administration-and-withdrawal-tickets.md) | Passkey Authorization for User Account Administration and Withdrawal Tickets | Proposed | 2026-10-04 |
 | [0007](0007-pool-service-automations.md) | Pool Automations | Proposed | 2026-12-07 |
-| [0008](0008-wallet-funding-and-onboarding.md) | Member Wallet Funding and Sponsored Pool Onboarding | Accepted | 2026-12-21 |
+| [0008](0008-wallet-funding-and-onboarding.md) | Member Wallet Funding and Onboarding | Accepted | 2026-12-21 |
+| [0009](0009-execution-and-fee-payers.md) | Execution, Fee Payers and Crank Rewards | Accepted | 2026-12-21 |
 
 ## ADR Template
 

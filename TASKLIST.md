@@ -2,7 +2,11 @@
 
 ## Execution and fees
 
+Follow [ADR 0009](programs/comfi/adrs/0009-execution-and-fee-payers.md). Completed entries record earlier work, including designs since replaced.
+
 - [ ] [Claimed: Codex-Execution | Deadline: 2026-12-21T17:00:45Z] Record the execution and fee-payer decision, revise ADRs 0007 and 0008, and plan the automation, pool and wallet changes.
+- [ ] Replace rollover lamport reimbursements with an optional governance-set USDC reward, disabled by default. Account for the expense without touching protected surplus or claims. Test multi-batch completion, concurrent crankers, duplicate calls, insufficient funds and automatic closure. Allow unpaid progress.
+- [ ] Update the cycle keeper, console and web views to show the SOL payer, eligible USDC reward and actual settlement. Reconcile uncertain submissions by pool and ending cycle. Verify a nonmember can crank without gaining spending or voting rights.
 
 ## Wallets and onboarding
 
@@ -13,13 +17,21 @@ Follow [ADR 0008](programs/comfi/adrs/0008-wallet-funding-and-onboarding.md) for
 - [x] [Completed: Codex-Enrollment] Implement pool-sponsored enrollment with a separate fee and account creation payer. Enforce eligibility, slot limits and approved costs on-chain. Test a zero-SOL join, duplicate claims, exhausted capacity and missing member consent.
 - [x] [Completed: Codex-Retirement] Retire routine sponsored actions across the program, sponsor API, clients and testing console. Mark existing devnet contracts obsolete without migration or backwards compatibility, retain enrollment support and verify ordinary actions need no sponsor quote or pool reimbursement.
 - [x] [Completed: Codex-Reserve] Estimate fees and account creation costs before signing. Offer optional, capped percentage-based USDC-to-SOL top-ups from personal funds. Show the full debit and minimum SOL received. Preserve the requested contribution.
-- [ ] Test sufficient SOL, low SOL, zero SOL with and without a gasless route, expired quotes, rejected signatures and retries after a confirmed swap. Verify no duplicate conversion or pool debit.
+- [ ] Remove the reserve quote and swap flow from pool transactions. Keep fee and account creation estimates, show the SOL shortfall and support cancellation and recheck. Test sufficient, low and zero SOL, wallet changes and retry after funding with the full contribution preserved and no swap call.
+- [ ] Retire pool-sponsored enrollment, SOL budgets and the enrollment quote service across the program, IDL, workspaces, clients, fixtures and docs. Preserve admission rules and member signatures. Verify wallet-funded joins and invitations, including insufficient SOL and duplicate attempts.
+- [ ] Add standalone USDC ↔ native SOL swaps to the ComFi browser wallet. Select and document a provider and supported networks. Test both directions without a pool, quote validation, no route, insufficient SOL, rejection, expiry and ambiguous confirmation. Verify no duplicate swap or automatic pool action.
 
 ## Pool automations
 
 Keep the [pool interface](programs/comfi/adrs/0007-pool-service-automations.md) limited to governance, installation, spending authorization and settlement. Providers decide when to request payment and how to fulfil a purchase.
 
 - [x] [Completed: Codex-Cycle] Let an active automation use a member-style USDC spender limit and withdrawal requests against the shared pool treasury without voting rights.
+- [ ] Move the reference booking and receipt providers to instance-owned USDC accounts. Request funds through the instance authority and verify funded-member settlement. Test cap exhaustion, wrong destinations and revoked grants. Keep merchant payments distinct from instance funding.
+- [ ] Remove the pool automation SOL vault, policies, governance actions, pull instructions and settlement accounts from the program and IDL. Update layouts, decoders and fixtures together. Preserve lifecycle checks, cycle limits, revocation and closure. Verify installation without a SOL allowance.
+- [ ] Add permissionless execution to the funded reference automations. Validate deadlines, evidence, beneficiaries and stable event IDs. Commit fulfillment records, USDC payouts and optional caller rewards atomically. Test early, duplicate, concurrent, forged and underfunded calls and payout rollback.
+- [ ] Build a provider keeper that discovers due work, pays SOL from its own wallet, monitors USDC funding and alerts on missed deadlines. Reconcile uncertain submissions before retry. Verify recovery after downtime and completion by an independent cranker.
+- [ ] Update automation adapters, governance previews, console, provider skill and guides for USDC funding and public cranks. Remove SOL allowance controls. Show cap, settled funds, caller costs, rewards and execution status separately.
+- [ ] Verify both reference services end to end on localnet with distinct member, provider and third-party wallets. Exercise funding, competing keepers, retries, deployment changes, uninstall and closure. Verify no pool SOL debit and no second pool withdrawal during execution.
 
 ## Copilot
 

@@ -40,6 +40,8 @@ For complete, step-by-step setup instructions—including toolchain prerequisite
 
 ## Pool automations
 
+The instructions below describe the current implementation. [ADR 0009](programs/comfi/adrs/0009-execution-and-fee-payers.md) records the transition to caller-paid fees, USDC-funded automations and permissionless cranks. See the [backlog](TASKLIST.md) for pending work.
+
 For USDC, install the provider on the pool, then open **Proposals → Create Proposal → SetSpenderLimit**. Select the active automation under **Target spender** and enter the USDC cap. The cap applies only to the cycle in which the proposal executes. Changing it preserves spending already recorded that cycle. Rollover requires a fresh grant, just as it does for members.
 
 The provider signs a withdrawal request. A funded member executes it from the pool treasury. A capped withdrawal pays the automation’s own USDC account in full. Paying a merchant directly requires an approved `ApproveWithdrawal` proposal. The automation has no membership or voting rights. Providers handle scheduling and fulfillment. For USDC-only providers, clear **Include a separate SOL allowance** when installing.
