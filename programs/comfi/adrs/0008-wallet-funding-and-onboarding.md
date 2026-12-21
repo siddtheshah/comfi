@@ -42,7 +42,8 @@ modes and ignore previously saved delegation settings.
 This narrows the member fee-payer options in
 [ADR 0005](0005-user-accounts-wallet-authority-and-social-verification.md).
 Executing an already authorized [withdrawal ticket](0006-passkey-user-account-administration-and-withdrawal-tickets.md)
-or cranking eligible work grants no authority to sign as the member.
+or cranking eligible work (whether via an open cranker or an automation's
+internally registered keeper) grants no authority to sign as the member.
 
 ### Check funding before approval
 
@@ -53,8 +54,8 @@ or cranking eligible work grants no authority to sign as the member.
    applicable USDC charges separately.
 2. The joining wallet always fronts its own SOL transaction fees and account
    creation costs. Preserve admission, invitation, capacity and minimum deposit
-   rules. Retire pool SOL enrollment budgets, separate fee payers, lamport
-   allowances and reimbursement. A pool may optionally fund a dedicated USDC
+   rules. Pool SOL enrollment budgets, separate fee payers, lamport allowances
+   and reimbursement are retired. A pool may optionally fund a dedicated USDC
    enrollment reward budget; joining through it performs a one-time association
    binding the new member wallet to its sponsoring pool and pays a small fixed
    USDC reward to compensate setup costs. A zero-SOL wallet still requires SOL
@@ -106,9 +107,21 @@ not depend on a swap provider or enrollment service.
 
 ## Implementation References
 
-The current [enrollment program](../src/enrollment.rs) and
-[sponsor API](../../../services/sponsor-api/README.md) still support the earlier
-model. The [wallet](../../../apps/web/src/wallet.tsx) currently includes a
-[reserve quote flow](../../../apps/web/RESERVE.md). Retain cost estimation and
-remove the coupled conversion path. The [old devnet deployments](../../../fixtures/devnet/README.md)
-remain obsolete. Use fresh accounts and matching IDLs.
+- [Sponsored enrollment](../src/enrollment.rs) already implements the simplified
+  one-time USDC-reward enrollment model (`fund_enrollment`, `cancel_enrollment`,
+  `sponsored_join_pool`, `EnrollmentBudget`, and global `SponsoredEnrollment`
+  member-to-pool association PDA), with the earlier pool SOL enrollment budgets
+  and separate enrollment fee payers retired.
+- The [sponsor API README](../../../services/sponsor-api/README.md) documents
+  this one-time USDC-reward enrollment flow, while the
+  [sponsor API service](../../../services/sponsor-api/src/index.ts) retains
+  off-chain enrollment and capacity quote signing (`POST /v1/quotes/enrollment`,
+  with on-chain quote verification unsupported).
+- The [wallet](../../../apps/web/src/wallet.tsx) (via
+  [reserve-flow.ts](../../../apps/web/src/reserve-flow.ts)) still includes the
+  coupled [reserve quote flow](../../../apps/web/RESERVE.md); keeping cost
+  estimation while removing the coupled conversion path from pool transactions
+  and adding standalone USDC ↔ native SOL swaps in the ComFi browser wallet are
+  tracked in the [backlog](../../../TASKLIST.md).
+- The [old devnet deployments](../../../fixtures/devnet/README.md) remain
+  obsolete. Use fresh accounts and matching IDLs.

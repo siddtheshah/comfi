@@ -8,12 +8,12 @@ Proposed — 2026-12-07. Revised 2026-12-21 under [ADR 0009](0009-execution-and-
 
 A pool should be able to install software from a service provider, vote on calls to that software, and authorize limited USDC spending. A court operator can use an automation to manage bookings and member access. A charity can use an automation to accept receipts and pay people outside the pool while its donor members retain governance.
 
-The pool handles installation, governance, spending authorization and USDC settlement. The provider handles scheduling, fulfillment and execution incentives.
+The pool handles installation, governance, spending authorization and USDC settlement. The provider handles scheduling, keeper access policy, fulfillment and execution incentives.
 
 ## Decision Drivers
 
-- Providers define their own application logic, receipt formats, and public instructions.
-- The pool decides what to install, which configuration to approve, how much USDC the automation may request within a cycle, and when to revoke that access.
+- Providers define their own application logic, receipt formats, public instructions, and internal keeper access policy (dedicated registered keeper or open crankers).
+- ComFi stays keeper-agnostic: the pool decides what to install, which configuration to approve, how much USDC the automation may request within a cycle, and when to revoke that access, without storing or enforcing who cranks an automation.
 - A provider can deploy instances for many pools. Each instance has its own parent, policy, and spending counters.
 
 ## Considered Options
@@ -31,8 +31,8 @@ The pool handles installation, governance, spending authorization and USDC settl
 | --- | --- |
 | `AutomationDeployerFactory` | The ComFi application registry of supported, versioned automation types. Each provider registers its own `AutomationDeployer` under a unique type ID. The factory routes draft validation and preparation to that deployer. Installing provider code into the app remains an explicit integration step. |
 | `AutomationDeployer` | A provider-controlled factory or registry. It creates an automation for a specified pool and publishes the implementation program, interface version, and instance address. Creating an instance gives it no treasury access. Pools can integrate deployers independently. |
-| `Automation` | A provider program's instance with an immutable `parent_pool`, a deployer reference, and provider-defined state. It implements the core methods and can expose additional instructions such as `post_receipt`, `book`, `claim`, or `on_event`. |
-| `AutomationInstallation` | A ComFi-owned link from one pool to one instance. It records the approved program deployment, instance and PDA authority, installation generation, configuration revision, and governance settings. It identifies the installation eligible for a separate USDC grant. |
+| `Automation` | A provider program's instance with an immutable `parent_pool`, a deployer reference, and provider-defined state (including any optional internal keeper policy). It implements the core methods and can expose additional instructions such as `post_receipt`, `book`, `claim`, or `on_event`. |
+| `AutomationInstallation` | A ComFi-owned link from one pool to one instance. It records the approved program deployment, instance and PDA authority, installation generation, configuration revision, and governance settings. It is keeper-agnostic (storing no keeper address or execution-caller policy) and identifies the installation eligible for a separate USDC grant. |
 
 Either the provider or a member can prepare the link. Only a passed pool proposal can activate it or grant an allowance. On installation ComFi verifies the program and instance, checks the instance's parent and authority derivation, and binds those values to the record. The factory can create another instance for a different pool, with independent authorization. An installed automation can submit a proposal scoped to its own link. It can propose a renewal, a configuration change, or an ordered batch of its own calls. Only eligible pool members vote. [ComFi proposal lifecycle](../src/pool.rs).
 
@@ -81,67 +81,121 @@ expiry or pool closure stops further pool spending. It cannot recover funds
 already paid out. The proposal must explain the treatment of outstanding
 commitments and unused funds on uninstall or closure.
 
-Expose a permissionless crank for scheduled work. Any wallet can submit it
-and pay SOL. The provider program checks the schedule, cutoff, evidence,
-beneficiary and available balance. It commits the effect, marks the operation
-complete and pays any advertised USDC reward from the automation's own funds
-in one transaction. The caller cannot use this path to settle a pool withdrawal.
-Provider-specific methods may still require authenticated evidence.
+**ComFi stays keeper-agnostic**: `AutomationInstallation`, ComFi's governance
+lifecycle, and ComFi's USDC withdrawal path never store, validate, or enforce
+who invokes an automation's execution cranks. Each automation decides its own
+keeper access policy internally:
 
-The provider runs or arranges a keeper, sets retry limits, monitors funding and
-alerts on missed deadlines. Third-party callers can help even when the keeper
-is offline. Reuse the same business identifier across attempts and reconcile
-uncertain transactions against on-chain state before retrying. See
+- **Dedicated registered keeper**: the automation stores an optional internal
+  `registered_keeper` (set, rotated, or cleared under the automation's own
+  authority or governance configuration) and rejects execution cranks from any
+  other caller.
+- **Open crankers**: the automation leaves its registered keeper unset (or
+  imposes no caller restriction), allowing any wallet or third-party keeper to
+  submit due work.
+
+In either mode, the submitting caller pays SOL for transaction fees and any
+fulfillment-record account rent. The provider program checks its internal
+keeper authorization (if a registered keeper is configured), along with the
+schedule, cutoff, evidence, beneficiary and available USDC balance. It commits
+the effect, marks the operation complete and pays any configured USDC caller
+reward from the automation's own funds in one transaction. The caller — whether
+a registered keeper or an open cranker — cannot use this path to settle a pool
+withdrawal. Provider-specific methods may still require authenticated evidence.
+
+The provider runs or arranges a keeper, manages key rotation when using a
+dedicated registered keeper, sets retry limits, monitors funding and alerts on
+missed deadlines. When an automation leaves execution open to any cranker (or
+clears its registered keeper for open-cranker fallback), third-party callers
+can help even when the provider's keeper is offline. Reuse the same business
+identifier across attempts and reconcile uncertain transactions against
+on-chain state before retrying. See
 [execution and fee payers](0009-execution-and-fee-payers.md).
 
 ### Weekly tennis court rental
 
 Members approve a venue installation and a cycle spending limit. The venue
 requests USDC ahead of the reservation and a funded member settles it. When
-a slot is due, anyone can present the venue's signed commitment. The program
-checks the parent deployer's shared slot reservations, pays the merchant and
-records access for that pool. A competing crank cannot reserve or earn a reward
-for the same slot twice. The venue reconciles confirmed bookings at check-in.
+a slot is due, the automation's registered keeper — or any cranker if the
+automation leaves execution open — presents the venue's signed commitment. The
+program checks its internal keeper policy (if configured) and the parent
+deployer's shared slot reservations, pays the merchant and records access for
+that pool. A competing crank cannot reserve or earn a reward for the same slot
+twice. The venue reconciles confirmed bookings at check-in.
 
 ### Charity receipt rewards
 
 A funded instance verifies an accredited reviewer's evidence and binds the
-receipt to the approved recipient. A claimant or relayer can submit it. The
-program consumes the receipt once, pays the recipient in USDC and pays any
-separate caller reward. Changing the caller cannot redirect the charity payment.
+receipt to the approved recipient. The automation's registered keeper — or any
+claimant or relayer when execution is open — submits it. The program enforces
+its internal keeper policy (if configured), consumes the receipt once, pays the
+recipient in USDC and pays any separate caller reward. Changing the caller
+cannot redirect the charity payment.
 
 ## Threat Model and Attack Mitigations
 
 - Show voters the program deployment, instance, upgrade and configuration
-  authorities, destinations, maximum USDC exposure and fulfillment terms.
-  A provider can exhaust its authorized cap. Keep grants small and time-bound.
+  authorities, internal keeper access policy (dedicated registered keeper vs.
+  open crankers, and who can rotate it), destinations, maximum USDC exposure
+  and fulfillment terms. A provider can exhaust its authorized cap. Keep grants
+  small and time-bound.
 - Verify the installation generation, deployment and current spending rules on
   settlement. Reinstallation requires fresh authorization. Reject stale calls
   and allow revocation even when provider hooks fail.
+- Enforce any internal `registered_keeper` check on-chain inside the provider
+  program so unauthorized callers are rejected, while bounding keeper rotation
+  or open-cranker fallback to the automation's authorized governance/provider
+  path. Neither a registered keeper nor an open cranker gains pool membership,
+  voting, or direct pool treasury access.
 - Bind provider operations to stable business events. Changing request IDs or
   policy revisions cannot replay a booking or receipt. External events and
   indexer notifications are hints, never sufficient payment authority.
 
 ## Invariants and Properties
 
-- An installation, keeper or claimant gains no membership or votes.
+- An installation, registered keeper, open cranker or claimant gains no pool
+  membership, votes or direct pool treasury access.
+- ComFi is keeper-agnostic: keeper selection, caller authorization and keeper
+  rotation (dedicated registered keeper vs. open crankers) live strictly inside
+  each automation program, never in ComFi core state or installation records.
 - A provider crank spends only provider-controlled funds. Pool debits follow
   the USDC withdrawal rules. Locked, rolling or closing pools cannot be bypassed
   through automation calls.
 - The pool maintains no automation SOL vault, allowance or conversion service.
-  Providers manage any service-specific SOL needs independently.
+  Providers manage any service-specific SOL needs independently as an internal
+  implementation detail.
 
 ## Consequences
 
 Providers can share the same pool interface while choosing their own schedules,
-evidence and incentives. They must arrange funding in advance and handle
-unavailable member settlement. Members evaluate provider risk before granting
-access and can revoke future spending.
+evidence, incentives and keeper access model — adopting a dedicated registered
+keeper for predictable contention-free execution (accepting operator liveness
+and key-rotation responsibility) or open crankers for permissionless fallback
+liveness — without coupling ComFi's core protocol to either choice. Providers
+must arrange funding in advance and handle unavailable member settlement.
+Members evaluate provider risk before granting access and can revoke future
+spending.
 
 ## Implementation References
 
-The [current program](../src/automation.rs) and [reference automations](../../reference-automations/src/lib.rs)
-still implement the earlier SOL vault and pull model. Retire those paths while
-preserving the [USDC withdrawal rules](../src/pool.rs), deployment checks,
-[proposal electorate at rollover](../README.md#proposal-electorate-at-rollover)
-and revocation. See the [implementation backlog](../../../TASKLIST.md).
+- [ComFi automations](../src/automation.rs) and [entrypoint](../src/lib.rs)
+  have already retired and removed the earlier pool automation SOL vault, SOL
+  policies, SOL governance actions, pull instructions and SOL settlement
+  accounts, while preserving the [USDC withdrawal rules](../src/pool.rs)
+  (`request_automation_withdrawal`, `execute_automation_spender_limit`,
+  `spend_automation`), deployment slot checks,
+  [proposal electorate at rollover](../README.md#proposal-electorate-at-rollover)
+  and revocation.
+- [Reference automations](../../reference-automations/src/lib.rs)
+  (`comfi/weekly-booking@1` and `comfi/receipt-reward@1`),
+  [web adapters](../../../apps/web/src/automation-deployers.ts), the
+  [automation keeper](../../../scripts/automation-keeper.mjs) and
+  [localnet E2E verification](../../../scripts/verify-automation-localnet.mjs)
+  already implement instance-authority-owned USDC accounts, funded-member
+  settlement via `spend_automation`, atomic execution cranks
+  (`crank_weekly_booking`, `crank_receipt_reward`) with Ed25519 provider
+  commitments and optional USDC caller rewards.
+- Adding optional internal `registered_keeper` selection, on-chain enforcement,
+  keeper rotation, open-cranker fallback and matching keeper/UI/E2E support in
+  the reference automations is tracked in the
+  [implementation backlog](../../../TASKLIST.md).
