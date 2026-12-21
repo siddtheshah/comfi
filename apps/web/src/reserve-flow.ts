@@ -1,86 +1,70 @@
 import { type BlockhashWithExpiryBlockHeight, type Connection, type Transaction } from '@solana/web3.js'
-import { estimateAction, personalFunds, prepareSwap, reserveLimits } from './reserve.ts'
-import type { Review } from './ReserveReview.tsx'
-
-type Choice = Parameters<Review['resolve']>[0]
-type Submit = (tx: Transaction, latest: BlockhashWithExpiryBlockHeight, expiresAt: number, record: (signature: string) => void) => Promise<string>
-
-async function reconcile(connection: Connection, key: string) {
-  const pending = localStorage.getItem(key)
-  if (!pending) return
-  const { signature, lastValidBlockHeight } = JSON.parse(pending)
-  const status = (await connection.getSignatureStatuses([signature], { searchTransactionHistory: true })).value[0]
-  if (status?.err) {
-    localStorage.removeItem(key)
-    throw new Error('Previous swap failed. Review your balances and retry.')
-  }
-  if (status?.confirmationStatus === 'confirmed' || status?.confirmationStatus === 'finalized' ||
-      (!status && await connection.getBlockHeight('finalized') > lastValidBlockHeight)) {
-    localStorage.removeItem(key)
-    return
-  }
-  throw new Error('Previous swap is awaiting confirmation. Check ' + signature + ' before retrying.')
-}
+import { estimateAction } from './reserve.ts'
+import type { Review, ReviewChoice } from './ReserveReview.tsx'
 
 export async function reviewAction(
-  connection: Connection, tx: Transaction, program: string, network: string,
-  show: (review: Review | null) => void, submitSwap: Submit, assertCurrent: () => void,
-) {
-  if (!tx.feePayer) throw new Error('Missing wallet for review.')
-  const wallet = tx.feePayer
-  const key = 'comfi:reserve:' + network + ':' + wallet.toBase58()
-  const pending = key + ':pending'
-  await reconcile(connection, pending)
-  let preferences: Review['preferences'] = JSON.parse(localStorage.getItem(key) ?? '{"percent":"2","target":"0.002"}')
-  const estimate = async () => {
-    const latest = await connection.getLatestBlockhash()
-    tx.recentBlockhash = latest.blockhash
-    return { latest, action: await estimateAction(connection, tx) }
-  }
-  const initial = await estimate()
-  let action = initial.action
-  const ask = async (extra: Partial<Pick<Review, 'quote' | 'confirmed'>> = {}) => {
-    assertCurrent()
-    const choice = await new Promise<Choice>(resolve => show({ action, network, preferences, resolve, ...extra }))
-    show(null)
-    assertCurrent()
-    if (choice === 'cancel') throw new Error('Wallet review cancelled.')
-    return choice
-  }
+  connection: Connection,
+  tx: Transaction,
+  network: string,
+  show: (review: Review | null) => void,
+  assertCurrent: () => void,
+): Promise<BlockhashWithExpiryBlockHeight> {
+  if (!connection) throw new Error('Missing RPC connection for review.')
+  if (!tx?.feePayer || !tx.instructions.length) throw new Error('Missing wallet for review.')
+  if (!network || !network.trim()) throw new Error('Missing network for review.')
+  if (typeof show !== 'function') throw new Error('Missing review presenter.')
+  if (typeof assertCurrent !== 'function') throw new Error('Missing wallet session guard.')
 
-  const choice = await ask()
-  if (choice === 'approve' && action.balance >= action.required) return initial.latest
-  const url = import.meta.env.VITE_RESERVE_QUOTE_URL
-  if (!url || choice === 'approve') throw new Error('Deposit SOL directly to continue.')
-  const funds = await personalFunds(connection, program, action)
-  const limits = reserveLimits(action, funds.available, choice.percent, choice.target)
-  preferences = choice
-  localStorage.setItem(key, JSON.stringify(choice))
-  const swapBlock = await connection.getLatestBlockhash()
-  const { mint, source } = funds
-  const response = await fetch(url, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(12000),
-    body: JSON.stringify({
-      network, wallet, source, inputMint: mint, outputMint: 'SOL', blockhash: swapBlock.blockhash,
-      maxInput: String(limits.maxInput), minOutput: String(limits.minOutput), maxOutput: String(limits.maxOutput),
-    }),
-  })
-  if (!response.ok || response.status === 204) throw new Error('No eligible swap. Revise the cap or deposit SOL directly.')
-  const swap = prepareSwap({ ...limits, wallet, mint, source, blockhash: swapBlock.blockhash }, await response.json())
-  const fee = (await connection.getFeeForMessage(swap.tx.compileMessage())).value
-  if (!fee || !Number.isSafeInteger(fee) || fee < 0) throw new Error('Invalid swap network fee.')
-  if (await ask({ quote: { ...swap, fee: BigInt(fee), source: source.toBase58() } }) !== 'approve') throw new Error('Swap not approved.')
-  const fresh = await personalFunds(connection, program, action)
-  if (!fresh.mint.equals(mint) || fresh.available < swap.input || BigInt(await connection.getBalance(wallet)) !== action.balance) {
-    throw new Error('Wallet funds changed. Review the action again.')
+  const expectedWallet = tx.feePayer
+  let rechecked = false
+  let cancelled = false
+  try {
+    while (true) {
+      assertCurrent()
+      if (!tx.feePayer?.equals(expectedWallet)) {
+        throw new Error('Wallet changed during transaction approval. Retry with the selected wallet.')
+      }
+      const latest = await connection.getLatestBlockhash()
+      assertCurrent()
+      if (cancelled) throw new Error('Wallet review cancelled.')
+      if (!latest?.blockhash || !Number.isSafeInteger(latest.lastValidBlockHeight) || latest.lastValidBlockHeight <= 0) {
+        throw new Error('Invalid blockhash from RPC.')
+      }
+      tx.recentBlockhash = latest.blockhash
+      const action = await estimateAction(connection, tx)
+      assertCurrent()
+      if (cancelled) throw new Error('Wallet review cancelled.')
+      const choice = await new Promise<ReviewChoice>(resolve => show({
+        action,
+        network,
+        rechecked,
+        checking: false,
+        resolve,
+      }))
+      assertCurrent()
+      if (choice === 'cancel') throw new Error('Wallet review cancelled.')
+      if (choice === 'recheck') {
+        rechecked = true
+        show({
+          action,
+          network,
+          rechecked,
+          checking: true,
+          resolve: next => {
+            if (next === 'cancel') cancelled = true
+          },
+        })
+        continue
+      }
+      if (choice === 'approve') {
+        if (action.shortfall > 0n || action.balance < action.required) {
+          throw new Error('Insufficient SOL for transaction fees and account creation. Deposit SOL and recheck balance.')
+        }
+        return latest
+      }
+      throw new Error('Invalid wallet review action.')
+    }
+  } finally {
+    show(null)
   }
-  await submitSwap(swap.tx, swapBlock, swap.expiresAt, signature => {
-    localStorage.setItem(pending, JSON.stringify({ signature, lastValidBlockHeight: swapBlock.lastValidBlockHeight }))
-  })
-  localStorage.removeItem(pending)
-  await personalFunds(connection, program, action)
-  const refreshed = await estimate()
-  action = refreshed.action
-  if (await ask({ confirmed: true }) !== 'approve' || action.balance < action.required) throw new Error('Action not approved.')
-  return refreshed.latest
 }

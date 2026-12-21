@@ -1,7 +1,5 @@
 import { Buffer } from 'buffer'
-import { PublicKey, SystemProgram, Transaction, TransactionInstruction, type Connection } from '@solana/web3.js'
-import { fetchDeploymentUsdcMint } from './in-browser-wallet.ts'
-import { TOKEN_PROGRAM, tokenAddress } from './pool-setup.ts'
+import { PublicKey, Transaction, type Connection } from '@solana/web3.js'
 import { sha256 } from './user-account.ts'
 
 // Account index and allocated bytes (including discriminator) from the Anchor
@@ -15,8 +13,7 @@ const allocations: Record<string, [number, number][]> = {
   execute_spender_limit: [[4, 97]], execute_automation_spender_limit: [[6, 97]],
   create_deployer: [[1, 495]], deploy_automation: [[3, 692]],
   publish_automation_deployer: [[5, 464]], prepare_automation_installation: [[7, 493]],
-  stage_automation_spec: [[2, 1577]], execute_configure_automation_vault: [[4, 154]],
-  fund_automation_vault: [],
+  stage_automation_spec: [[2, 1577]],
 }
 const tags = Promise.all(Object.keys(allocations).map(async name => ({
   name, tag: Buffer.from((await sha256(Buffer.from('global:' + name))).slice(0, 8)),
@@ -28,20 +25,29 @@ function atomic(value: number | null, minimum = 0) {
 }
 
 export async function estimateAction(connection: Connection, tx: Transaction) {
-  if (!tx.feePayer || !tx.instructions.length) throw new Error('Missing action or wallet.')
+  if (!connection) throw new Error('Missing RPC connection.')
+  if (!tx?.feePayer || !tx.instructions.length) throw new Error('Missing action or wallet.')
   const wallet = tx.feePayer
   let source: PublicKey | undefined
-  let contribution = 0n, enrollment = 0n, transfer = 0n
+  let contribution = 0n, enrollment = 0n
   const accounts = new Map<string, number>()
+  const knownTags = await tags
   for (const ix of tx.instructions) {
-    const name = (await tags).find(({ tag }) => tag.equals(Buffer.from(ix.data.subarray(0, 8))))?.name
+    const name = knownTags.find(({ tag }) => ix.data.length >= 8 && tag.equals(Buffer.from(ix.data.subarray(0, 8))))?.name
     if (!name) continue
-    for (const [index, size] of allocations[name]) accounts.set(ix.keys[index].pubkey.toBase58(), size)
-    const amount = (offset: number) => new DataView(ix.data.buffer, ix.data.byteOffset, ix.data.length).getBigUint64(offset, true)
-    if (name === 'fund_automation_vault') transfer += amount(8)
+    for (const [index, size] of allocations[name]) {
+      if (!ix.keys[index]) throw new Error('Malformed transaction instruction accounts.')
+      accounts.set(ix.keys[index].pubkey.toBase58(), size)
+    }
+    const amount = (offset: number) => {
+      if (ix.data.length < offset + 8) throw new Error('Malformed transaction instruction data.')
+      return new DataView(ix.data.buffer, ix.data.byteOffset, ix.data.length).getBigUint64(offset, true)
+    }
     if (['join_pool', 'deposit', 'create_pool'].includes(name)) {
+      const sourceIndex = name === 'create_pool' ? 2 : name === 'join_pool' ? 3 : 4
+      if (!ix.keys[0] || !ix.keys[sourceIndex]) throw new Error('Malformed transaction instruction accounts.')
       if (source || !ix.keys[0].pubkey.equals(wallet)) throw new Error('Expected a single personal contribution.')
-      source = ix.keys[name === 'create_pool' ? 2 : name === 'join_pool' ? 3 : 4].pubkey
+      source = ix.keys[sourceIndex].pubkey
       contribution = amount(name === 'create_pool' ? 28 : 8)
       if (name === 'create_pool') enrollment = amount(36)
     }
@@ -57,75 +63,14 @@ export async function estimateAction(connection: Connection, tx: Transaction) {
   const rent = rents.reduce((sum, value) => sum + value, 0n)
   const fee = atomic(feeResult.value, 1)
   const balance = atomic(balanceResult)
-  const cost = fee + rent + transfer
-  return { wallet, source, contribution, enrollment, transfer, fee, rent, balance, cost, required: cost + floor }
+  const cost = fee + rent
+  const required = cost + floor
+  const shortfall = required > balance ? required - balance : 0n
+  return { wallet, source, contribution, enrollment, fee, rent, floor, balance, cost, required, shortfall }
 }
 export type Estimate = Awaited<ReturnType<typeof estimateAction>>
 
-export async function personalFunds(connection: Connection, program: string, action: Estimate) {
-  const mint = new PublicKey(await fetchDeploymentUsdcMint(connection, program))
-  const source = action.source ?? tokenAddress(action.wallet, mint)
-  const account = await connection.getAccountInfo(source)
-  if (!account?.owner.equals(TOKEN_PROGRAM) || account.data.length !== 165 || account.data[108] !== 1 ||
-      !mint.equals(new PublicKey(account.data.subarray(0, 32))) ||
-      !action.wallet.equals(new PublicKey(account.data.subarray(32, 64)))) {
-    throw new Error('A personal USDC account is required. Deposit SOL directly instead.')
-  }
-  const data = account.data
-  const balance = new DataView(data.buffer, data.byteOffset, data.byteLength).getBigUint64(64, true)
-  const available = balance - action.contribution - action.enrollment
-  if (available < 0n) throw new Error('Insufficient USDC for the full contribution and fees.')
-  return { mint, source, available }
-}
-
-export function reserveLimits(action: Estimate, available: bigint, percent: string, target: string) {
-  if (!/^(?:[1-5]|0?\.\d{1,2}|[1-4]\.\d{1,2})$/.test(percent) || Number(percent) <= 0 ||
-      !/^0\.\d{1,9}$/.test(target) || Number(target) <= 0 || Number(target) > 0.1) {
-    throw new Error('Choose 0.01–5% and a reserve above zero up to 0.1 SOL.')
-  }
-  const bps = BigInt(Math.round(Number(percent) * 100))
-  const cap = action.contribution ? action.contribution * bps / 10000n : 1_000_000n
-  const maxInput = available < cap ? available : cap
-  if (maxInput <= 0n) throw new Error('No USDC within the cap. Revise the limit or deposit SOL directly.')
-  const minOutput = action.required - action.balance
-  if (minOutput <= 0n) throw new Error('Wallet already funded.')
-  const desired = action.cost + BigInt(target.slice(2).padEnd(9, '0')) - action.balance
-  return { maxInput, minOutput, maxOutput: desired > minOutput ? desired : minOutput }
-}
-
-type Terms = ReturnType<typeof reserveLimits> & {
-  wallet: PublicKey; source: PublicKey; mint: PublicKey; blockhash: string
-}
-type Quote = {
-  inputMint: string; outputMint: string; destination: string; provider: string
-  input: string; output: string; expiresAt: number; signature: string
-}
-
-// Accept only the counterparty's signature. No provider-supplied instructions
-// enter the wallet. Both transfers settle atomically or neither does.
-export function prepareSwap(terms: Terms, quote: Quote) {
-  const { wallet, mint, source, blockhash, maxInput, minOutput, maxOutput } = terms
-  if (quote.inputMint !== mint.toBase58() || quote.outputMint !== 'SOL' || quote.destination !== wallet.toBase58() ||
-      typeof quote.input !== 'string' || typeof quote.output !== 'string' ||
-      !/^[1-9]\d{0,19}$/.test(quote.input) || !/^[1-9]\d{0,19}$/.test(quote.output)) throw new Error('Invalid personal swap quote.')
-  const input = BigInt(quote.input), output = BigInt(quote.output)
-  if (input > maxInput || output < minOutput || output > maxOutput) throw new Error('Quote outside reserve limits. Revise the cap or deposit SOL directly.')
-  const provider = new PublicKey(quote.provider)
-  if (provider.equals(wallet) || !Number.isSafeInteger(quote.expiresAt) || quote.expiresAt <= Date.now()) throw new Error('Invalid payer or expired swap quote.')
-  const data = Buffer.alloc(10)
-  data[0] = 12 // SPL Token TransferChecked
-  new DataView(data.buffer, data.byteOffset, data.length).setBigUint64(1, input, true)
-  data[9] = 6
-  const tx = new Transaction({ feePayer: provider, recentBlockhash: blockhash }).add(
-    SystemProgram.transfer({ fromPubkey: provider, toPubkey: wallet, lamports: output }),
-    new TransactionInstruction({ programId: TOKEN_PROGRAM, data, keys: [
-      { pubkey: source, isSigner: false, isWritable: true },
-      { pubkey: mint, isSigner: false, isWritable: false },
-      { pubkey: tokenAddress(provider, mint), isSigner: false, isWritable: true },
-      { pubkey: wallet, isSigner: true, isWritable: false },
-    ] }),
-  )
-  tx.addSignature(provider, Buffer.from(quote.signature, 'base64'))
-  if (!tx.verifySignatures(false)) throw new Error('Invalid swap provider signature.')
-  return { tx, input, output, expiresAt: quote.expiresAt }
+export function formatSol(amount: bigint): string {
+  if (typeof amount !== 'bigint' || amount < 0n) throw new Error('Invalid SOL amount.')
+  return (amount / 1_000_000_000n).toString() + '.' + (amount % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '').padEnd(2, '0') + ' SOL'
 }

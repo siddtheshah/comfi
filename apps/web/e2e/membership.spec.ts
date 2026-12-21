@@ -1,6 +1,6 @@
 import { expect, test, type Page, type TestInfo } from '@playwright/test'
 import { createHash } from 'node:crypto'
-import { SystemProgram, TransactionInstruction, Keypair, PublicKey, Transaction } from '@solana/web3.js'
+import { Keypair, PublicKey, Transaction } from '@solana/web3.js'
 import { STORAGE_KEY_WALLET_SECRET } from '../src/in-browser-wallet'
 import { TOKEN_PROGRAM, tokenAddress } from '../src/pool-setup'
 import { toBase58 } from '../src/solana'
@@ -8,7 +8,7 @@ import { memberBytes, programId, writer } from '../test/fixtures/governance'
 import { creator, poolAddress, poolBytes } from '../test/fixtures/pool'
 
 for (const extension of ['Phantom', 'Backpack']) {
-  test(`${extension} signs join, deposit and rollover pause without a ComFi wallet`, async ({ page }, testInfo) => {
+  test(`${extension} signs join, deposit and rollover pause without a ComFi wallet or swap calls`, async ({ page }, testInfo) => {
     await exerciseMembership(page, extension, testInfo)
   })
 }
@@ -44,25 +44,29 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
   const tag = (name: string) => createHash('sha256').update(name).digest().subarray(0, 8)
   const transactions = new Map<string, Transaction>()
   let joined = false
-  const provider = Keypair.fromSeed(new Uint8Array(32).fill(8))
   let sol = extension === 'Backpack' ? 0 : 1_000_000_000
-  let swapSignature = ''
+  let blockhashCounter = 0
+  const blockhashes = [
+    creator,
+    Keypair.fromSeed(new Uint8Array(32).fill(11)).publicKey.toBase58(),
+    Keypair.fromSeed(new Uint8Array(32).fill(12)).publicKey.toBase58(),
+    Keypair.fromSeed(new Uint8Array(32).fill(13)).publicKey.toBase58(),
+    Keypair.fromSeed(new Uint8Array(32).fill(14)).publicKey.toBase58(),
+    Keypair.fromSeed(new Uint8Array(32).fill(15)).publicKey.toBase58(),
+  ]
+  let currentBlockhash = blockhashes[0]
+  const unexpectedSwapRequests: string[] = []
   await page.route('**/test-reserve', route => {
-    const request = route.request().postDataJSON()
-    expect(request.maxInput).toBe('200000')
-    expect(request.maxOutput).toBe('5102200')
-    const tx = new Transaction({ feePayer: provider.publicKey, recentBlockhash: request.blockhash }).add(
-      SystemProgram.transfer({ fromPubkey: provider.publicKey, toPubkey: keypair.publicKey, lamports: 5102200 }),
-      new TransactionInstruction({ programId: TOKEN_PROGRAM, keys: [
-        { pubkey: source, isSigner: false, isWritable: true },
-        { pubkey: mint, isSigner: false, isWritable: false },
-        { pubkey: tokenAddress(provider.publicKey, mint), isSigner: false, isWritable: true },
-        { pubkey: keypair.publicKey, isSigner: true, isWritable: false },
-      ], data: Buffer.from([12, 160, 134, 1, 0, 0, 0, 0, 0, 6]) }),
-    )
-    tx.partialSign(provider)
-    return route.fulfill({ json: { inputMint: mint, outputMint: 'SOL', destination: wallet, provider: provider.publicKey,
-      input: '100000', output: request.maxOutput, expiresAt: Date.now() + 60000, signature: tx.signature!.toString('base64') } })
+    unexpectedSwapRequests.push(route.request().url())
+    return route.abort()
+  })
+  page.on('request', req => {
+    const parsed = new URL(req.url())
+    const path = parsed.pathname.toLowerCase()
+    if (path.includes('test-reserve') || path.includes('quote') || path.includes('swap') ||
+        (req.method() === 'POST' && parsed.origin !== 'http://127.0.0.1:8899')) {
+      unexpectedSwapRequests.push(`${req.method()} ${req.url()}`)
+    }
   })
 
   // Keep the extension's private key outside the page.
@@ -130,21 +134,14 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
         case 'getBalance': result = { context: { slot: 1 }, value: sol }; break
         case 'getMinimumBalanceForRentExemption': result = (128 + params[0]) * 6960; break
         case 'getLatestBlockhash':
-          result = context({ blockhash: creator, lastValidBlockHeight: 1000 })
+          currentBlockhash = blockhashes[Math.min(blockhashCounter++, blockhashes.length - 1)]
+          result = context({ blockhash: currentBlockhash, lastValidBlockHeight: 1000 + blockhashCounter })
           break
         case 'sendTransaction': {
           const transaction = Transaction.from(Buffer.from(params[0], 'base64'))
           expect(transaction.verifySignatures()).toBe(true)
-          if (transaction.feePayer?.equals(provider.publicKey)) {
-            expect(sol).toBe(0)
-            expect(transaction.instructions).toHaveLength(2)
-            sol = 5102200
-            tokenData.writeBigUInt64LE(99_900_000n, 64)
-            swapSignature = toBase58(transaction.signature!)
-            result = swapSignature
-            break
-          }
           expect(transaction.feePayer?.toBase58()).toBe(wallet)
+          expect(transaction.recentBlockhash).toBe(currentBlockhash)
           expect(transaction.signatures).toHaveLength(1)
           expect(transaction.instructions).toHaveLength(1)
           const [instruction] = transaction.instructions
@@ -176,7 +173,7 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
         }
         case 'getSignatureStatuses':
           result = context(params[0].map((signature: string) =>
-            transactions.has(signature) || signature === swapSignature ? { slot: 1, confirmations: 1, err: null, confirmationStatus: 'confirmed' } : null))
+            transactions.has(signature) ? { slot: 1, confirmations: 1, err: null, confirmationStatus: 'confirmed' } : null))
           break
         case 'getSignaturesForAddress':
           expect(params[0]).toBe(poolAddress)
@@ -192,7 +189,7 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
               signatures: [params[0]],
               message: {
                 accountKeys: [],
-                recentBlockhash: creator,
+                recentBlockhash: transaction.recentBlockhash ?? creator,
                 instructions: transaction.instructions.map(ix => ({
                   programId: ix.programId.toBase58(),
                   accounts: ix.keys.map(key => key.pubkey.toBase58()),
@@ -232,18 +229,55 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
   expect(prompts).toBe(0)
   await join.fill('10')
   await page.getByRole('button', { name: 'Join Pool', exact: true }).click()
+
   if (extension === 'Backpack') {
-    await page.getByRole('button', { name: 'Get quote' }).click()
-    const review = page.getByRole('dialog', { name: 'Review SOL top-up' })
-    await expect(review).toContainText('10.10 USDC')
-    await expect(review).toContainText('0.0051022 SOL')
+    // 1. Zero SOL: displays shortfall, fee/account creation estimates, no swap UI, supports cancellation
+    const shortfallDialog = page.getByRole('dialog', { name: 'Add SOL to continue' })
+    await expect(shortfallDialog).toContainText(wallet)
+    await expect(shortfallDialog).toContainText('0.00 SOL')
+    await expect(shortfallDialog).toContainText('0.000005 SOL')
+    await expect(shortfallDialog).toContainText('0.0030972 SOL')
+    await expect(shortfallDialog).toContainText('0.00089088 SOL')
+    await expect(shortfallDialog).toContainText('0.00399308 SOL')
+    await expect(shortfallDialog).toContainText('10.00 USDC')
+    await expect(shortfallDialog.getByRole('button', { name: /Get quote|Approve swap|Approve action/ })).toHaveCount(0)
     await page.setViewportSize({ width: 390, height: 844 })
-    await expect(review.evaluate(node => node.scrollWidth <= node.clientWidth)).resolves.toBe(true)
-    await review.screenshot({ path: testInfo.outputPath('reserve-quote.png') })
+    await expect(shortfallDialog.evaluate(node => node.scrollWidth <= node.clientWidth)).resolves.toBe(true)
+    await shortfallDialog.screenshot({ path: testInfo.outputPath('reserve-shortfall-mobile.png') })
     await page.setViewportSize({ width: 1280, height: 900 })
-    await review.getByText('Approve swap').click()
-    await expect(page.getByText(/Top-up confirmed/)).toBeVisible()
+    await shortfallDialog.screenshot({ path: testInfo.outputPath('reserve-shortfall-desktop.png') })
+    await shortfallDialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(page.getByRole('alert')).toContainText('Wallet review cancelled.')
+    await expect(join).toHaveValue('10')
+    expect(prompts).toBe(0)
+    expect(transactions.size).toBe(0)
+
+    // 2. Low SOL: retry preserves full contribution, recheck while still low stays blocked
+    sol = 1_000_000
+    await page.getByRole('button', { name: 'Join Pool', exact: true }).click()
+    await expect(shortfallDialog).toContainText('0.001 SOL')
+    await expect(shortfallDialog).toContainText('0.00299308 SOL')
+    await expect(shortfallDialog).toContainText('10.00 USDC')
+
+    sol = 2_000_000
+    await shortfallDialog.getByRole('button', { name: 'Recheck balance' }).click()
+    await expect(shortfallDialog).toContainText('Balance rechecked: still short by 0.00199308 SOL.')
+    await expect(shortfallDialog).toContainText('0.002 SOL')
+    await expect(shortfallDialog.getByRole('button', { name: 'Approve action' })).toHaveCount(0)
+    expect(prompts).toBe(0)
+
+    // 3. Fund wallet and recheck: refreshes estimate & blockhash, requires fresh approval, preserves full contribution
+    sol = 10_000_000
+    await shortfallDialog.getByRole('button', { name: 'Recheck balance' }).click()
+    const readyDialog = page.getByRole('dialog', { name: 'Review transaction' })
+    await expect(readyDialog).toContainText('0.01 SOL')
+    await expect(readyDialog).toContainText('Balance rechecked. Sufficient SOL is available to approve this action.')
+    await expect(readyDialog).toContainText('10.00 USDC')
+    await expect(readyDialog.getByText('SOL shortfall')).toHaveCount(0)
+    await readyDialog.screenshot({ path: testInfo.outputPath('reserve-rechecked-ready.png') })
+    expect(prompts).toBe(0)
   }
+
   await page.getByRole('button', { name: 'Approve action' }).click()
   await expect(page.getByText('Confirmed transaction:')).toBeVisible()
   await expect(page.getByText('Your Membership Overview')).toBeVisible()
@@ -258,7 +292,8 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
   await page.getByRole('button', { name: 'Approve action' }).click()
   await expect(pause).toContainText('Resume Rollover Participation')
   expect(transactions.size).toBe(3)
-  expect(prompts).toBe(extension === 'Backpack' ? 4 : 3)
+  expect(prompts).toBe(3)
+  expect(unexpectedSwapRequests).toEqual([])
   expect(await readSecret()).toBeNull()
   await page.getByTestId('subnav-audit').click()
   await expect(page.getByTestId('deposit-event')).toHaveCount(2)
@@ -270,3 +305,139 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
   await page.getByTestId('people-audit-section').screenshot({ path: testInfo.outputPath('membership-history.png') })
 }
+
+test('wallet change during SOL shortfall review closes the modal without signing or swap calls', async ({ page }) => {
+  const walletA = Keypair.fromSeed(new Uint8Array(32).fill(21))
+  const walletB = Keypair.fromSeed(new Uint8Array(32).fill(22))
+  const program = new PublicKey(programId)
+  const mint = Keypair.fromSeed(new Uint8Array(32).fill(4)).publicKey
+  const sourceA = tokenAddress(walletA.publicKey, mint)
+  const sourceB = tokenAddress(walletB.publicKey, mint)
+  const [global] = PublicKey.findProgramAddressSync([Buffer.from('global')], program)
+  const globalData = writer('GlobalConfig')
+  globalData.key(creator)
+  globalData.key(mint.toBase58())
+  globalData.zeros(42)
+  const mintData = Buffer.alloc(82)
+  mintData[44] = 6
+  mintData[45] = 1
+  const makeToken = (owner: PublicKey) => {
+    const data = Buffer.alloc(165)
+    mint.toBuffer().copy(data)
+    owner.toBuffer().copy(data, 32)
+    data.writeBigUInt64LE(100_000_000n, 64)
+    data[108] = 1
+    return data
+  }
+  const tokenA = makeToken(walletA.publicKey)
+  const tokenB = makeToken(walletB.publicKey)
+  const pool = poolBytes({ open: true, locked: false })
+  pool.writeUInt32LE(5001, 136)
+  const account = (data: Buffer, owner = programId) => ({
+    data: [data.toString('base64'), 'base64'], owner, executable: false, lamports: 1, rentEpoch: 0,
+  })
+  const context = (value: unknown) => ({ context: { slot: 1 }, value })
+  let prompts = 0
+  let broadcasts = 0
+  const unexpectedSwapRequests: string[] = []
+
+  await page.route('**/test-reserve', route => {
+    unexpectedSwapRequests.push(route.request().url())
+    return route.abort()
+  })
+  page.on('request', req => {
+    const parsed = new URL(req.url())
+    const path = parsed.pathname.toLowerCase()
+    if (path.includes('test-reserve') || path.includes('quote') || path.includes('swap') ||
+        (req.method() === 'POST' && parsed.origin !== 'http://127.0.0.1:8899')) {
+      unexpectedSwapRequests.push(`${req.method()} ${req.url()}`)
+    }
+  })
+  await page.exposeFunction('recordSignPrompt', () => { prompts++ })
+  await page.addInitScript(({ addressA }) => {
+    const listeners: Record<string, Array<(arg: unknown) => void>> = { accountChanged: [], disconnect: [] }
+    const provider = {
+      isPhantom: true,
+      connect: async () => ({ publicKey: { toBase58: () => addressA } }),
+      disconnect: async () => {},
+      on: (event: string, listener: (arg: unknown) => void) => {
+        (listeners[event] ??= []).push(listener)
+      },
+      removeListener: (event: string, listener: (arg: unknown) => void) => {
+        listeners[event] = (listeners[event] ?? []).filter(fn => fn !== listener)
+      },
+      signTransaction: async (tx: Transaction) => {
+        await (window as unknown as { recordSignPrompt: () => Promise<void> }).recordSignPrompt()
+        return tx
+      },
+    }
+    Object.assign(window, {
+      solana: provider,
+      switchPhantomWallet: (nextAddress: string) => {
+        for (const listener of listeners.accountChanged) listener({ toBase58: () => nextAddress })
+      },
+    })
+  }, { addressA: walletA.publicKey.toBase58() })
+
+  await page.route('**/__comfi/mock-wallet/pools', route => route.fulfill({
+    json: { pools: [{ address: poolAddress, data: pool.toString('base64'), vaultBalanceAtomic: '100000000' }] },
+  }))
+  await page.route('http://127.0.0.1:8899/', route => {
+    const rpc = ({ method, params, id }: { method: string; params: any[]; id: string }) => {
+      let result: unknown
+      switch (method) {
+        case 'getHealth': result = 'ok'; break
+        case 'getSlot': result = 1; break
+        case 'getBlockTime': result = 1790051252; break
+        case 'getAccountInfo':
+          result = context(params[0] === poolAddress ? account(pool)
+            : params[0] === global.toBase58() ? account(globalData.result())
+              : params[0] === sourceA.toBase58() ? account(tokenA, TOKEN_PROGRAM.toBase58())
+              : params[0] === sourceB.toBase58() ? account(tokenB, TOKEN_PROGRAM.toBase58())
+              : params[0] === mint.toBase58() ? account(mintData, TOKEN_PROGRAM.toBase58()) : null)
+          break
+        case 'getMultipleAccounts': result = context(params[0].map(() => null)); break
+        case 'getProgramAccounts': result = []; break
+        case 'getTokenAccountBalance': result = context({ amount: '100000000', decimals: 6, uiAmount: 100 }); break
+        case 'getTokenAccountsByOwner':
+          result = context(params[0] === walletA.publicKey.toBase58()
+            ? [{ pubkey: sourceA.toBase58(), account: account(tokenA, TOKEN_PROGRAM.toBase58()) }]
+            : [{ pubkey: sourceB.toBase58(), account: account(tokenB, TOKEN_PROGRAM.toBase58()) }])
+          break
+        case 'getFeeForMessage': result = { context: { slot: 1 }, value: 5000 }; break
+        case 'getBalance':
+          result = { context: { slot: 1 }, value: params[0] === walletA.publicKey.toBase58() ? 0 : 1_000_000_000 }
+          break
+        case 'getMinimumBalanceForRentExemption': result = (128 + params[0]) * 6960; break
+        case 'getLatestBlockhash': result = context({ blockhash: creator, lastValidBlockHeight: 1000 }); break
+        case 'sendTransaction': broadcasts++; return { jsonrpc: '2.0', id, error: { code: -32000, message: 'Unexpected broadcast' } }
+        default: return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unhandled test RPC: ${method}` } }
+      }
+      return { jsonrpc: '2.0', id, result }
+    }
+    const request = route.request().postDataJSON()
+    return route.fulfill({ json: Array.isArray(request) ? request.map(rpc) : rpc(request) })
+  })
+
+  await page.goto('/')
+  await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
+  await page.getByRole('button', { name: 'Phantom', exact: true }).click()
+  await page.getByRole('button', { name: 'Connect Phantom', exact: true }).click()
+  await page.getByRole('button', { name: 'Done', exact: true }).click()
+  await page.getByTestId('pool-pool-0').click()
+  await page.getByTestId('tab-people').click()
+  await page.getByRole('button', { name: 'Join Pool', exact: true }).click()
+  await page.getByLabel('Initial deposit (USDC)').fill('10')
+  await page.getByRole('button', { name: 'Join Pool', exact: true }).click()
+
+  const dialog = page.getByRole('dialog', { name: 'Add SOL to continue' })
+  await expect(dialog).toContainText(walletA.publicKey.toBase58())
+  await expect(dialog).toContainText('0.00399308 SOL')
+
+  await page.evaluate(next => (window as unknown as { switchPhantomWallet: (addr: string) => void }).switchPhantomWallet(next), walletB.publicKey.toBase58())
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByTestId('my-membership-section')).toContainText(walletB.publicKey.toBase58())
+  expect(prompts).toBe(0)
+  expect(broadcasts).toBe(0)
+  expect(unexpectedSwapRequests).toEqual([])
+})

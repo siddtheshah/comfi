@@ -403,6 +403,17 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
   }, [connected, walletMode, browserPublicKey, mockPublicKey, phantomPublicKey, backpackPublicKey])
 
   const [review, setReview] = useState<Review | null>(null)
+  const reviewAbortRef = useRef<{ source: string; abort: () => void } | null>(null)
+  const currentTransactionSource = `${network}:${programId}:${endpoint}:${activePublicKey ?? ''}:${walletMode}`
+  const transactionSource = useRef('')
+  transactionSource.current = currentTransactionSource
+
+  useEffect(() => {
+    if (reviewAbortRef.current && reviewAbortRef.current.source !== currentTransactionSource) {
+      reviewAbortRef.current.abort()
+    }
+  }, [currentTransactionSource])
+
   const sendTransaction = useCallback(async (transaction: Transaction, onSubmission?: (signature: string, latest: BlockhashWithExpiryBlockHeight) => void): Promise<string> => {
     if (!activePublicKey) throw new Error('Connect a wallet before signing a transaction.')
     if (walletMode === 'mock') throw new Error('Select ComFi Wallet, Phantom or Backpack to sign governance transactions.')
@@ -411,9 +422,15 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
     const assertCurrent = () => {
       if (source !== transactionSource.current) throw new Error('Wallet or network changed during transaction approval. Retry on the selected network.')
     }
-    async function submit(transaction: Transaction, latest: BlockhashWithExpiryBlockHeight, expiresAt: number, record?: (signature: string) => void) {
+    const presentReview = (next: Review | null) => {
+      reviewAbortRef.current = next ? { source, abort: () => next.resolve('cancel') } : null
+      setReview(next)
+    }
+    return navigator.locks.request('comfi:wallet-review', { ifAvailable: true }, async lock => {
+      if (!lock) throw new Error('Finish the pending wallet review first.')
+      transaction.feePayer = new PublicKey(activePublicKey)
+      const latest = await reviewAction(connection, transaction, network, presentReview, assertCurrent)
       assertCurrent()
-      if (Date.now() >= expiresAt) throw new Error('Swap quote expired. Request a new quote.')
       const expectedMessage = transaction.serializeMessage()
       let signed = transaction
       if (walletMode === 'in-browser') transaction.partialSign(requireBrowserKeypair(keypair))
@@ -426,22 +443,13 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
       if (!expectedMessage.equals(signed.serializeMessage())) throw new Error('Wallet changed the transaction message.')
       const serialized = signed.serialize()
       if (!signed.signature) throw new Error('Wallet did not sign the transaction.')
-      if (Date.now() >= expiresAt) throw new Error('Swap quote expired. Request a new quote.')
-      record?.(toBase58(signed.signature))
+      onSubmission?.(toBase58(signed.signature), latest)
       const signature = await connection.sendRawTransaction(serialized)
       if (signature !== toBase58(signed.signature)) throw new Error('RPC returned a different transaction signature.')
       await confirmWalletTransaction(connection, signature, latest)
       return signature
-    }
-    return navigator.locks.request('comfi:wallet-review', { ifAvailable: true }, async lock => {
-      if (!lock) throw new Error('Finish the pending wallet review first.')
-      transaction.feePayer = new PublicKey(activePublicKey)
-      const latest = await reviewAction(connection, transaction, programId, network, setReview, submit, assertCurrent)
-      return submit(transaction, latest, Infinity, signature => onSubmission?.(signature, latest))
     })
   }, [activePublicKey, endpoint, walletMode, keypair, phantomProvider, backpackProvider, network, programId])
-  const transactionSource = useRef('')
-  transactionSource.current = `${network}:${programId}:${endpoint}:${activePublicKey ?? ''}:${walletMode}`
 
   const wallet = useMemo<WalletState>(() => ({
     connected: Boolean(activePublicKey),
