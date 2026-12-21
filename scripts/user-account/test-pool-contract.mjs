@@ -93,7 +93,7 @@ assert.deepEqual(await connection.getMultipleAccountsInfo(unchanged), beforeAlia
 console.log('Member-funded alias update preserved pool and token accounts.');
 if (enrollmentOnly) {
   const { testEnrollment } = await import('./test-enrollment.mjs');
-  await testEnrollment({ program, administrator, creator, global, pool, member, vault, mint: config.usdcMint, roll, deposit, pda, number });
+  await testEnrollment({ program, administrator, creator, global, pool, member, vault, mint: config.usdcMint, roll, deposit, createPool, pda, number });
   console.log('Sponsored enrollment checks passed.');
   process.exit(0);
 }

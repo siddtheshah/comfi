@@ -58,7 +58,7 @@ This scaffold is **not audited** and must not manage production funds.
 | `execute_spender_limit` | any executor + passed `SetSpenderLimit` proposal | Creates/updates the spender's current-cycle cap. |
 | `spend` | eligible executor, requester's member/cycle, optional passed proposal | Performs the guarded vault transfer. |
 | `set_alias`, `roll_cycle` | member / any cranker signer | Member-funded alias update / advances a monotonic accounting cycle. |
-| `sponsored_join_pool` | member and funded payer | Uses an approved enrollment slot and reimburses capped joining costs from the enrollment budget. |
+| `sponsored_join_pool` | joining member (`user`) | Fronts own SOL setup fees, creates a one-time member-to-pool association, and receives a fixed USDC reward from the pool's USDC enrollment budget. |
 
 Clients should derive accounts from the PDA seeds documented beside each account
 type in `src/lib.rs`, fetch the pool's vault ATA from `Pool.vault`, and pass

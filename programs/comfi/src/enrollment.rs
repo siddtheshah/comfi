@@ -6,62 +6,109 @@ use anchor_spl::{
     token::{self, Mint, Token, TokenAccount},
 };
 
-/// Optional SOL budget for enrollment, independent of the pool USDC vault.
+pub const ENROLLMENT_BUDGET_SEED: &[u8] = b"enrollment";
+pub const SPONSORED_ENROLLMENT_SEED: &[u8] = b"sponsored_enrollment";
+
+/// Optional USDC reward budget for one-time sponsored member enrollment,
+/// held in a dedicated PDA-owned USDC token account so pool member capital,
+/// surplus, and closure refunds are never touched.
 #[account]
 #[derive(InitSpace)]
 pub struct EnrollmentBudget {
-    pub payer: Pubkey,
+    pub pool: Pubkey,
+    pub vault: Pubkey,
     pub slots: u32,
-    pub max_lamports: u64,
-    pub fee_lamports: u64,
+    pub reward_usdc: u64,
+    pub bump: u8,
+}
+
+/// One-time association binding a new member wallet to its sponsoring pool.
+/// Prevents any wallet from claiming a sponsored enrollment USDC reward more
+/// than once across the same pool or any other pool.
+#[account]
+#[derive(InitSpace)]
+pub struct SponsoredEnrollment {
+    pub user: Pubkey,
+    pub sponsoring_pool: Pubkey,
+    pub member: Pubkey,
+    pub reward_usdc: u64,
+    pub enrolled_at: i64,
+    pub bump: u8,
+}
+
+pub(crate) fn compute_enrollment_budget_usdc(
+    slots: u32,
+    remaining_capacity: u32,
+    reward_usdc: u64,
+) -> Result<u64> {
+    require!(
+        slots > 0 && slots <= remaining_capacity && reward_usdc > 0,
+        ComfiError::InvalidEnrollmentBudget
+    );
+    reward_usdc
+        .checked_mul(u64::from(slots))
+        .ok_or_else(|| error!(ComfiError::MathOverflow))
 }
 
 #[derive(Accounts)]
 pub struct FundEnrollment<'info> {
     #[account(mut)]
     pub creator: Signer<'info>,
-    #[account(has_one = creator)]
+    #[account(seeds = [b"global"], bump = global.bump)]
+    pub global: Box<Account<'info, GlobalConfig>>,
+    #[account(has_one = creator, has_one = global)]
     pub pool: Box<Account<'info, Pool>>,
-    #[account(init, payer = creator, space = 8 + EnrollmentBudget::INIT_SPACE,
-        seeds = [b"enrollment", pool.key().as_ref()], bump)]
-    pub budget: Account<'info, EnrollmentBudget>,
+    #[account(
+        mut,
+        constraint = creator_usdc.owner == creator.key() @ ComfiError::Unauthorized,
+        constraint = creator_usdc.mint == global.usdc_mint @ ComfiError::WrongMint
+    )]
+    pub creator_usdc: Box<Account<'info, TokenAccount>>,
+    #[account(
+        init,
+        payer = creator,
+        space = 8 + EnrollmentBudget::INIT_SPACE,
+        seeds = [ENROLLMENT_BUDGET_SEED, pool.key().as_ref()],
+        bump
+    )]
+    pub budget: Box<Account<'info, EnrollmentBudget>>,
+    #[account(
+        init,
+        payer = creator,
+        associated_token::mint = mint,
+        associated_token::authority = budget
+    )]
+    pub budget_vault: Box<Account<'info, TokenAccount>>,
+    #[account(address = global.usdc_mint @ ComfiError::WrongMint)]
+    pub mint: Account<'info, Mint>,
+    pub token_program: Program<'info, Token>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
 }
 
-pub fn fund(
-    ctx: Context<FundEnrollment>,
-    payer: Pubkey,
-    slots: u32,
-    max_lamports: u64,
-    fee_lamports: u64,
-) -> Result<()> {
+pub fn fund(ctx: Context<FundEnrollment>, slots: u32, reward_usdc: u64) -> Result<()> {
     let pool = &ctx.accounts.pool;
     pool.ensure_not_closing()?;
-    require!(
-        payer != Pubkey::default()
-            && slots > 0
-            && slots <= pool.member_cap.saturating_sub(pool.member_count)
-            && fee_lamports < max_lamports,
-        ComfiError::InvalidEnrollmentBudget
-    );
-    let amount = max_lamports
-        .checked_mul(u64::from(slots))
-        .ok_or(ComfiError::MathOverflow)?;
+    let remaining_capacity = pool.member_cap.saturating_sub(pool.member_count);
+    let total_usdc = compute_enrollment_budget_usdc(slots, remaining_capacity, reward_usdc)?;
+
     ctx.accounts.budget.set_inner(EnrollmentBudget {
-        payer,
+        pool: pool.key(),
+        vault: ctx.accounts.budget_vault.key(),
         slots,
-        max_lamports,
-        fee_lamports,
+        reward_usdc,
+        bump: ctx.bumps.budget,
     });
-    system_program::transfer(
+    token::transfer(
         CpiContext::new(
-            system_program::ID,
-            system_program::Transfer {
-                from: ctx.accounts.creator.to_account_info(),
-                to: ctx.accounts.budget.to_account_info(),
+            token::ID,
+            token::Transfer {
+                from: ctx.accounts.creator_usdc.to_account_info(),
+                to: ctx.accounts.budget_vault.to_account_info(),
+                authority: ctx.accounts.creator.to_account_info(),
             },
         ),
-        amount,
+        total_usdc,
     )
 }
 
@@ -69,14 +116,69 @@ pub fn fund(
 pub struct CancelEnrollment<'info> {
     #[account(mut)]
     pub creator: Signer<'info>,
-    #[account(has_one = creator)]
+    #[account(seeds = [b"global"], bump = global.bump)]
+    pub global: Box<Account<'info, GlobalConfig>>,
+    #[account(has_one = creator, has_one = global)]
     pub pool: Box<Account<'info, Pool>>,
-    #[account(mut, close = creator, seeds = [b"enrollment", pool.key().as_ref()], bump)]
-    pub budget: Account<'info, EnrollmentBudget>,
+    #[account(
+        mut,
+        constraint = creator_usdc.owner == creator.key() @ ComfiError::Unauthorized,
+        constraint = creator_usdc.mint == global.usdc_mint @ ComfiError::WrongMint
+    )]
+    pub creator_usdc: Box<Account<'info, TokenAccount>>,
+    #[account(
+        mut,
+        close = creator,
+        has_one = pool,
+        seeds = [ENROLLMENT_BUDGET_SEED, pool.key().as_ref()],
+        bump = budget.bump
+    )]
+    pub budget: Box<Account<'info, EnrollmentBudget>>,
+    #[account(
+        mut,
+        address = budget.vault @ ComfiError::InvalidVault,
+        constraint = budget_vault.mint == global.usdc_mint @ ComfiError::WrongMint
+    )]
+    pub budget_vault: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+}
+
+pub fn cancel(ctx: Context<CancelEnrollment>) -> Result<()> {
+    let pool_key = ctx.accounts.pool.key();
+    let seeds: &[&[u8]] = &[
+        ENROLLMENT_BUDGET_SEED,
+        pool_key.as_ref(),
+        &[ctx.accounts.budget.bump],
+    ];
+    let remaining_usdc = ctx.accounts.budget_vault.amount;
+    if remaining_usdc > 0 {
+        token::transfer(
+            CpiContext::new_with_signer(
+                token::ID,
+                token::Transfer {
+                    from: ctx.accounts.budget_vault.to_account_info(),
+                    to: ctx.accounts.creator_usdc.to_account_info(),
+                    authority: ctx.accounts.budget.to_account_info(),
+                },
+                &[seeds],
+            ),
+            remaining_usdc,
+        )?;
+    }
+    token::close_account(CpiContext::new_with_signer(
+        token::ID,
+        token::CloseAccount {
+            account: ctx.accounts.budget_vault.to_account_info(),
+            destination: ctx.accounts.creator.to_account_info(),
+            authority: ctx.accounts.budget.to_account_info(),
+        },
+        &[seeds],
+    ))
 }
 
 #[derive(Accounts)]
 pub struct SponsoredJoinPool<'info> {
+    #[account(mut)]
     pub user: Signer<'info>,
     #[account(seeds = [b"global"], bump = global.bump)]
     pub global: Box<Account<'info, GlobalConfig>>,
@@ -90,11 +192,27 @@ pub struct SponsoredJoinPool<'info> {
     pub vault: Box<Account<'info, TokenAccount>>,
     #[account(mut, seeds = [b"member", pool.key().as_ref(), user.key().as_ref()], bump)]
     pub member: SystemAccount<'info>,
-    #[account(mut, constraint = payer.key() != user.key() @ ComfiError::Unauthorized)]
-    pub payer: Signer<'info>,
-    #[account(mut, seeds = [b"enrollment", pool.key().as_ref()], bump,
-        has_one = payer @ ComfiError::Unauthorized)]
-    pub budget: Account<'info, EnrollmentBudget>,
+    #[account(
+        init,
+        payer = user,
+        space = 8 + SponsoredEnrollment::INIT_SPACE,
+        seeds = [SPONSORED_ENROLLMENT_SEED, user.key().as_ref()],
+        bump
+    )]
+    pub sponsored_enrollment: Box<Account<'info, SponsoredEnrollment>>,
+    #[account(
+        mut,
+        has_one = pool,
+        seeds = [ENROLLMENT_BUDGET_SEED, pool.key().as_ref()],
+        bump = budget.bump
+    )]
+    pub budget: Box<Account<'info, EnrollmentBudget>>,
+    #[account(
+        mut,
+        address = budget.vault @ ComfiError::InvalidVault,
+        constraint = budget_vault.mint == global.usdc_mint @ ComfiError::WrongMint
+    )]
+    pub budget_vault: Box<Account<'info, TokenAccount>>,
     #[account(address = global.usdc_mint @ ComfiError::WrongMint)]
     pub mint: Account<'info, Mint>,
     pub token_program: Program<'info, Token>,
@@ -155,11 +273,12 @@ pub(crate) fn create_member_account<'info>(
 pub fn join(ctx: Context<SponsoredJoinPool>, args: JoinPoolArgs) -> Result<()> {
     let a = ctx.accounts;
     validate_join(&a.pool, &args)?;
-    require!(a.budget.slots > 0, ComfiError::EnrollmentExhausted);
+    require!(
+        a.budget.slots > 0 && a.budget_vault.amount >= a.budget.reward_usdc,
+        ComfiError::EnrollmentExhausted
+    );
 
-    // Measure only creation CPIs. A prefunded PDA or existing ATA costs less.
-    let payer = a.payer.to_account_info();
-    let before = payer.lamports();
+    let user_info = a.user.to_account_info();
     let member = a.member.to_account_info();
     let pool = a.pool.key();
     let user = a.user.key();
@@ -172,29 +291,22 @@ pub fn join(ctx: Context<SponsoredJoinPool>, args: JoinPoolArgs) -> Result<()> {
         }
         _ => return err!(ComfiError::AdmissionGated),
     };
-    create_member_account(payer.clone(), member.clone(), pool, user, ctx.bumps.member)?;
+
+    // The joining member fronts SOL for their Member PDA, one-time SponsoredEnrollment
+    // association PDA, and USDC ATA (if not yet created).
+    create_member_account(user_info.clone(), member.clone(), pool, user, ctx.bumps.member)?;
     associated_token::create_idempotent(CpiContext::new(
         associated_token::ID,
         associated_token::Create {
-            payer: payer.clone(),
+            payer: user_info.clone(),
             associated_token: a.user_usdc.to_account_info(),
-            authority: a.user.to_account_info(),
+            authority: user_info.clone(),
             mint: a.mint.to_account_info(),
             system_program: a.system_program.to_account_info(),
             token_program: a.token_program.to_account_info(),
         },
     ))?;
 
-    // Network fees are deducted before execution. Only the agreed fixed
-    // allowance is covered, regardless of priority fees or extra instructions.
-    let cost = before
-        .checked_sub(payer.lamports())
-        .and_then(|rent| rent.checked_add(a.budget.fee_lamports))
-        .ok_or(ComfiError::MathOverflow)?;
-    require!(
-        cost <= a.budget.max_lamports,
-        ComfiError::EnrollmentCostExceeded
-    );
     if args.initial_deposit > 0 {
         token::transfer(
             CpiContext::new(
@@ -202,19 +314,69 @@ pub fn join(ctx: Context<SponsoredJoinPool>, args: JoinPoolArgs) -> Result<()> {
                 token::Transfer {
                     from: a.user_usdc.to_account_info(),
                     to: a.vault.to_account_info(),
-                    authority: a.user.to_account_info(),
+                    authority: user_info.clone(),
                 },
             ),
             args.initial_deposit,
         )?;
     }
+
     let mut record = record_join(&mut a.pool, member.key(), user, ctx.bumps.member, args)?;
     if let Some((proposal, inviter)) = invitation {
         complete_invitation(proposal, inviter, &mut record)?;
     }
     record.try_serialize(&mut &mut member.try_borrow_mut_data()?[..])?;
+
+    let reward_usdc = a.budget.reward_usdc;
     a.budget.slots -= 1;
-    a.budget.sub_lamports(cost)?;
-    a.payer.add_lamports(cost)?;
+
+    let budget_seeds: &[&[u8]] = &[ENROLLMENT_BUDGET_SEED, pool.as_ref(), &[a.budget.bump]];
+    token::transfer(
+        CpiContext::new_with_signer(
+            token::ID,
+            token::Transfer {
+                from: a.budget_vault.to_account_info(),
+                to: a.user_usdc.to_account_info(),
+                authority: a.budget.to_account_info(),
+            },
+            &[budget_seeds],
+        ),
+        reward_usdc,
+    )?;
+
+    a.sponsored_enrollment.set_inner(SponsoredEnrollment {
+        user,
+        sponsoring_pool: pool,
+        member: member.key(),
+        reward_usdc,
+        enrolled_at: Clock::get()?.unix_timestamp,
+        bump: ctx.bumps.sponsored_enrollment,
+    });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_usdc_enrollment_budget_and_rejects_invalid_or_overflowing_inputs() {
+        assert_eq!(compute_enrollment_budget_usdc(3, 5, 500_000).unwrap(), 1_500_000);
+        assert_eq!(
+            compute_enrollment_budget_usdc(0, 5, 500_000).unwrap_err(),
+            ComfiError::InvalidEnrollmentBudget.into()
+        );
+        assert_eq!(
+            compute_enrollment_budget_usdc(6, 5, 500_000).unwrap_err(),
+            ComfiError::InvalidEnrollmentBudget.into()
+        );
+        assert_eq!(
+            compute_enrollment_budget_usdc(2, 5, 0).unwrap_err(),
+            ComfiError::InvalidEnrollmentBudget.into()
+        );
+        assert_eq!(
+            compute_enrollment_budget_usdc(2, 5, u64::MAX).unwrap_err(),
+            ComfiError::MathOverflow.into()
+        );
+    }
 }

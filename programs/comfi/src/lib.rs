@@ -69,16 +69,14 @@ pub mod comfi {
 
     pub fn fund_enrollment(
         ctx: Context<FundEnrollment>,
-        payer: Pubkey,
         slots: u32,
-        max_lamports: u64,
-        fee_lamports: u64,
+        reward_usdc: u64,
     ) -> Result<()> {
-        enrollment::fund(ctx, payer, slots, max_lamports, fee_lamports)
+        enrollment::fund(ctx, slots, reward_usdc)
     }
 
-    pub fn cancel_enrollment(_ctx: Context<CancelEnrollment>) -> Result<()> {
-        Ok(())
+    pub fn cancel_enrollment(ctx: Context<CancelEnrollment>) -> Result<()> {
+        enrollment::cancel(ctx)
     }
 
     pub fn sponsored_join_pool(ctx: Context<SponsoredJoinPool>, args: JoinPoolArgs) -> Result<()> {
@@ -390,6 +388,4 @@ pub enum ComfiError {
     InvalidEnrollmentBudget,
     #[msg("No sponsored enrollment slots remain.")]
     EnrollmentExhausted,
-    #[msg("Enrollment exceeds the approved per-join cost.")]
-    EnrollmentCostExceeded,
 }
