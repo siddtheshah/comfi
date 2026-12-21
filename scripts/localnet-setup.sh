@@ -2,9 +2,20 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORKSPACE_DIR="${WORKSPACE_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+CALLER_WORKSPACE_DIR="${WORKSPACE_DIR:-}"
+WORKSPACE_DIR="${CALLER_WORKSPACE_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 
-# Load .env from workspace root if present
+CALLER_COMFI_LOCALNET_RPC="${COMFI_LOCALNET_RPC:-}"
+CALLER_LOCALNET_LEDGER_DIR="${LOCALNET_LEDGER_DIR:-}"
+CALLER_LOCALNET_VALIDATOR_LOG="${LOCALNET_VALIDATOR_LOG:-}"
+CALLER_COMFI_LOCALNET_STATE_DIR="${COMFI_LOCALNET_STATE_DIR:-}"
+CALLER_HAS_LOCALNET_PAYER_KEYPAIR="${LOCALNET_PAYER_KEYPAIR+x}"
+CALLER_LOCALNET_PAYER_KEYPAIR="${LOCALNET_PAYER_KEYPAIR:-}"
+CALLER_SOLANA_BIN_DIR="${SOLANA_BIN_DIR:-}"
+CALLER_ANCHOR_BIN_DIR="${ANCHOR_BIN_DIR:-}"
+CALLER_NODE_BIN="${NODE_BIN:-}"
+
+# Load .env from workspace root as defaults (without overriding explicit caller env)
 if [ -f "$WORKSPACE_DIR/.env" ]; then
   set -a
   # shellcheck source=/dev/null
@@ -12,12 +23,31 @@ if [ -f "$WORKSPACE_DIR/.env" ]; then
   set +a
 fi
 
-RPC_URL="${COMFI_LOCALNET_RPC:-http://127.0.0.1:8899}"
-LEDGER="${LOCALNET_LEDGER_DIR:-/tmp/comfi-localnet-ledger}"
-PAYER="${LOCALNET_PAYER_KEYPAIR:-/tmp/comfi-local-payer.json}"
-SOLANA_BIN_DIR="${SOLANA_BIN_DIR:-}"
-ANCHOR_BIN_DIR="${ANCHOR_BIN_DIR:-}"
-NODE_BIN="${NODE_BIN:-}"
+WORKSPACE_DIR="${CALLER_WORKSPACE_DIR:-${WORKSPACE_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}}"
+RPC_URL="${CALLER_COMFI_LOCALNET_RPC:-${COMFI_LOCALNET_RPC:-http://127.0.0.1:8899}}"
+LEDGER="${CALLER_LOCALNET_LEDGER_DIR:-${LOCALNET_LEDGER_DIR:-/tmp/comfi-localnet-ledger}}"
+VALIDATOR_LOG="${CALLER_LOCALNET_VALIDATOR_LOG:-${LOCALNET_VALIDATOR_LOG:-/tmp/comfi-validator.log}}"
+COMFI_LOCALNET_STATE_DIR="${CALLER_COMFI_LOCALNET_STATE_DIR:-${COMFI_LOCALNET_STATE_DIR:-}}"
+LOCALNET_STATE_DIR="${COMFI_LOCALNET_STATE_DIR:-$WORKSPACE_DIR/.localnet}"
+if [ -n "$CALLER_HAS_LOCALNET_PAYER_KEYPAIR" ]; then
+  PAYER="${CALLER_LOCALNET_PAYER_KEYPAIR:-$LOCALNET_STATE_DIR/administrator.json}"
+else
+  PAYER="${LOCALNET_PAYER_KEYPAIR:-$LOCALNET_STATE_DIR/administrator.json}"
+fi
+SOLANA_BIN_DIR="${CALLER_SOLANA_BIN_DIR:-${SOLANA_BIN_DIR:-}}"
+ANCHOR_BIN_DIR="${CALLER_ANCHOR_BIN_DIR:-${ANCHOR_BIN_DIR:-}}"
+NODE_BIN="${CALLER_NODE_BIN:-${NODE_BIN:-}}"
+
+if [[ ! "$RPC_URL" =~ ^https?://(127\.0\.0\.1|localhost)(:([0-9]+))?/?$ ]]; then
+  echo "Error: Refusing to run localnet:setup outside loopback RPC URL: $RPC_URL" >&2
+  exit 1
+fi
+RPC_PORT="${BASH_REMATCH[3]:-8899}"
+if (( 10#$RPC_PORT < 1024 || 10#$RPC_PORT > 65501 )); then
+  echo "Error: Localnet RPC port must be between 1024 and 65501: $RPC_PORT" >&2
+  exit 1
+fi
+RPC_PORT="$((10#$RPC_PORT))"
 
 # Fresh clones do not need a global Solana or Anchor installation. Explicit
 # directories remain supported for developers who already have the CLIs.
@@ -121,7 +151,11 @@ if command -v tmux >/dev/null 2>&1; then
   tmux kill-session -t comfi-validator >/dev/null 2>&1 || true
 fi
 
-"$SOLANA_TEST_VALIDATOR" --reset --ledger "$LEDGER" >/tmp/comfi-validator.log 2>&1 &
+VALIDATOR_ARGS=(--reset --ledger "$LEDGER" --bind-address 127.0.0.1 --rpc-port "$RPC_PORT")
+if [ "$RPC_PORT" -ne 8899 ]; then
+  VALIDATOR_ARGS+=(--faucet-port "$((RPC_PORT + 2))" --gossip-port "$((RPC_PORT + 3))" --dynamic-port-range "$((RPC_PORT + 3))-$((RPC_PORT + 33))")
+fi
+"$SOLANA_TEST_VALIDATOR" "${VALIDATOR_ARGS[@]}" >"$VALIDATOR_LOG" 2>&1 &
 VALIDATOR_PID=$!
 
 READY=false
@@ -132,8 +166,8 @@ for attempt in $(seq 1 30); do
   fi
   if ! kill -0 "$VALIDATOR_PID" 2>/dev/null; then
     echo "Error: solana-test-validator exited while waiting for RPC to become ready." >&2
-    if [ -f /tmp/comfi-validator.log ]; then
-      tail -n 20 /tmp/comfi-validator.log >&2 || true
+    if [ -f "$VALIDATOR_LOG" ]; then
+      tail -n 20 "$VALIDATOR_LOG" >&2 || true
     fi
     exit 1
   fi
@@ -149,7 +183,9 @@ echo "Validator is ready at $RPC_URL (PID: $VALIDATOR_PID)"
 
 # Create payer keypair if it does not exist
 if [ ! -f "$PAYER" ]; then
+  mkdir -p "$(dirname "$PAYER")"
   "$SOLANA_KEYGEN" new --no-bip39-passphrase --silent --outfile "$PAYER"
+  chmod 0600 "$PAYER"
 fi
 
 PAYER_PUBKEY="$("$SOLANA_KEYGEN" pubkey "$PAYER")"
@@ -175,11 +211,10 @@ install -m 0600 "$WORKSPACE_DIR/programs/reference-automations/localnet-keypair.
 # feature-gated binary rather than the production binary.
 "$ANCHOR" build --program-name comfi -- --features testing
 "$ANCHOR" build --program-name reference_automations -- --features testing
-"$ANCHOR" deploy --program-name comfi --provider.cluster localnet --provider.wallet "$PAYER"
-"$ANCHOR" deploy --program-name reference_automations --provider.cluster localnet --provider.wallet "$PAYER"
+"$ANCHOR" deploy --program-name comfi --provider.cluster "$RPC_URL" --provider.wallet "$PAYER"
+"$ANCHOR" deploy --program-name reference_automations --provider.cluster "$RPC_URL" --provider.wallet "$PAYER"
 
 echo "Initializing localnet state and funding test wallet..."
-LOCALNET_STATE_DIR="${COMFI_LOCALNET_STATE_DIR:-$WORKSPACE_DIR/.localnet}"
 # GlobalConfig initialization requires the ComFi BPF upgrade authority.
 mkdir -p -m 0700 "$LOCALNET_STATE_DIR"
 if [ ! "$PAYER" -ef "$LOCALNET_STATE_DIR/administrator.json" ]; then
@@ -188,15 +223,22 @@ fi
 # Pass arguments rather than relying on environment propagation: NODE may be
 # node.exe when this script runs under WSL, and custom WSL variables are not
 # reliably inherited by Windows processes.
-"$NODE" scripts/create-test-pool.mjs --rpc-url="$RPC_URL" --operation=initialize
-"$NODE" scripts/create-test-pool.mjs --rpc-url="$RPC_URL" --operation=fund-wallet
+CREATE_POOL_ARGS=(--rpc-url="$RPC_URL")
+if [ -n "${COMFI_LOCALNET_STATE_DIR:-}" ]; then
+  CREATE_POOL_ARGS+=(--state-dir="$LOCALNET_STATE_DIR" --administrator="$LOCALNET_STATE_DIR/administrator.json")
+else
+  CREATE_POOL_ARGS+=(--administrator=".localnet/administrator.json")
+fi
+"$NODE" scripts/create-test-pool.mjs "${CREATE_POOL_ARGS[@]}" --operation=initialize
+"$NODE" scripts/create-test-pool.mjs "${CREATE_POOL_ARGS[@]}" --operation=fund-wallet
 
 echo ""
 echo "=========================================================================="
 echo "  Localnet is ready: program deployed, deployer initialized, and mock test wallet funded."
 echo "  RPC endpoint: $RPC_URL"
+echo "  Deployment / bootstrap authority: $PAYER_PUBKEY"
 echo "  Validator PID: $VALIDATOR_PID"
-echo "  Validator logs: /tmp/comfi-validator.log"
+echo "  Validator logs: $VALIDATOR_LOG"
 echo ""
 echo "  Localnet is active. Press Ctrl+C to stop localnet and clean up."
 echo "=========================================================================="

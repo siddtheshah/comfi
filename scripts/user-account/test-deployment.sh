@@ -82,12 +82,9 @@ solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program deploy --use-rp
 solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program show "$PROGRAM_ID"
 if [[ "$MODE" == pool || "$MODE" == pool-ui ]]; then
   export COMFI_LOCALNET_STATE_DIR="$TEMP_DIR/state"
-  # GlobalConfig initialization requires the ComFi upgrade authority.
-  mkdir -m 0700 "$COMFI_LOCALNET_STATE_DIR"
-  install -m 0600 "$TEMP_DIR/payer.json" "$COMFI_LOCALNET_STATE_DIR/administrator.json"
   solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program deploy --use-rpc --program-id target/deploy/comfi-keypair.json target/deploy/comfi.so
   solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program show 3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP
-  node scripts/create-test-pool.mjs --rpc-url="$RPC_URL" --operation=initialize
+  node scripts/create-test-pool.mjs --rpc-url="$RPC_URL" --state-dir="$COMFI_LOCALNET_STATE_DIR" --administrator="$TEMP_DIR/payer.json" --operation=initialize
   if [[ "$MODE" == pool ]]; then
     node scripts/user-account/create-single-account.mjs --rpc-url="$RPC_URL" --payer="$TEMP_DIR/payer.json" --negative-tests
     node scripts/user-account/test-profile.mjs "$RPC_URL"

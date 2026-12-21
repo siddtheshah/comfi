@@ -48,7 +48,7 @@ Keep the [pool interface](programs/comfi/adrs/0007-pool-service-automations.md) 
 
 ## Maintenance
 
-- [ ] [Claimed: Subagent-Localnet-Auth | Deadline: 2026-12-21T22:28:00Z] Align the localnet deployment authority and bootstrap administrator. Verify that a fresh pool initializes without copying keys manually.
+- [x] [Completed: Subagent-Localnet-Auth] Align the localnet deployment authority and bootstrap administrator. Verify that a fresh pool initializes without copying keys manually.
 - [x] [Completed: Codex-Pool-Scope] Clean up the task list, keep automation scope to the pool interface, and verify per-cycle spending against member limits.
 
 ## History
