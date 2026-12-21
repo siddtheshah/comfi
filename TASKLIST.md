@@ -4,7 +4,7 @@
 
 Keep the [pool interface](programs/comfi/adrs/0007-pool-service-automations.md) limited to governance, installation, spending authorization and settlement. Providers decide when to request payment and how to fulfil a purchase.
 
-- [ ] Add an optional SOL cap per installation per pool cycle. Count all successful draws against the current cycle. Reject draws above the remaining allowance and restore the cycle budget only when the pool advances. Preserve lifetime and per-draw limits.
+- [ ] [Claimed: Codex-Cycle | Deadline: 2026-12-21T04:46:56Z] Add an optional SOL cap per installation per pool cycle. Count all successful draws against the current cycle. Reject draws above the remaining allowance and restore the cycle budget only when the pool advances. Preserve lifetime and per-draw limits.
 
 The existing time window starts at the policy start time. It can cross a pool cycle boundary even when its duration matches the cycle length.
 
