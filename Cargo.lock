@@ -1153,7 +1153,9 @@ name = "reference-automations"
 version = "0.1.0"
 dependencies = [
  "anchor-lang",
+ "anchor-spl",
  "serde_json",
+ "solana-instructions-sysvar",
  "solana-sha256-hasher",
 ]
 

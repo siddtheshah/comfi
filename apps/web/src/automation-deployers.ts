@@ -14,14 +14,6 @@ export type AutomationDeployerMetadata = {
   implementationProgramId: string
 }
 
-export type AutomationDefaultPolicy = {
-  lifetimeCapLamports: bigint
-  perDrawCapLamports: bigint
-  windowSeconds: bigint
-  windowCapLamports: bigint
-  durationSeconds: bigint
-}
-
 export interface AutomationDeployer {
   readonly typeId: string
   getMetadata(): AutomationDeployerMetadata
@@ -29,7 +21,7 @@ export interface AutomationDeployer {
   prepare(config: Record<string, unknown>): Record<string, unknown>
   encodeConfig(config: Record<string, unknown>): Uint8Array
   decodeConfig(bytes: Uint8Array): Record<string, unknown>
-  defaultPolicy(config: Record<string, unknown>): AutomationDefaultPolicy
+  recommendedCycleCapUsdc(config: Record<string, unknown>): bigint
 }
 
 const encoder = new TextEncoder()
@@ -145,7 +137,7 @@ function decodeJsonConfig(prepareFn: (config: Record<string, unknown>) => Record
 const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 
 export function prepareBooking(config: Record<string, unknown>) {
-  onlyFields(config, ['venue', 'weekday', 'startUtc', 'durationMinutes', 'priceLamports'])
+  onlyFields(config, ['venue', 'weekday', 'startUtc', 'durationMinutes', 'priceUsdcAtomic', 'callerRewardUsdcAtomic'])
   const weekday = config.weekday
   if (typeof weekday !== 'string' || !weekdays.includes(weekday)) throw new Error('Select a full weekday name.')
   const startUtc = config.startUtc
@@ -155,7 +147,8 @@ export function prepareBooking(config: Record<string, unknown>) {
     weekday,
     startUtc,
     durationMinutes: integer(config.durationMinutes, 'Duration in minutes', 1, 1440),
-    priceLamports: integer(config.priceLamports, 'Price in lamports', 1, Number.MAX_SAFE_INTEGER),
+    priceUsdcAtomic: integer(config.priceUsdcAtomic, 'Price in atomic USDC', 1, Number.MAX_SAFE_INTEGER),
+    callerRewardUsdcAtomic: integer(config.callerRewardUsdcAtomic, 'Caller reward in atomic USDC', 0, Number.MAX_SAFE_INTEGER),
   }
 }
 
@@ -167,24 +160,30 @@ export function nextBooking(config: Record<string, unknown>, now: Date) {
   start.setUTCHours(hour, minute, 0, 0)
   start.setUTCDate(start.getUTCDate() + (weekdays.indexOf(booking.weekday) + 8 - now.getUTCDay()) % 7)
   if (start < now) start.setUTCDate(start.getUTCDate() + 7)
-  return { start, end: new Date(start.getTime() + booking.durationMinutes * 60_000), priceLamports: booking.priceLamports }
-}
-
-export function prepareReceiptReward(config: Record<string, unknown>) {
-  onlyFields(config, ['category', 'reviewInstructions', 'rewardLamports', 'minimumReceiptLamports'])
   return {
-    category: validateAutomationText(config.category, 'Receipt category', 48),
-    reviewInstructions: validateAutomationText(config.reviewInstructions, 'Review instructions', 120),
-    rewardLamports: integer(config.rewardLamports, 'Reward in lamports', 1, Number.MAX_SAFE_INTEGER),
-    minimumReceiptLamports: integer(config.minimumReceiptLamports, 'Minimum receipt in lamports', 1, Number.MAX_SAFE_INTEGER),
+    start,
+    end: new Date(start.getTime() + booking.durationMinutes * 60_000),
+    priceUsdcAtomic: booking.priceUsdcAtomic,
+    callerRewardUsdcAtomic: booking.callerRewardUsdcAtomic,
   }
 }
 
-export function previewReceiptReward(config: Record<string, unknown>, receipt: { category: string; amountLamports: number; reviewerApproved: boolean }) {
+export function prepareReceiptReward(config: Record<string, unknown>) {
+  onlyFields(config, ['category', 'reviewInstructions', 'rewardUsdcAtomic', 'minimumReceiptUsdcAtomic', 'callerRewardUsdcAtomic'])
+  return {
+    category: validateAutomationText(config.category, 'Receipt category', 48),
+    reviewInstructions: validateAutomationText(config.reviewInstructions, 'Review instructions', 120),
+    rewardUsdcAtomic: integer(config.rewardUsdcAtomic, 'Reward in atomic USDC', 1, Number.MAX_SAFE_INTEGER),
+    minimumReceiptUsdcAtomic: integer(config.minimumReceiptUsdcAtomic, 'Minimum receipt in atomic USDC', 1, Number.MAX_SAFE_INTEGER),
+    callerRewardUsdcAtomic: integer(config.callerRewardUsdcAtomic, 'Caller reward in atomic USDC', 0, Number.MAX_SAFE_INTEGER),
+  }
+}
+
+export function previewReceiptReward(config: Record<string, unknown>, receipt: { category: string; amountUsdcAtomic: number; reviewerApproved: boolean }) {
   const rule = prepareReceiptReward(config)
-  const amount = integer(receipt.amountLamports, 'Receipt amount in lamports', 0, Number.MAX_SAFE_INTEGER)
-  return receipt.reviewerApproved === true && receipt.category === rule.category && amount >= rule.minimumReceiptLamports
-    ? rule.rewardLamports
+  const amount = integer(receipt.amountUsdcAtomic, 'Receipt amount in atomic USDC', 0, Number.MAX_SAFE_INTEGER)
+  return receipt.reviewerApproved === true && receipt.category === rule.category && amount >= rule.minimumReceiptUsdcAtomic
+    ? rule.rewardUsdcAtomic
     : 0
 }
 
@@ -193,7 +192,7 @@ const booking: AutomationDeployer = {
   getMetadata: () => ({
     label: 'Weekly booking',
     provider: 'ComFi Reference Venue Provider',
-    description: 'Deploys per-pool court booking automation instances linked to a parent venue deployer that enforces shared slot reservations.',
+    description: 'Deploys per-pool court booking automation instances funded in USDC with permissionless keeper cranks and shared venue slot reservations.',
     deployerProgramId: REFERENCE_AUTOMATIONS_PROGRAM_ID,
     implementationProgramId: REFERENCE_AUTOMATIONS_PROGRAM_ID,
   }),
@@ -202,21 +201,15 @@ const booking: AutomationDeployer = {
     weekday: 'Tuesday',
     startUtc: '23:00',
     durationMinutes: 60,
-    priceLamports: 20_000_000,
+    priceUsdcAtomic: 2_000_000,
+    callerRewardUsdcAtomic: 100_000,
   }),
   prepare: prepareBooking,
   encodeConfig: config => encodeJsonConfig(prepareBooking, config),
   decodeConfig: bytes => decodeJsonConfig(prepareBooking, bytes),
-  defaultPolicy: config => {
+  recommendedCycleCapUsdc: config => {
     const prepared = prepareBooking(config)
-    const price = BigInt(prepared.priceLamports)
-    return {
-      lifetimeCapLamports: price * 12n,
-      perDrawCapLamports: price,
-      windowSeconds: 604_800n,
-      windowCapLamports: price,
-      durationSeconds: 604_800n * 12n,
-    }
+    return (BigInt(prepared.priceUsdcAtomic) + BigInt(prepared.callerRewardUsdcAtomic)) * 4n
   },
 }
 
@@ -225,29 +218,23 @@ const receiptReward: AutomationDeployer = {
   getMetadata: () => ({
     label: 'Receipt reward',
     provider: 'ComFi Reference Rewards Provider',
-    description: 'Deploys per-pool charity receipt reward automation instances that verify reviewer authority on their parent deployer and pay claimants atomically.',
+    description: 'Deploys per-pool charity receipt reward automation instances that verify reviewer commitments and pay claimants and crankers in USDC atomically.',
     deployerProgramId: REFERENCE_AUTOMATIONS_PROGRAM_ID,
     implementationProgramId: REFERENCE_AUTOMATIONS_PROGRAM_ID,
   }),
   defaultConfig: () => ({
     category: 'Food pantry supplies',
     reviewInstructions: 'Confirm an itemized receipt and that the claimant made the purchase.',
-    rewardLamports: 10_000_000,
-    minimumReceiptLamports: 25_000_000,
+    rewardUsdcAtomic: 1_000_000,
+    minimumReceiptUsdcAtomic: 2_500_000,
+    callerRewardUsdcAtomic: 100_000,
   }),
   prepare: prepareReceiptReward,
   encodeConfig: config => encodeJsonConfig(prepareReceiptReward, config),
   decodeConfig: bytes => decodeJsonConfig(prepareReceiptReward, bytes),
-  defaultPolicy: config => {
+  recommendedCycleCapUsdc: config => {
     const prepared = prepareReceiptReward(config)
-    const reward = BigInt(prepared.rewardLamports)
-    return {
-      lifetimeCapLamports: reward * 10n,
-      perDrawCapLamports: reward,
-      windowSeconds: 0n,
-      windowCapLamports: 0n,
-      durationSeconds: 86_400n * 90n,
-    }
+    return (BigInt(prepared.rewardUsdcAtomic) + BigInt(prepared.callerRewardUsdcAtomic)) * 5n
   },
 }
 

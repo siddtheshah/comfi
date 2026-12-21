@@ -60,30 +60,30 @@ function u64(v: bigint) {
   return b
 }
 
-test('reference booking computes the next weekly session in UTC and validates schedule and policy defaults', () => {
+test('reference booking computes the next weekly session in UTC and validates USDC schedule and cycle cap defaults', () => {
   assert.deepEqual(automationDeployers.prepareConfig(bookingDeployerSpec.typeId, bookingConfig), bookingConfig)
   const next = nextBooking(bookingConfig, new Date('2026-12-08T23:00:00.001Z'))
   assert.equal(next.start.toISOString(), '2026-12-15T23:00:00.000Z')
   assert.equal(next.end.toISOString(), '2026-12-16T00:00:00.000Z')
-  assert.equal(next.priceLamports, 20_000_000)
+  assert.equal(next.priceUsdcAtomic, 2_000_000)
+  assert.equal(next.callerRewardUsdcAtomic, 100_000)
   assert.equal(nextBooking(bookingConfig, new Date('2026-12-08T23:00:00.000Z')).start.toISOString(), '2026-12-08T23:00:00.000Z')
   const encoded = automationDeployers.encodeConfig(bookingDeployerSpec.typeId, bookingConfig)
   assert.deepEqual(automationDeployers.decodeConfig(bookingDeployerSpec.typeId, encoded), bookingConfig)
-  const policy = automationDeployers.get(bookingDeployerSpec.typeId).defaultPolicy(bookingConfig)
-  assert.equal(policy.perDrawCapLamports, 20_000_000n)
-  assert.equal(policy.windowSeconds, 604_800n)
+  const cap = automationDeployers.get(bookingDeployerSpec.typeId).recommendedCycleCapUsdc(bookingConfig)
+  assert.equal(cap, 8_400_000n)
   assert.throws(() => nextBooking({ ...bookingConfig, startUtc: '25:00' }, new Date()), /Use a UTC start time/)
   assert.throws(() => nextBooking(bookingConfig, new Date('invalid')), /Booking date must be valid/)
 })
 
-test('reference rewards checks review, category, threshold, and amount', () => {
+test('reference rewards checks review, category, threshold, and USDC amount', () => {
   assert.deepEqual(automationDeployers.prepareConfig(rewardsDeployerSpec.typeId, rewardsConfig), rewardsConfig)
-  const receipt = { category: 'Food pantry supplies', reviewerApproved: true, amountLamports: 25_000_000 }
-  assert.equal(previewReceiptReward(rewardsConfig, receipt), 10_000_000)
-  assert.equal(previewReceiptReward(rewardsConfig, { ...receipt, amountLamports: 24_999_999 }), 0)
+  const receipt = { category: 'Food pantry supplies', reviewerApproved: true, amountUsdcAtomic: 2_500_000 }
+  assert.equal(previewReceiptReward(rewardsConfig, receipt), 1_000_000)
+  assert.equal(previewReceiptReward(rewardsConfig, { ...receipt, amountUsdcAtomic: 2_499_999 }), 0)
   assert.equal(previewReceiptReward(rewardsConfig, { ...receipt, reviewerApproved: false }), 0)
   assert.equal(previewReceiptReward(rewardsConfig, { ...receipt, category: 'Travel' }), 0)
-  assert.throws(() => previewReceiptReward(rewardsConfig, { ...receipt, amountLamports: -1 }), /Receipt amount in lamports must be an integer/)
+  assert.throws(() => previewReceiptReward(rewardsConfig, { ...receipt, amountUsdcAtomic: -1 }), /Receipt amount in atomic USDC must be an integer/)
 })
 
 test('factory registers provider deployer adapters with program bindings and rejects invalid specs or configs', () => {
@@ -109,8 +109,8 @@ test('factory registers provider deployer adapters with program bindings and rej
     decodeConfig(bytes: Uint8Array) {
       return this.prepare(JSON.parse(new TextDecoder().decode(bytes)))
     },
-    defaultPolicy() {
-      return { lifetimeCapLamports: 1000n, perDrawCapLamports: 100n, windowSeconds: 0n, windowCapLamports: 0n, durationSeconds: 3600n }
+    recommendedCycleCapUsdc() {
+      return 1_000_000n
     },
   }
   factory.register(provider)

@@ -1,7 +1,7 @@
 [package]
 name = "reference-automations"
 version = "0.1.0"
-description = "Reference provider AutomationDeployer and Automation instances (weekly booking & receipt rewards) for ADR 0007"
+description = "Reference provider AutomationDeployer and Automation instances (weekly booking & receipt rewards) for ADRs 0007 and 0009"
 edition = "2021"
 
 [lib]
@@ -13,9 +13,11 @@ default = []
 testing = []
 no-entrypoint = []
 cpi = ["no-entrypoint"]
-idl-build = ["anchor-lang/idl-build"]
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
 
 [dependencies]
 anchor-lang = "1.1.2"
+anchor-spl = "1.1.2"
 serde_json = "1"
+solana-instructions-sysvar = "3.0.1"
 solana-sha256-hasher = { version = "3.1.0", features = ["sha2"] }
