@@ -20,6 +20,8 @@ const PAGE_SIZE = 20
 const fundingInstructions = [
   { kind: 'Deposit', tag: depositDiscriminator, pool: 2, member: 3, vault: 5, amountOffset: 8, minimumLength: 16 },
   { kind: 'Joined with deposit', tag: joinPoolDiscriminator, pool: 2, member: 5, vault: 4, amountOffset: 8, minimumLength: 80 },
+  // sponsored_join_pool keeps the join account positions and argument layout.
+  { kind: 'Joined with deposit', tag: [175, 77, 215, 6, 158, 231, 122, 100], pool: 2, member: 5, vault: 4, amountOffset: 8, minimumLength: 80 },
   { kind: 'Pool creation deposit', tag: [233, 146, 209, 142, 207, 104, 64, 188], pool: 4, member: 7, vault: 5, amountOffset: 28, minimumLength: 180 },
 ] as const
 

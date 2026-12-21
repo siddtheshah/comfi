@@ -2,6 +2,7 @@ use anchor_lang::prelude::*;
 
 pub mod automation;
 pub mod deployer;
+pub mod enrollment;
 pub mod pool;
 
 pub use automation::{
@@ -40,6 +41,7 @@ pub(crate) use automation::{
     __cpi_client_accounts_stage_automation_spec,
 };
 pub use deployer::*;
+pub use enrollment::*;
 pub use pool::*;
 
 // Localnet program ID derived from programs/comfi/localnet-keypair.json.
@@ -74,6 +76,24 @@ pub mod comfi {
 
     pub fn join_pool(ctx: Context<JoinPool>, args: JoinPoolArgs) -> Result<()> {
         pool::pool_handlers::join_pool(ctx, args)
+    }
+
+    pub fn fund_enrollment(
+        ctx: Context<FundEnrollment>,
+        payer: Pubkey,
+        slots: u32,
+        max_lamports: u64,
+        fee_lamports: u64,
+    ) -> Result<()> {
+        enrollment::fund(ctx, payer, slots, max_lamports, fee_lamports)
+    }
+
+    pub fn cancel_enrollment(_ctx: Context<CancelEnrollment>) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn sponsored_join_pool(ctx: Context<SponsoredJoinPool>, args: JoinPoolArgs) -> Result<()> {
+        enrollment::join(ctx, args)
     }
 
     pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
@@ -441,4 +461,10 @@ pub enum ComfiError {
     ClosureClaimsAlreadyInitialized,
     #[msg("Finish tallying positive closure claims before claiming a refund.")]
     ClosureClaimsNotTallied,
+    #[msg("Invalid enrollment budget or slot count.")]
+    InvalidEnrollmentBudget,
+    #[msg("No sponsored enrollment slots remain.")]
+    EnrollmentExhausted,
+    #[msg("Enrollment exceeds the approved per-join cost.")]
+    EnrollmentCostExceeded,
 }

@@ -13,6 +13,30 @@ Framework-independent TypeScript quote issuer for the ComFi Solana program. It i
 
 The join quote requires an available sponsored slot plus a qualifying deposit or approved invitation. Both enrollment operations return `{ quote, signature }` over sorted JSON. **On-chain enrollment and capacity quotes are unsupported** until the program implements corresponding verification instructions.
 
+## Pool-funded enrollment
+
+The program accepts a co-signed transaction independently of the JSON quote API.
+No existing pool account needs resizing.
+
+1. The pool creator calls `fund_enrollment(payer, slots, max_lamports, fee_lamports)`.
+   The creator funds a separate SOL account derived from `["enrollment", pool]`
+   with rent plus `slots × max_lamports`. Only the creator can call
+   `cancel_enrollment` to reclaim the balance and close this account.
+2. Build `sponsored_join_pool` with the usual join arguments, the member's
+   USDC ATA and the designated payer as transaction fee payer. For a vouched
+   pool include the executable admission proposal and its inviter's member
+   account. For an open pool pass null for both. The deposit must meet the
+   pool minimum. A newly created empty ATA can support a zero deposit.
+3. Both wallets sign the same transaction. The payer should verify the fee,
+   instructions and current budget before signing. Solana charges fees before
+   the program runs, including on failed transactions. A successful join
+   reimburses only the designated payer for actual account creation costs
+   plus the fixed fee allowance within the per-join maximum. The payer bears
+   any additional network fees. Failed joins consume no budget or slots.
+
+Run the loopback integration test after the initialization step below with
+`node scripts/user-account/test-pool-contract.mjs --enrollment-only --rpc-url=http://127.0.0.1:8899`.
+
 ## Sponsored alias v1
 
 Use `Ed25519QuoteSigner` with the 32-byte seed for `GlobalConfig.quote_authority` on the server. The detached signature uses base64url. The HMAC signer only supports local development. The v1 program and client must be upgraded together. Reissue any outstanding legacy quotes.

@@ -183,13 +183,14 @@ test('deposit history paginates confirmed pool transactions, finds direct and in
   const vault = new PublicKey(snapshot().pool.vault)
   const deposit = instruction('deposit', [wallet, global, poolKey, member, ata, vault], 1n, 20)
   const join = instruction('join_pool', [wallet, global, poolKey, ata, vault, member], 10_000_000n, 80)
+  const sponsored = instruction('sponsored_join_pool', [wallet, global, poolKey, ata, vault, member], 2_000_000n, 80)
   const founder = instruction('create_pool', [wallet, global, ata, alternate, poolKey, vault, mint, member], 11_000_000n, 180, 28)
   const wrongPool = instruction('deposit', [wallet, global, mint, member, ata, vault], 12n)
   const wrongProgram = { ...deposit, programId: SystemProgram.programId }
   const rows = Array.from({ length: 20 }, (_, i) => ({
     signature: `signature${i}`, slot: 100 + i, memo: null, err: i === 19 ? { InstructionError: [0, 'InvalidArgument'] } : null,
   }))
-  const tx = confirmedTransaction(rows[0].signature, [wrongProgram, founder, wrongPool], [deposit, join])
+  const tx = confirmedTransaction(rows[0].signature, [wrongProgram, founder, wrongPool], [deposit, join, sponsored])
   const failed = confirmedTransaction(rows[1].signature, [deposit])
   failed.meta!.err = { InstructionError: [0, 'InvalidArgument'] }
   const result = await fetchDepositHistory({
@@ -208,9 +209,10 @@ test('deposit history paginates confirmed pool transactions, finds direct and in
   assert.deepEqual(result.events.map(({ kind, amount, wallet, member, signature, blockTime }) => [kind, amount, wallet, member, signature, blockTime]), [
     ['Deposit', 1n, creator, memberAddress, rows[0].signature, 1001],
     ['Joined with deposit', 10_000_000n, creator, memberAddress, rows[0].signature, 1001],
+    ['Joined with deposit', 2_000_000n, creator, memberAddress, rows[0].signature, 1001],
     ['Pool creation deposit', 11_000_000n, creator, memberAddress, rows[0].signature, 1001],
   ])
-  assert.equal(new Set(result.events.map(event => event.id)).size, 3)
+  assert.equal(new Set(result.events.map(event => event.id)).size, 4)
   assert.equal(result.unavailable, 17)
   assert.equal(result.before, rows.at(-1)?.signature)
 })

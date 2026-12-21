@@ -1838,18 +1838,66 @@ pub struct WithdrawalArgs {
     pub requires_proposal: bool,
 }
 
-pub mod pool_handlers {
-    use super::*;
+pub(crate) fn validate_invitation(
+    pool: &Account<Pool>,
+    proposal: &Proposal,
+    inviter: &Member,
+) -> Result<Pubkey> {
+    assert_executable(proposal, pool)?;
 
-    pub fn join_pool(ctx: Context<JoinPool>, args: JoinPoolArgs) -> Result<()> {
-    let pool = &mut ctx.accounts.pool;
+    let (candidate_wallet, vouched_by) = match proposal.action {
+        ProposalAction::AdmitMember {
+            candidate_wallet,
+            vouched_by,
+        } => (candidate_wallet, vouched_by),
+        _ => return err!(ComfiError::WrongProposalAction),
+    };
+
+    require!(
+        pool.member_count < pool.member_cap,
+        ComfiError::MemberCapReached
+    );
+    require_keys_eq!(
+        inviter.wallet,
+        vouched_by,
+        ComfiError::Unauthorized
+    );
+    require_keys_eq!(
+        inviter.pool,
+        pool.key(),
+        ComfiError::Unauthorized
+    );
+    require!(
+        inviter.status == MemberStatus::Active,
+        ComfiError::MemberNotActive
+    );
+
+    Ok(candidate_wallet)
+}
+
+pub(crate) fn complete_invitation(
+    proposal: &mut Proposal,
+    inviter: &mut Member,
+    candidate: &mut Member,
+) -> Result<()> {
+    candidate.role = MemberRole::Member;
+    candidate.vouched_by = Some(inviter.wallet);
+    candidate.lineage_depth = inviter.lineage_depth.saturating_add(1);
+    inviter.vouched_count = inviter.vouched_count.checked_add(1).ok_or(ComfiError::MathOverflow)?;
+    proposal.state = ProposalState::Executed;
+    emit!(MemberAdmittedEvent {
+        pool: candidate.pool,
+        candidate: candidate.wallet,
+        vouched_by: inviter.wallet,
+        lineage_depth: candidate.lineage_depth,
+    });
+    Ok(())
+}
+
+pub(crate) fn validate_join(pool: &Pool, args: &JoinPoolArgs) -> Result<()> {
     pool.ensure_not_closing()?;
     pool.ensure_not_locked()?;
     pool.ensure_cycle_current()?;
-    require!(
-        pool.admission_mode == AdmissionMode::Open,
-        ComfiError::AdmissionGated
-    );
     require!(
         pool.member_count < pool.member_cap,
         ComfiError::MemberCapReached
@@ -1868,14 +1916,16 @@ pub mod pool_handlers {
             ComfiError::OverfundingCapExceeded
         );
     }
+    Ok(())
+}
 
-    transfer_user_tokens(
-        &ctx.accounts.token_program,
-        &ctx.accounts.user_usdc,
-        &ctx.accounts.vault,
-        &ctx.accounts.user,
-        args.initial_deposit,
-    )?;
+pub(crate) fn record_join(
+    pool: &mut Account<Pool>,
+    member_key: Pubkey,
+    wallet: Pubkey,
+    bump: u8,
+    args: JoinPoolArgs,
+) -> Result<Member> {
     pool.member_count = pool
         .member_count
         .checked_add(1)
@@ -1889,39 +1939,63 @@ pub mod pool_handlers {
         .checked_add(args.initial_deposit)
         .ok_or(ComfiError::MathOverflow)?;
 
-    let member = &mut ctx.accounts.member;
-    member.pool = pool.key();
-    member.wallet = ctx.accounts.user.key();
-    member.role = MemberRole::Spender;
-    member.is_funded = false;
-    member.deposited_total = args.initial_deposit;
-    member.surplus_amount = args.initial_deposit;
-    member.total_withdrawn = 0;
-    member.closure_claimed = false;
-    member.last_benefit_index = pool.cumulative_benefit_per_member;
-    member.cumulative_benefit_received = 0;
-    member.total_contributions = args.initial_deposit;
-    member.alias_hash = args.alias_hash;
-    member.encryption_public_key = args.encryption_public_key;
-    member.alias_version = 1;
-    member.allowance_cycle = pool.current_cycle;
-    member.action_allowance_used = 0;
-    member.bump = ctx.bumps.member;
-    member.surplus_cycle = pool.current_cycle;
-    member.funded_cycle = 0;
-    member.is_paused = false;
-    member.next_member = pool.head_member;
-    member.status = MemberStatus::Active;
-    member.claimable_surplus_escrow = 0;
-    member.vouched_by = None;
-    member.lineage_depth = 0;
-    member.vouched_count = 0;
-    member.joined_cycle = pool.current_cycle;
-    member.funded_cycle_streak = 0;
-    member.is_matured_voter = false;
-    pool.head_member = Some(ctx.accounts.member.key());
-    Ok(())
+    let member = Member {
+        pool: pool.key(),
+        wallet,
+        role: MemberRole::Spender,
+        is_funded: false,
+        deposited_total: args.initial_deposit,
+        surplus_amount: args.initial_deposit,
+        total_withdrawn: 0,
+        closure_claimed: false,
+        last_benefit_index: pool.cumulative_benefit_per_member,
+        cumulative_benefit_received: 0,
+        total_contributions: args.initial_deposit,
+        alias_hash: args.alias_hash,
+        encryption_public_key: args.encryption_public_key,
+        alias_version: 1,
+        allowance_cycle: pool.current_cycle,
+        action_allowance_used: 0,
+        bump,
+        surplus_cycle: pool.current_cycle,
+        funded_cycle: 0,
+        is_paused: false,
+        next_member: pool.head_member,
+        status: MemberStatus::Active,
+        claimable_surplus_escrow: 0,
+        vouched_by: None,
+        lineage_depth: 0,
+        vouched_count: 0,
+        joined_cycle: pool.current_cycle,
+        funded_cycle_streak: 0,
+        is_matured_voter: false,
+    };
+    pool.head_member = Some(member_key);
+    Ok(member)
 }
+
+pub mod pool_handlers {
+    use super::*;
+
+    pub fn join_pool(ctx: Context<JoinPool>, args: JoinPoolArgs) -> Result<()> {
+        require!(ctx.accounts.pool.admission_mode == AdmissionMode::Open, ComfiError::AdmissionGated);
+        validate_join(&ctx.accounts.pool, &args)?;
+        transfer_user_tokens(
+            &ctx.accounts.token_program,
+            &ctx.accounts.user_usdc,
+            &ctx.accounts.vault,
+            &ctx.accounts.user,
+            args.initial_deposit,
+        )?;
+        **ctx.accounts.member = record_join(
+            &mut ctx.accounts.pool,
+            ctx.accounts.member.key(),
+            ctx.accounts.user.key(),
+            ctx.bumps.member,
+            args,
+        )?;
+        Ok(())
+    }
 
 pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
     require!(amount > 0, ComfiError::InvalidAmount);
@@ -3556,35 +3630,7 @@ pub fn execute_admit_member(ctx: Context<ExecuteAdmitMember>) -> Result<()> {
     pool.ensure_not_locked()?;
     pool.ensure_cycle_current()?;
     let proposal = &mut ctx.accounts.proposal;
-    assert_executable(proposal, pool)?;
-
-    let (candidate_wallet, vouched_by) = match proposal.action {
-        ProposalAction::AdmitMember {
-            candidate_wallet,
-            vouched_by,
-        } => (candidate_wallet, vouched_by),
-        _ => return err!(ComfiError::WrongProposalAction),
-    };
-
-    require!(
-        pool.member_count < pool.member_cap,
-        ComfiError::MemberCapReached
-    );
-    require_keys_eq!(
-        ctx.accounts.inviter_member.wallet,
-        vouched_by,
-        ComfiError::Unauthorized
-    );
-    require_keys_eq!(
-        ctx.accounts.inviter_member.pool,
-        pool.key(),
-        ComfiError::Unauthorized
-    );
-    require!(
-        ctx.accounts.inviter_member.status == MemberStatus::Active,
-        ComfiError::MemberNotActive
-    );
-
+    let candidate_wallet = validate_invitation(pool, proposal, &ctx.accounts.inviter_member)?;
     let (expected_candidate_pda, member_bump) = Pubkey::find_program_address(
         &[b"member", pool.key().as_ref(), candidate_wallet.as_ref()],
         &crate::ID,
@@ -3604,111 +3650,26 @@ pub fn execute_admit_member(ctx: Context<ExecuteAdmitMember>) -> Result<()> {
         ComfiError::Unauthorized
     );
 
-    let rent = Rent::get()?;
-    let member_space = Member::SPACE;
-    let required_lamports = rent.minimum_balance(member_space);
-    let current_lamports = ctx.accounts.candidate_member.lamports();
-    let top_up = required_lamports.saturating_sub(current_lamports);
-
-    let pool_key = pool.key();
-    let member_seeds: &[&[u8]] = &[
-        b"member",
-        pool_key.as_ref(),
-        candidate_wallet.as_ref(),
-        &[member_bump],
-    ];
-
-    if top_up > 0 {
-        anchor_lang::solana_program::program::invoke(
-            &anchor_lang::solana_program::system_instruction::transfer(
-                ctx.accounts.payer.key,
-                ctx.accounts.candidate_member.key,
-                top_up,
-            ),
-            &[
-                ctx.accounts.payer.to_account_info(),
-                ctx.accounts.candidate_member.to_account_info(),
-                ctx.accounts.system_program.to_account_info(),
-            ],
-        )?;
-    }
-
-    anchor_lang::solana_program::program::invoke_signed(
-        &anchor_lang::solana_program::system_instruction::allocate(
-            ctx.accounts.candidate_member.key,
-            member_space as u64,
-        ),
-        &[
-            ctx.accounts.candidate_member.to_account_info(),
-            ctx.accounts.system_program.to_account_info(),
-        ],
-        &[member_seeds],
+    crate::enrollment::create_member_account(
+        ctx.accounts.payer.to_account_info(),
+        ctx.accounts.candidate_member.to_account_info(),
+        pool.key(),
+        candidate_wallet,
+        member_bump,
     )?;
-
-    anchor_lang::solana_program::program::invoke_signed(
-        &anchor_lang::solana_program::system_instruction::assign(
-            ctx.accounts.candidate_member.key,
-            &crate::ID,
-        ),
-        &[
-            ctx.accounts.candidate_member.to_account_info(),
-            ctx.accounts.system_program.to_account_info(),
-        ],
-        &[member_seeds],
+    let mut candidate = record_join(
+        pool,
+        expected_candidate_pda,
+        candidate_wallet,
+        member_bump,
+        JoinPoolArgs {
+            initial_deposit: 0,
+            alias_hash: [0; 32],
+            encryption_public_key: [0; 32],
+        },
     )?;
-
-    let candidate_member = Member {
-        pool: pool.key(),
-        wallet: candidate_wallet,
-        role: MemberRole::Member,
-        is_funded: false,
-        deposited_total: 0,
-        surplus_amount: 0,
-        total_withdrawn: 0,
-        closure_claimed: false,
-        last_benefit_index: pool.cumulative_benefit_per_member,
-        cumulative_benefit_received: 0,
-        total_contributions: 0,
-        alias_hash: [0u8; 32],
-        encryption_public_key: [0u8; 32],
-        alias_version: 1,
-        allowance_cycle: pool.current_cycle,
-        action_allowance_used: 0,
-        bump: member_bump,
-        surplus_cycle: pool.current_cycle,
-        funded_cycle: 0,
-        is_paused: false,
-        next_member: pool.head_member,
-        status: MemberStatus::Active,
-        claimable_surplus_escrow: 0,
-        vouched_by: Some(vouched_by),
-        lineage_depth: ctx.accounts.inviter_member.lineage_depth.saturating_add(1),
-        vouched_count: 0,
-        joined_cycle: pool.current_cycle,
-        funded_cycle_streak: 0,
-        is_matured_voter: false,
-    };
-    candidate_member.try_serialize(&mut *ctx.accounts.candidate_member.try_borrow_mut_data()?)?;
-
-    pool.head_member = Some(ctx.accounts.candidate_member.key());
-    pool.member_count = pool.member_count.checked_add(1).ok_or(ComfiError::MathOverflow)?;
-
-    ctx.accounts.inviter_member.vouched_count = ctx
-        .accounts
-        .inviter_member
-        .vouched_count
-        .checked_add(1)
-        .ok_or(ComfiError::MathOverflow)?;
-
-    proposal.state = ProposalState::Executed;
-
-    emit!(MemberAdmittedEvent {
-        pool: pool.key(),
-        candidate: candidate_wallet,
-        vouched_by,
-        lineage_depth: candidate_member.lineage_depth,
-    });
-
+    complete_invitation(proposal, &mut ctx.accounts.inviter_member, &mut candidate)?;
+    candidate.try_serialize(&mut *ctx.accounts.candidate_member.try_borrow_mut_data()?)?;
     Ok(())
 }
 

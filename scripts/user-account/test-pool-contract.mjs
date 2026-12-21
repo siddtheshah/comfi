@@ -14,10 +14,12 @@ import { confirmWalletTransaction } from '../../apps/web/src/transaction-confirm
 let rawRpcUrl;
 let allowDevnet = false;
 let sponsorOnly = false;
+let enrollmentOnly = false;
 let administratorPath;
 let creatorPath;
 let quoteAuthorityPath;
 for (const arg of process.argv.slice(2)) {
+  if (arg === '--enrollment-only') { enrollmentOnly = true; continue; }
   if (arg === '--sponsor-only') { sponsorOnly = true; continue; }
   if (arg === '--allow-devnet') { allowDevnet = true; continue; }
   if (arg.startsWith('--rpc-url=')) { rawRpcUrl = arg.slice('--rpc-url='.length); continue; }
@@ -27,7 +29,7 @@ for (const arg of process.argv.slice(2)) {
   if (!arg.startsWith('--') && !rawRpcUrl) { rawRpcUrl = arg; continue; }
   throw new Error(`Unsupported argument: ${arg}`);
 }
-const rpcUrl = requireTestRpc(rawRpcUrl, { allowDevnet });
+const rpcUrl = requireTestRpc(rawRpcUrl, { allowDevnet: allowDevnet && !enrollmentOnly });
 const connection = new Connection(rpcUrl, 'confirmed');
 const loadKeypair = async path => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(await readFile(path, 'utf8'))));
 const keypair = async name => {
@@ -69,24 +71,30 @@ async function createPool(initialDeposit, cycleDuration = 15) {
   const member = pda(text('member'), pool.toBuffer(), creator.publicKey.toBuffer());
   const vault = PublicKey.findProgramAddressSync([pool.toBuffer(), tokenProgram.toBuffer(), config.usdcMint.toBuffer()], associated)[0];
   await program.methods.createPool({
-    memberCap: 3, minimumDeposit: new BN(1_000_000), memberObligationAmount: new BN(10_000_000), initialDeposit: new BN(initialDeposit), enrollmentFee: new BN(1_000_000),
+    memberCap: 3, minimumDeposit: new BN(enrollmentOnly ? 0 : 1_000_000), memberObligationAmount: new BN(10_000_000), initialDeposit: new BN(initialDeposit), enrollmentFee: new BN(1_000_000),
     voteThreshold: 5001, votingPeriodSeconds: new BN(cycleDuration), timelockSeconds: new BN(0), cycleDurationSeconds: new BN(cycleDuration),
     actionAllowancePerCycle: new BN(5_000_000), maxSponsoredActionCharge: new BN(1_000_000), creatorAliasHash: Array(32).fill(0), creatorEncryptionPublicKey: Array(32).fill(0), testingEnabled: false,
     spenderLimitDeadlineCycles: new BN(1), withdrawalDeadlineCycles: new BN(1), configModificationDeadlineCycles: new BN(2),
-    spenderLimitExecutionMode: { thresholdMet: {} }, withdrawalExecutionMode: { onDeadline: {} }, configModificationExecutionMode: { onDeadline: {} },
+    spenderLimitExecutionMode: { thresholdMet: {} }, withdrawalExecutionMode: enrollmentOnly ? { thresholdMet: {} } : { onDeadline: {} }, configModificationExecutionMode: { onDeadline: {} },
   }).accounts({ creator: creator.publicKey, global, creatorUsdc: source.address, treasuryUsdc: config.treasuryUsdc, pool, vault, usdcMint: config.usdcMint, creatorMember: member }).rpc();
   return { pool, member, vault };
 }
 function deposit({ pool, member, vault }, amount) {
   return program.methods.deposit(new BN(amount)).accounts({ memberWallet: creator.publicKey, global, pool, member, sourceUsdc: source.address, vault }).rpc();
 }
-const { pool, member, vault } = await createPool(20_000_000, sponsorOnly ? 300 : 15);
+const { pool, member, vault } = await createPool(20_000_000, sponsorOnly ? 300 : enrollmentOnly ? 20 : 15);
 if (sponsorOnly) {
   await testSponsoredAlias(program, {
     quoteAuthority: await keypair('quote-authority'), memberWallet: creator.publicKey,
     global, pool, member, vault, treasuryUsdc: config.treasuryUsdc, userUsdc: source.address,
   });
   console.log('ComFi sponsor API transaction checks passed.');
+  process.exit(0);
+}
+if (enrollmentOnly) {
+  const { testEnrollment } = await import('./test-enrollment.mjs');
+  await testEnrollment({ program, administrator, creator, global, pool, member, vault, mint: config.usdcMint, roll, deposit, pda, number });
+  console.log('Sponsored enrollment checks passed.');
   process.exit(0);
 }
 const proposal = pda(text('proposal'), pool.toBuffer(), number(0));
