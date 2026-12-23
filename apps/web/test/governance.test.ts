@@ -17,7 +17,7 @@ test('closure preparation rejects an incomplete member chain before sending a tr
   const owner = new PublicKey(programId)
   const pool = new PublicKey(poolAddress)
   const vault = new PublicKey(snapshot().pool.vault)
-  const data = Buffer.alloc(616)
+  const data = Buffer.alloc(648)
   const connection = {
     getAccountInfo: async () => ({ owner, data, executable: false, lamports: 1, rentEpoch: 0 }),
   }
@@ -34,7 +34,15 @@ for (const [tag, kind] of proposalKinds.entries()) test(`decodes ${kind} in inde
   assert.equal(p.origin, 'member')
   assert.equal(p.action.kind,kind);assert.equal(p.yesVotes,2);assert.equal(p.votingCycle,9n);assert.equal(p.deadlineCycle,10n);assert.equal(p.executableCycle,11n);assert.equal(p.executionMode,'on_deadline');assert.equal(p.voteThreshold,5001)
   if(p.action.kind==='SetSpenderLimit')assert.equal(p.action.cap,9_007_199_254_740_993n)
-  if(p.action.kind==='ConfigurationModification')assert.equal(p.action.withdrawalExecutionMode,'threshold_met')
+  if (p.action.kind === 'ConfigurationModification') {
+    const action = p.action
+    assert.equal(action.withdrawalExecutionMode, 'threshold_met')
+    assert.equal(action.rebateRate, 250_000n)
+    assert.equal(action.rebateCap, 3_000_000n)
+    assert.deepEqual(encodeAction(action), proposalBytes(tag).subarray(80, 144))
+    assert.throws(() => encodeAction({ ...action, rebateRate: -1n }), /Invalid 64-bit integer/)
+    assert.throws(() => encodeAction({ ...action, rebateCap: 1n << 64n }), /Invalid 64-bit integer/)
+  }
   assert.equal(decodeProposal(proposalAddress,proposalBytes(tag,0,0,true)).targetIsVoter,true)
   assert.equal(decodeProposal(proposalAddress,proposalBytes(tag,0,0,false)).targetIsVoter,false)
   const bytes=proposalBytes(tag);assert.throws(()=>decodeProposal(proposalAddress,bytes.subarray(0,bytes.length-1)),/Truncated/)
@@ -227,7 +235,7 @@ test('overdue cycle and rollover block governance outside testing mode',()=>{
 })
 test('action encoding validates configuration and account fields',()=>{
  const config=decodeProposal(proposalAddress,proposalBytes(2)).action
- assert.equal(encodeAction(config).length,48)
+ assert.equal(encodeAction(config).length,64)
  assert.throws(()=>encodeAction({...config, voteThreshold:100} as ProposalAction),/Vote threshold/)
  assert.throws(()=>encodeAction({...config, cycleDurationSeconds:0n} as ProposalAction),/must be positive/)
  assert.throws(()=>encodeAction({...config, withdrawalExecutionMode:'invalid'} as ProposalAction),/Invalid execution mode/)

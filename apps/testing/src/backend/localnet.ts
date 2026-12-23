@@ -1106,6 +1106,11 @@ export async function executeAction(action: string, payload: any): Promise<any> 
 
       const program = await getProgram()
       const poolAccount = await program.account.pool.fetch(poolPubkey)
+      if (actionPayload.configurationModification) {
+        // Preserve the pool's rebate terms on unrelated configuration changes.
+        actionPayload.configurationModification.rebateRate = poolAccount.rebateRate
+        actionPayload.configurationModification.rebateCap = poolAccount.rebateCap
+      }
       const nextProposalId = new BN(poolAccount.nextProposalId.toString())
 
       const [proposerMemberPda] = PublicKey.findProgramAddressSync([Buffer.from('member'), poolPubkey.toBuffer(), proposer.publicKey.toBuffer()], programId)

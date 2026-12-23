@@ -288,6 +288,10 @@ pub mod deployer_handlers {
             pool.testing_enabled = false;
         }
         pool.has_pending_config = false;
+        pool.rebate_rate = 0;
+        pool.rebate_cap = 0;
+        pool.pending_rebate_rate = 0;
+        pool.pending_rebate_cap = 0;
         pool.pending_vote_threshold = args.vote_threshold;
         pool.pending_cycle_duration_seconds = args.cycle_duration_seconds;
         pool.pending_member_obligation_amount = args.member_obligation_amount;

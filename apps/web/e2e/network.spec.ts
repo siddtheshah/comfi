@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { PublicKey } from '@solana/web3.js'
 
 function pool(id: number) {
-  const data = Buffer.alloc(616)
+  const data = Buffer.alloc(648)
   createHash('sha256').update('account:Pool').digest().copy(data, 0, 0, 8)
   data.writeBigUInt64LE(BigInt(id), 40)
   data.writeUInt32LE(24, 112)

@@ -106,6 +106,10 @@ export type PoolMetrics = {
   pendingAdmissionMode: 'InviteVouched' | 'Open' | null
   pendingVotingMaturationCycles: bigint | null
   pendingProposalExecutionDelayCycles: bigint | null
+  rebateRate: bigint
+  rebateCap: bigint
+  pendingRebateRate: bigint
+  pendingRebateCap: bigint
 }
 
 export type ExecutionMode = 'on_deadline' | 'threshold_met'
@@ -152,12 +156,13 @@ function decodeMetrics(bytes: Uint8Array): PoolMetrics {
     votingMaturationCycles: u64(), proposalExecutionDelayCycles: u64(), votingMemberCount: u32(),
     pendingAdmissionMode: option(admission), pendingVotingMaturationCycles: option(u64),
     pendingProposalExecutionDelayCycles: option(u64),
+    rebateRate: u64(), rebateCap: u64(), pendingRebateRate: u64(), pendingRebateCap: u64(),
   }
 }
 
 export function decodePoolAccountData(address: string, dataBytes: Uint8Array): Omit<OnChainPool, 'balanceUsdc' | 'vaultBalanceAtomic'> {
-  if (dataBytes.length !== 616) {
-    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 616 bytes)`)
+  if (dataBytes.length !== 648) {
+    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 648 bytes)`)
   }
 
   new PublicKey(address)

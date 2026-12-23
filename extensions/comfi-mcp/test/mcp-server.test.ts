@@ -1,8 +1,11 @@
 import test from 'node:test'
+import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import type { AddressInfo } from 'node:net'
 import { PublicKey } from '@solana/web3.js'
 import {
+  decodePoolSummary,
+  decodeProposal,
   formatUsdc,
   prepareActionLink,
   validateClientConfig,
@@ -207,5 +210,42 @@ test('Local HTTP bridge serves /health, /tools, /mcp, and /tools/:name', async (
     assert.equal(restTool.structuredContent.programDeployed, true)
   } finally {
     await new Promise<void>(resolve => httpServer.close(() => resolve()))
+  }
+})
+
+test('pool metrics include active and staged rebates and reject the previous layout', () => {
+  const data = Buffer.alloc(648)
+  createHash('sha256').update('account:Pool').digest().copy(data, 0, 0, 8)
+  // All six optional fields are absent, omitting three keys, one enum and two u64s.
+  const offset = 591 - 32 - (3 * 32 + 1 + 2 * 8)
+  data.writeBigUInt64LE(250_000n, offset)
+  data.writeBigUInt64LE(3_000_000n, offset + 8)
+  data.writeBigUInt64LE(500_000n, offset + 16)
+  data.writeBigUInt64LE(4_000_000n, offset + 24)
+  const { metrics } = decodePoolSummary(SAMPLE_POOL_ADDRESS, data, 0n)
+  assert.equal(metrics?.rebateRateAtomic, '250000')
+  assert.equal(metrics?.rebateCapAtomic, '3000000')
+  assert.equal(metrics?.pendingRebateRateAtomic, '500000')
+  assert.equal(metrics?.pendingRebateCapAtomic, '4000000')
+  assert.throws(() => decodePoolSummary(SAMPLE_POOL_ADDRESS, data.subarray(0, 616), 0n),
+    { message: 'Invalid pool account data length: 616 bytes (expected 648).' })
+})
+
+test('configuration rebates precede vote counts and require both complete amounts', () => {
+  const data = Buffer.alloc(200)
+  createHash('sha256').update('account:Proposal').digest().copy(data, 0, 0, 8)
+  data[80] = 2
+  data.writeBigUInt64LE(250_001n, 128)
+  data.writeBigUInt64LE(3_000_000n, 136)
+  data.writeUInt32LE(8, 144)
+  data.writeUInt32LE(2, 148)
+  const proposal = decodeProposal(SAMPLE_POOL_ADDRESS, data)
+  assert.equal(proposal.actionDetails.rebateRateUsdc, '$0.250001 USDC')
+  assert.equal(proposal.actionDetails.rebateCapUsdc, '$3.00 USDC')
+  assert.equal(proposal.yesVotes, 8)
+  assert.equal(proposal.noVotes, 2)
+  for (const end of [135, 143]) {
+    assert.throws(() => decodeProposal(SAMPLE_POOL_ADDRESS, data.subarray(0, end)),
+      { message: 'Truncated governance account.' })
   }
 })

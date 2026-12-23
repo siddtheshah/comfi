@@ -14,7 +14,7 @@ export function proposalBytes(kind = 3, state = 0, mode = 0, targetIsVoter?: boo
   switch(kind) {
     case 0: w.key(memberAddress);w.u64(9_007_199_254_740_993n);break
     case 1: w.key(proposalAddress);break
-    case 2: w.u32(7000); for(const v of [60n,25_000_000n,1n,2n,3n])w.u64(v);w.byte(0);w.byte(1);w.byte(0);break
+    case 2: w.u32(7000); for(const v of [60n,25_000_000n,1n,2n,3n])w.u64(v);w.byte(0);w.byte(1);w.byte(0);w.u64(250_000n);w.u64(3_000_000n);break
     case 4: w.key(memberAddress);break
     case 5: w.key(poolAddress);w.key(creator);break
     case 6:

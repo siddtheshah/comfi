@@ -49,6 +49,10 @@ export interface DecodedPoolMetrics {
   votingMaturationCycles: string
   proposalExecutionDelayCycles: string
   votingMemberCount: number
+  rebateRateAtomic: string
+  rebateCapAtomic: string
+  pendingRebateRateAtomic: string
+  pendingRebateCapAtomic: string
 }
 
 export interface DecodedPoolSummary {
@@ -312,6 +316,9 @@ function decodePoolMetrics(bytes: Uint8Array): DecodedPoolMetrics | null {
   const votingMaturationCycles = u64()
   const proposalExecutionDelayCycles = u64()
   const votingMemberCount = u32()
+  option(admission)
+  option(u64)
+  option(u64)
 
   return {
     isClosing,
@@ -329,6 +336,10 @@ function decodePoolMetrics(bytes: Uint8Array): DecodedPoolMetrics | null {
     votingMaturationCycles: votingMaturationCycles.toString(),
     proposalExecutionDelayCycles: proposalExecutionDelayCycles.toString(),
     votingMemberCount,
+    rebateRateAtomic: u64().toString(),
+    rebateCapAtomic: u64().toString(),
+    pendingRebateRateAtomic: u64().toString(),
+    pendingRebateCapAtomic: u64().toString(),
   }
 }
 
@@ -338,8 +349,8 @@ export function decodePoolSummary(
   vaultBalanceAtomic: bigint,
   nowSeconds = Math.floor(Date.now() / 1000)
 ): DecodedPoolSummary {
-  if (dataBytes.length !== 616) {
-    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 616).`)
+  if (dataBytes.length !== 648) {
+    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 648).`)
   }
   assertValidPublicKey(address, 'poolAddress')
   if (toBase58(dataBytes.subarray(0, 8)) !== POOL_DISCRIMINATOR_BS58) {
@@ -504,6 +515,8 @@ export function decodeProposal(address: string, bytes: Uint8Array): DecodedPropo
       actionDetails.spenderLimitExecutionMode = r.mode()
       actionDetails.withdrawalExecutionMode = r.mode()
       actionDetails.configModificationExecutionMode = r.mode()
+      actionDetails.rebateRateUsdc = formatUsdc(r.u64())
+      actionDetails.rebateCapUsdc = formatUsdc(r.u64())
       break
   }
 

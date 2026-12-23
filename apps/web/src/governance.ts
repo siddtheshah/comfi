@@ -21,6 +21,7 @@ export type Configuration = {
   voteThreshold: number; cycleDurationSeconds: bigint; memberObligationAmount: bigint
   spenderLimitDeadlineCycles: bigint; withdrawalDeadlineCycles: bigint; configModificationDeadlineCycles: bigint
   spenderLimitExecutionMode: ExecutionMode; withdrawalExecutionMode: ExecutionMode; configModificationExecutionMode: ExecutionMode
+  rebateRate: bigint; rebateCap: bigint
 }
 export type ProposalAction =
   | { kind: 'SetSpenderLimit'; member: string; cap: bigint }
@@ -137,7 +138,7 @@ export function decodeProposal(address: string, bytes: Uint8Array, automationPro
       break
     case 'AdmitMember': action = { kind, candidateWallet: r.key(), vouchedBy: r.key() }; break
     case 'ClosePool': action = { kind }; break
-    case 'ConfigurationModification': action = { kind, voteThreshold: r.u32(), cycleDurationSeconds: r.i64(), memberObligationAmount: r.u64(), spenderLimitDeadlineCycles: r.u64(), withdrawalDeadlineCycles: r.u64(), configModificationDeadlineCycles: r.u64(), spenderLimitExecutionMode: r.mode(), withdrawalExecutionMode: r.mode(), configModificationExecutionMode: r.mode() }; break
+    case 'ConfigurationModification': action = { kind, voteThreshold: r.u32(), cycleDurationSeconds: r.i64(), memberObligationAmount: r.u64(), spenderLimitDeadlineCycles: r.u64(), withdrawalDeadlineCycles: r.u64(), configModificationDeadlineCycles: r.u64(), spenderLimitExecutionMode: r.mode(), withdrawalExecutionMode: r.mode(), configModificationExecutionMode: r.mode(), rebateRate: r.u64(), rebateCap: r.u64() }; break
   }
   const yesVotes = r.u32(), noVotes = r.u32(), votingCycle = r.u64(), deadlineCycle = r.u64(), executableCycle = r.u64(), deadline = r.i64(), executableAfter = r.i64()
   const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected'] as const)
@@ -409,7 +410,7 @@ export function encodeAction(action: ProposalAction): Buffer {
       if (!Number.isInteger(action.voteThreshold) || action.voteThreshold < 5001 || action.voteThreshold > 10_000) throw new Error('Vote threshold must be 5001–10000 basis points')
       if (action.cycleDurationSeconds <= 0n || action.memberObligationAmount <= 0n || [action.spenderLimitDeadlineCycles, action.withdrawalDeadlineCycles, action.configModificationDeadlineCycles].some(v => v <= 0n)) throw new Error('Configuration durations, obligation and deadlines must be positive')
       const threshold = Buffer.alloc(4); threshold.writeUInt32LE(action.voteThreshold, 0)
-      payload = [threshold, u64(action.cycleDurationSeconds, true), u64(action.memberObligationAmount), u64(action.spenderLimitDeadlineCycles), u64(action.withdrawalDeadlineCycles), u64(action.configModificationDeadlineCycles), mode(action.spenderLimitExecutionMode), mode(action.withdrawalExecutionMode), mode(action.configModificationExecutionMode)]; break
+      payload = [threshold, u64(action.cycleDurationSeconds, true), u64(action.memberObligationAmount), u64(action.spenderLimitDeadlineCycles), u64(action.withdrawalDeadlineCycles), u64(action.configModificationDeadlineCycles), mode(action.spenderLimitExecutionMode), mode(action.withdrawalExecutionMode), mode(action.configModificationExecutionMode), u64(action.rebateRate), u64(action.rebateCap)]; break
     }
   }
   return Buffer.concat([Buffer.from([tag]), ...payload])

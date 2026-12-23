@@ -95,6 +95,8 @@ async function verifyRefundOrder(order, signers) {
     assert.equal(completed.active, false)
     assert(completed.lastCompletedCycle.eq(before.currentCycle))
     assert(completed.lastRebatePaid.isZero())
+    assert(completed.rebateRate.eq(before.rebateRate))
+    assert(completed.rebateCap.eq(before.rebateCap))
   }
   const propose = async (action, remaining = []) => {
     const proposal = pda(seed('proposal'), pool.toBuffer(), number((await state()).nextProposalId))
@@ -133,12 +135,32 @@ async function verifyRefundOrder(order, signers) {
   assert.equal((await program.account.rolloverProgress.fetch(progress)).nextUnindexed.toNumber(), 1)
   await index(smallAdmission)
   assert.deepEqual((await program.account.rolloverInventory.fetch(inventory)).ids.map(id => id.toNumber()), [0, 1])
+  const initial = await state()
+  assert(initial.rebateRate.isZero() && initial.rebateCap.isZero())
+  const settings = await propose({ configurationModification: {
+    voteThreshold: initial.voteThreshold, cycleDurationSeconds: initial.cycleDurationSeconds,
+    memberObligationAmount: initial.memberObligationAmount,
+    spenderLimitDeadlineCycles: initial.spenderLimitDeadlineCycles,
+    withdrawalDeadlineCycles: initial.withdrawalDeadlineCycles,
+    configModificationDeadlineCycles: initial.configModificationDeadlineCycles,
+    spenderLimitExecutionMode: initial.spenderLimitExecutionMode,
+    withdrawalExecutionMode: initial.withdrawalExecutionMode,
+    configModificationExecutionMode: initial.configModificationExecutionMode,
+    rebateRate: new BN(250_000), rebateCap: units(3),
+  } })
   await deposit(creator)
   await roll([creator])
+  await pass(settings, [creator])
   await pass(leaverAdmission, [creator])
   await pass(smallAdmission, [creator])
   await deposit(creator)
   await roll([creator])
+  await program.methods.executeConfigurationModification().accounts({
+    executor: payer.publicKey, pool, proposal: settings,
+  }).rpc()
+  const staged = await state()
+  assert(staged.rebateRate.isZero() && staged.rebateCap.isZero())
+  assert(staged.pendingRebateRate.eqn(250_000) && staged.pendingRebateCap.eq(units(3)))
   for (const [candidate, proposal] of [[leaver, leaverAdmission], [small, smallAdmission]]) {
     await program.methods.executeAdmitMember().accounts({
       global, pool, proposal, payer: payer.publicKey, inviterMember: creator.member, candidateMember: candidate.member,
@@ -156,6 +178,8 @@ async function verifyRefundOrder(order, signers) {
   await deposit(creator)
   await deposit(leaver)
   await roll([small, leaver, creator])
+  const updated = await state()
+  assert(updated.rebateRate.eqn(250_000) && updated.rebateCap.eq(units(3)))
   await pass(spend, [creator])
   await pass(close, [creator, leaver])
   if (eviction) await pass(eviction, [creator])

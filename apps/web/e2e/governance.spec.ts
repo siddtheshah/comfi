@@ -74,6 +74,8 @@ test('governance displays chain lifecycle, voting breakdown and rejected signatu
  await page.getByRole('button',{name:'Create Proposal',exact:true}).click()
  await expect(page.getByRole('dialog').getByLabel('Proposal type').locator('option')).toHaveCount(6)
  await page.getByRole('dialog').getByLabel('Proposal type').selectOption('ConfigurationModification')
+ await expect(page.getByLabel("USDC per operation")).toHaveValue("0.250000")
+ await expect(page.getByLabel("USDC cap per cycle")).toHaveValue("3.000000")
  await page.screenshot({path:'/tmp/comfi-governance-verification/create.png',fullPage:true})
  await page.getByRole('dialog').getByLabel('voteThreshold',{exact:true}).fill('100')
  await page.getByRole('dialog').getByRole('button',{name:'Submit proposal',exact:true}).click()

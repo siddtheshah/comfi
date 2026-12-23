@@ -17,10 +17,21 @@ pub struct RolloverProgress {
     pub unresolved_count: u64,
     pub last_completed_cycle: Option<u64>,
     pub last_rebate_paid: u64,
+    pub rebate_rate: u64,
+    pub rebate_cap: u64,
 }
 
 impl RolloverProgress {
     pub const SEED: &'static [u8] = b"rollover";
+
+    /// Gross atomic USDC before funding checks. This never authorizes a transfer.
+    pub fn capped_rebate(&self, operations: u64) -> Result<u64> {
+        let gross = u128::from(self.rebate_rate)
+            .checked_mul(u128::from(operations))
+            .ok_or(ComfiError::MathOverflow)?;
+        u64::try_from(gross.min(u128::from(self.rebate_cap)))
+            .map_err(|_| error!(ComfiError::MathOverflow))
+    }
 
     fn bind(&mut self, pool: Pubkey) -> Result<()> {
         if self.pool == Pubkey::default() {
@@ -59,6 +70,8 @@ impl RolloverProgress {
         self.active = true;
         self.ending_cycle = pool.current_cycle;
         self.cutoff = cutoff;
+        self.rebate_rate = pool.rebate_rate;
+        self.rebate_cap = pool.rebate_cap;
         self.funded_members = pool.funded_member_count;
         self.upper_bound = pool.next_proposal_id;
         self.timelock_seconds = pool.timelock_seconds;
@@ -175,4 +188,25 @@ pub(crate) fn index_batch(ctx: Context<IndexRolloverProposals>, page: u64) -> Re
         progress.next_unindexed = proposal.id + 1; // id < bound
     }
     Ok(())
+}
+
+#[test]
+fn rebate_caps_the_widened_product_once() {
+    for (rebate_rate, rebate_cap, operations, expected) in [
+        (0, 100, 8, 0),
+        (5, 0, 8, 0),
+        (5, 40, 0, 0),
+        (5, 41, 8, 40),
+        (5, 40, 8, 40),
+        (5, 39, 8, 39),
+        (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+        (1 << 63, 123, 2, 123),
+    ] {
+        let progress = RolloverProgress {
+            rebate_rate,
+            rebate_cap,
+            ..Default::default()
+        };
+        assert_eq!(progress.capped_rebate(operations).unwrap(), expected);
+    }
 }

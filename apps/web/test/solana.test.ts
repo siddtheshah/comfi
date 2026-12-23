@@ -24,6 +24,8 @@ for (const head of [false, true]) for (const cursor of [false, true]) for (const
     assert.equal(m.lockedConsecutiveCycles, 2n)
     assert.equal(m.autoCloseCyclesThreshold, 3n)
     assert.equal(m.admissionMode, 'InviteVouched')
+    assert.deepEqual([m.rebateRate, m.rebateCap, m.pendingRebateRate, m.pendingRebateCap],
+      [250_000n, 3_000_000n, 500_000n, 4_000_000n])
     assert.equal(m.votingMaturationCycles, 2n)
     assert.equal(m.pendingAdmissionMode, pending ? 'Open' : null)
     assert.equal(m.pendingVotingMaturationCycles, pending ? 3n : null)
@@ -32,7 +34,7 @@ for (const head of [false, true]) for (const cursor of [false, true]) for (const
 }
 
 test('rejects obsolete and malformed pool accounts', () => {
-  for (const length of [206, 235, 283, 289, 575, 632]) {
+  for (const length of [206, 235, 283, 289, 575, 616, 632]) {
     assert.throws(() => decodePoolAccountData(poolAddress, Buffer.concat([poolBytes()], length)), /Invalid pool account data length/)
   }
   assert.throws(() => decodePoolAccountData(poolAddress, new Uint8Array(205)), /Invalid pool account data length/)

@@ -766,6 +766,11 @@ pub struct Pool {
     pub pending_admission_mode: Option<AdmissionMode>,
     pub pending_voting_maturation_cycles: Option<u64>,
     pub pending_proposal_execution_delay_cycles: Option<u64>,
+    // Atomic USDC units. Configuration votes take effect next cycle.
+    pub rebate_rate: u64,
+    pub rebate_cap: u64,
+    pub pending_rebate_rate: u64,
+    pub pending_rebate_cap: u64,
 }
 
 #[event]
@@ -868,7 +873,7 @@ impl Pool {
             .ok_or_else(|| error!(ComfiError::MathOverflow))
     }
 
-    pub const BASE_SPACE: usize = 8 + 551;
+    pub const BASE_SPACE: usize = 8 + 583;
     pub const SPACE: usize = Self::BASE_SPACE + ClosureClaims::SPACE;
 
     pub fn space(_member_cap: u32) -> usize {
@@ -1106,6 +1111,8 @@ impl Pool {
     pub fn apply_pending_config(&mut self) {
         self.cycle_duration_seconds = self.effective_cycle_duration();
         if self.has_pending_config {
+            self.rebate_rate = self.pending_rebate_rate;
+            self.rebate_cap = self.pending_rebate_cap;
             self.vote_threshold = self.pending_vote_threshold;
             self.cycle_duration_seconds = self.pending_cycle_duration_seconds.min(MAX_CYCLE_SECONDS);
             self.member_obligation_amount = self.pending_member_obligation_amount;
@@ -1599,6 +1606,8 @@ pub enum ProposalAction {
         spender_limit_execution_mode: ExecutionMode,
         withdrawal_execution_mode: ExecutionMode,
         config_modification_execution_mode: ExecutionMode,
+        rebate_rate: u64,
+        rebate_cap: u64,
     },
     ClosePool,
     EvictMember {
@@ -2799,6 +2808,8 @@ pub fn execute_configuration_modification(
         spender_limit_execution_mode,
         withdrawal_execution_mode,
         config_modification_execution_mode,
+        rebate_rate,
+        rebate_cap,
     ) = match proposal.action {
         ProposalAction::ConfigurationModification {
             vote_threshold,
@@ -2810,6 +2821,8 @@ pub fn execute_configuration_modification(
             spender_limit_execution_mode,
             withdrawal_execution_mode,
             config_modification_execution_mode,
+            rebate_rate,
+            rebate_cap,
         } => (
             vote_threshold,
             cycle_duration_seconds,
@@ -2820,11 +2833,15 @@ pub fn execute_configuration_modification(
             spender_limit_execution_mode,
             withdrawal_execution_mode,
             config_modification_execution_mode,
+            rebate_rate,
+            rebate_cap,
         ),
         _ => return err!(ComfiError::WrongProposalAction),
     };
     proposal.action.validate_configuration()?;
 
+    pool.pending_rebate_rate = rebate_rate;
+    pool.pending_rebate_cap = rebate_cap;
     pool.pending_vote_threshold = vote_threshold;
     pool.pending_cycle_duration_seconds = cycle_duration_seconds;
     pool.pending_member_obligation_amount = member_obligation_amount;
@@ -3628,6 +3645,10 @@ mod tests {
             pending_admission_mode: None,
             pending_voting_maturation_cycles: None,
             pending_proposal_execution_delay_cycles: None,
+            rebate_rate: 0,
+            rebate_cap: 0,
+            pending_rebate_rate: 0,
+            pending_rebate_cap: 0,
         }
     }
 
@@ -3831,7 +3852,7 @@ mod tests {
 
     #[test]
     fn test_account_space_constants() {
-        assert_eq!(Pool::BASE_SPACE, 8 + 551);
+        assert_eq!(Pool::BASE_SPACE, 8 + 583);
         assert_eq!(Pool::SPACE, Pool::BASE_SPACE + ClosureClaims::SPACE);
         assert_eq!(
             Member::SPACE,
@@ -3905,6 +3926,8 @@ mod tests {
                 spender_limit_execution_mode: ExecutionMode::OnDeadline,
                 withdrawal_execution_mode: ExecutionMode::OnDeadline,
                 config_modification_execution_mode: ExecutionMode::OnDeadline,
+                rebate_rate: 0,
+                rebate_cap: 0,
             },
             yes_votes: 0,
             no_votes: 0,
@@ -3962,6 +3985,8 @@ mod tests {
                 spender_limit_execution_mode: ExecutionMode::OnDeadline,
                 withdrawal_execution_mode: ExecutionMode::OnDeadline,
                 config_modification_execution_mode: ExecutionMode::OnDeadline,
+                rebate_rate: 0,
+                rebate_cap: 0,
             };
             assert_eq!(action.validate_configuration().unwrap_err(), ComfiError::InvalidCycleDuration.into());
         }
@@ -3983,6 +4008,8 @@ mod tests {
             spender_limit_execution_mode: ExecutionMode::OnDeadline,
             withdrawal_execution_mode: ExecutionMode::OnDeadline,
             config_modification_execution_mode: ExecutionMode::OnDeadline,
+            rebate_rate: 0,
+            rebate_cap: 0,
         };
         let repair = action(max, max, max);
         repair.validate_configuration().unwrap();
@@ -4047,6 +4074,8 @@ mod tests {
                 spender_limit_execution_mode: ExecutionMode::OnDeadline,
                 withdrawal_execution_mode: ExecutionMode::OnDeadline,
                 config_modification_execution_mode: ExecutionMode::OnDeadline,
+                rebate_rate: 0,
+                rebate_cap: 0,
             },
             yes_votes: 2,
             no_votes: 0,
@@ -4083,6 +4112,7 @@ mod tests {
                 spender_limit_execution_mode,
                 withdrawal_execution_mode,
                 config_modification_execution_mode,
+                ..
             } = proposal.action
             {
                 pool.vote_threshold = vote_threshold;
@@ -4124,6 +4154,8 @@ mod tests {
                 spender_limit_execution_mode: ExecutionMode::OnDeadline,
                 withdrawal_execution_mode: ExecutionMode::OnDeadline,
                 config_modification_execution_mode: ExecutionMode::OnDeadline,
+                rebate_rate: 0,
+                rebate_cap: 0,
             },
             yes_votes: 1, // Below threshold of 2
             no_votes: 1,
@@ -4173,6 +4205,8 @@ mod tests {
             spender_limit_execution_mode: ExecutionMode::OnDeadline,
             withdrawal_execution_mode: ExecutionMode::OnDeadline,
             config_modification_execution_mode: ExecutionMode::OnDeadline,
+            rebate_rate: 0,
+            rebate_cap: 0,
         };
 
         assert_eq!(pool.get_proposal_deadline_cycles(&spender_action), 1);
@@ -4307,6 +4341,8 @@ mod tests {
             spender_limit_execution_mode: ExecutionMode::ThresholdMet,
             withdrawal_execution_mode: ExecutionMode::ThresholdMet,
             config_modification_execution_mode: ExecutionMode::ThresholdMet,
+            rebate_rate: 0,
+            rebate_cap: 0,
         };
 
         assert_eq!(pool.get_proposal_execution_mode(&spender_action), ExecutionMode::ThresholdMet);
@@ -6992,6 +7028,8 @@ mod tests {
                 spender_limit_execution_mode: ExecutionMode::ThresholdMet,
                 withdrawal_execution_mode: ExecutionMode::ThresholdMet,
                 config_modification_execution_mode: ExecutionMode::ThresholdMet,
+                rebate_rate: 0,
+                rebate_cap: 0,
             },
             yes_votes: 1,
             no_votes: 0,
@@ -7073,6 +7111,8 @@ mod tests {
             spender_limit_execution_mode: ExecutionMode::OnDeadline,
             withdrawal_execution_mode: ExecutionMode::OnDeadline,
             config_modification_execution_mode: ExecutionMode::OnDeadline,
+            rebate_rate: 0,
+            rebate_cap: 0,
         };
 
         if let ProposalAction::ConfigurationModification { vote_threshold, .. } = invalid_action_5000 {
@@ -7094,6 +7134,8 @@ mod tests {
             spender_limit_execution_mode: ExecutionMode::OnDeadline,
             withdrawal_execution_mode: ExecutionMode::OnDeadline,
             config_modification_execution_mode: ExecutionMode::OnDeadline,
+            rebate_rate: 0,
+            rebate_cap: 0,
         };
 
         if let ProposalAction::ConfigurationModification { vote_threshold, .. } = valid_action_5001 {
@@ -10687,6 +10729,11 @@ mod tests {
         let mut pool = create_test_pool();
         pool.current_cycle = 7;
         pool.funded_member_count = 4;
+        pool.rebate_rate = 250_000;
+        pool.rebate_cap = 3_000_000;
+        pool.has_pending_config = true;
+        pool.pending_rebate_rate = 500_000;
+        pool.pending_rebate_cap = 4_000_000;
         pool.total_conferred_capital = 120;
         pool.total_non_conferred_capital = 18;
         pool.total_escrowed_surplus = 10;
@@ -10697,6 +10744,8 @@ mod tests {
         assert_eq!(progress.next_unindexed, 0);
         progress.next_unindexed = 8;
         progress.begin_or_resume(key, &pool, 130, 100).unwrap();
+        pool.apply_pending_config();
+        assert_eq!((pool.rebate_rate, pool.rebate_cap), (500_000, 4_000_000));
         assert_eq!(progress.spendable, 112);
         assert_eq!(progress.next_unindexed, 8);
         assert_eq!(progress.unresolved_count, 0);
@@ -10713,6 +10762,8 @@ mod tests {
         assert_eq!(progress.begin_or_resume(Pubkey::new_unique(), &pool, 500, 200).unwrap_err(),
             ComfiError::InvalidRolloverProgress.into());
         progress.begin_or_resume(key, &pool, 500, 200).unwrap();
+        assert_eq!(progress.capped_rebate(6).unwrap(), 1_500_000);
+        assert_eq!(progress.capped_rebate(16).unwrap(), 3_000_000);
         assert_eq!((progress.spendable, progress.cutoff, progress.funded_members, progress.upper_bound),
             (112, 100, 4, 8));
         pool.rollover_cursor = None;
