@@ -1986,8 +1986,9 @@ pub fn process_cycle_proposals<'info>(
     Ok(())
 }
 
-pub fn process_cycle_members<'info>(
+pub(super) fn process_cycle_members<'info>(
     pool_key: Pubkey,
+    ending_cycle: u64,
     pool: &mut Pool,
     remaining_accounts: &[AccountInfo<'info>],
 ) -> Result<u128> {
@@ -2094,7 +2095,6 @@ pub fn process_cycle_members<'info>(
         let next_ptr = member.next_member;
 
         member.restore_legacy_creator_surplus(pool, *account_info.key);
-        let ending_cycle = pool.current_cycle.saturating_sub(1);
         let was_funded_in_ending_cycle = member.is_funded && member.funded_cycle == ending_cycle;
         member.sync_benefit_settle(pool, was_funded_in_ending_cycle)?;
 
@@ -2268,7 +2268,7 @@ pub(super) fn finish_cycle_rollover<'info>(
     electorate: Option<VotingElectorate>,
     remaining_accounts: &[AccountInfo<'info>],
 ) -> Result<u128> {
-    let exited_claims = process_cycle_members(pool_key, pool, remaining_accounts)?;
+    let exited_claims = process_cycle_members(pool_key, ending_cycle, pool, remaining_accounts)?;
     if pool.rollover_cursor.is_none() {
         pool.evaluate_lock_and_auto_close(pool_key);
         if !pool.is_closing {
@@ -7280,7 +7280,7 @@ mod tests {
 
         // Cranker passes duplicate member 1 accounts, omitting member 2:
         let duplicate_accounts = vec![acc_1, acc_dup];
-        let res = pool_handlers::process_cycle_members(pool.global, &mut pool, &duplicate_accounts);
+        let res = pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &duplicate_accounts);
         // Must reject with IncompleteMemberList because pointer chain fails!
         assert_eq!(res.unwrap_err(), ComfiError::IncompleteMemberList.into());
 
@@ -7344,7 +7344,7 @@ mod tests {
         );
 
         let valid_accounts = vec![acc_1_fresh, acc_2];
-        let res_valid = pool_handlers::process_cycle_members(pool.global, &mut pool, &valid_accounts);
+        let res_valid = pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &valid_accounts);
         assert!(res_valid.is_ok());
         assert_eq!(pool.funded_member_count, 2);
         assert!(pool.rollover_cursor.is_none());
@@ -7503,7 +7503,7 @@ mod tests {
             false,
         );
         let omission_accounts = vec![acc_m1_omission, acc_m3_omission];
-        let err_omission = pool_handlers::process_cycle_members(pool.global, &mut pool, &omission_accounts);
+        let err_omission = pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &omission_accounts);
         assert_eq!(err_omission.unwrap_err(), ComfiError::IncompleteMemberList.into());
 
         let acc_m1 = AccountInfo::new(
@@ -7536,7 +7536,7 @@ mod tests {
 
         // 2. Chunk 1: Process [M1, M2]
         let chunk_1_accounts = vec![acc_m1, acc_m2];
-        let res_chunk_1 = pool_handlers::process_cycle_members(pool.global, &mut pool, &chunk_1_accounts);
+        let res_chunk_1 = pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &chunk_1_accounts);
         assert!(res_chunk_1.is_ok());
         // After Chunk 1, rollover_cursor is Some(M3) and 2 members are funded:
         assert_eq!(pool.rollover_cursor, Some(m3_key));
@@ -7550,7 +7550,7 @@ mod tests {
 
         // 3. Chunk 2: Process [M3]
         let chunk_2_accounts = vec![acc_m3];
-        let res_chunk_2 = pool_handlers::process_cycle_members(pool.global, &mut pool, &chunk_2_accounts);
+        let res_chunk_2 = pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &chunk_2_accounts);
         assert!(res_chunk_2.is_ok());
         // After Chunk 2, rollover_cursor is None and all 3 members are funded:
         assert!(pool.rollover_cursor.is_none());
@@ -8065,7 +8065,7 @@ mod tests {
         let cycle_1_accounts = vec![a1, a2, a3];
 
         pool.current_cycle = 1;
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &cycle_1_accounts).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &cycle_1_accounts).unwrap();
         assert_eq!(pool.funded_member_count, 3);
         pool.evaluate_lock_and_auto_close(pool.global);
         assert!(!pool.is_locked);
@@ -8085,7 +8085,7 @@ mod tests {
         let cycle_2_accounts = vec![a1_c2, a2_c2, a3_c2];
 
         pool.current_cycle = 2;
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &cycle_2_accounts).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &cycle_2_accounts).unwrap();
         assert_eq!(pool.funded_member_count, 1);
         pool.evaluate_lock_and_auto_close(pool.global);
 
@@ -8105,7 +8105,7 @@ mod tests {
         let cycle_3_accounts = vec![a1_c3, a2_c3, a3_c3];
 
         pool.current_cycle = 3;
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &cycle_3_accounts).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &cycle_3_accounts).unwrap();
         assert_eq!(pool.funded_member_count, 2);
         pool.evaluate_lock_and_auto_close(pool.global);
 
@@ -8216,7 +8216,7 @@ mod tests {
         let accounts = vec![a1, a2];
 
         pool.current_cycle = 1;
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &accounts).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &accounts).unwrap();
 
         let m1_final = Member::try_deserialize(&mut &m1_data[..]).unwrap();
         let m2_final = Member::try_deserialize(&mut &m2_data[..]).unwrap();
@@ -8348,7 +8348,7 @@ mod tests {
         let accounts = vec![a1, a2];
 
         pool.current_cycle = 1;
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &accounts).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &accounts).unwrap();
 
         // All members have left!
         assert_eq!(pool.member_count, 0);
@@ -9997,7 +9997,7 @@ mod tests {
         let a1 = AccountInfo::new(&m1_key, false, true, &mut l1, &mut m1_data, &owner, false);
         let accounts = vec![a1];
 
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &accounts).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &accounts).unwrap();
 
         let mut m1_after = Member::try_deserialize(&mut &m1_data[..]).unwrap();
 
@@ -10063,7 +10063,7 @@ mod tests {
         let a1 = AccountInfo::new(&m1_key, false, true, &mut l1, &mut m1_data, &owner, false);
         let accounts = vec![a1];
 
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &accounts).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &accounts).unwrap();
 
         let mut m1_after = Member::try_deserialize(&mut &m1_data[..]).unwrap();
 
@@ -10135,7 +10135,7 @@ mod tests {
         let a1 = AccountInfo::new(&m1_key, false, true, &mut l1, &mut m1_data, &owner, false);
         let accounts = vec![a1];
 
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &accounts).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &accounts).unwrap();
 
         let m1_after = Member::try_deserialize(&mut &m1_data[..]).unwrap();
 
@@ -10643,6 +10643,55 @@ mod tests {
     }
 
     #[test]
+    fn rollover_accounts_for_benefits_using_the_ending_cycle() {
+        for cycles in [1, 3] {
+            let mut pool = create_test_pool();
+            let [pool_key, leaving_key, incoming_key] = std::array::from_fn(|_| Pubkey::new_unique());
+            pool.current_cycle = 7;
+            pool.head_member = Some(leaving_key);
+            pool.member_count = 2;
+            pool.member_obligation_amount = 50;
+            pool.total_non_conferred_capital = 50;
+            pool.cumulative_benefit_per_member = 28 * BENEFIT_SCALE;
+
+            let mut leaving_data =
+                create_test_member_data(pool_key, leaving_key, Some(incoming_key), MemberStatus::Leaving, 0, true);
+            let mut leaving = Member::try_deserialize(&mut &leaving_data[..]).unwrap();
+            leaving.funded_cycle = pool.current_cycle;
+            leaving.surplus_cycle = pool.current_cycle;
+            leaving.deposited_total = 50;
+            leaving.total_contributions = 50;
+            leaving.try_serialize(&mut &mut leaving_data[..]).unwrap();
+
+            let mut incoming_data =
+                create_test_member_data(pool_key, incoming_key, None, MemberStatus::Active, 50, false);
+            let (mut leaving_lamports, mut incoming_lamports) = (0, 0);
+            let owner = crate::ID;
+            let accounts = [
+                AccountInfo::new(&leaving_key, false, true, &mut leaving_lamports, &mut leaving_data, &owner, false),
+                AccountInfo::new(&incoming_key, false, true, &mut incoming_lamports, &mut incoming_data, &owner, false),
+            ];
+
+            let ending_cycle = pool.current_cycle;
+            let mut snapshot = CycleElectorate { electorate: None };
+            pool_handlers::start_cycle_rollover(&mut pool, &mut snapshot, cycles, 1000).unwrap();
+            let exited_claims = pool_handlers::finish_cycle_rollover(
+                pool_key, &mut pool, ending_cycle, snapshot.electorate, &accounts,
+            ).unwrap();
+
+            let leaving = Member::try_deserialize(&mut &leaving_data[..]).unwrap();
+            assert_eq!(leaving.status, MemberStatus::Exited);
+            assert_eq!(leaving.cumulative_benefit_received, 28);
+            assert_eq!(exited_claims, 22);
+
+            let incoming = Member::try_deserialize(&mut &incoming_data[..]).unwrap();
+            assert_eq!(incoming.funded_cycle, ending_cycle + cycles);
+            assert_eq!(incoming.cumulative_benefit_received, 0);
+            assert_eq!(incoming.last_benefit_index, pool.cumulative_benefit_per_member);
+        }
+    }
+
+    #[test]
     fn manual_finalization_requires_the_deadline_electorate() {
         let pool_key = Pubkey::new_unique();
         let mut pool = create_test_pool();
@@ -10855,7 +10904,7 @@ mod tests {
         let a2 = AccountInfo::new(&m2_key, false, true, &mut l2, &mut m2_data, &owner, false);
 
         let accounts = vec![a1, a2];
-        let res = pool_handlers::process_cycle_members(pool.global, &mut pool, &accounts);
+        let res = pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &accounts);
         assert!(res.is_ok());
 
         // Prior to fix, serializing A through `&mut *account_info.try_borrow_mut_data()?` advanced
@@ -10912,7 +10961,7 @@ mod tests {
         let mut l1 = 1_000_000;
         let a1 = AccountInfo::new(&m1_key, false, true, &mut l1, &mut m1_data, &owner, false);
         let chunk_1 = vec![a1];
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &chunk_1).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &chunk_1).unwrap();
 
         assert_eq!(pool.rollover_cursor, Some(m2_key));
         assert_eq!(pool.rollover_prev_member, Some(m1_key));
@@ -10926,7 +10975,7 @@ mod tests {
         let a2_neg = AccountInfo::new(&m2_key, false, true, &mut l2_neg, &mut m2_neg_data, &owner, false);
         let a3_neg = AccountInfo::new(&m3_key, false, true, &mut l3_neg, &mut m3_neg_data, &owner, false);
         let mut pool_neg = pool.clone();
-        let err = pool_handlers::process_cycle_members(pool_neg.global, &mut pool_neg, &[a2_neg, a3_neg]).unwrap_err();
+        let err = pool_handlers::process_cycle_members(pool_neg.global, pool_neg.current_cycle.saturating_sub(1), &mut pool_neg, &[a2_neg, a3_neg]).unwrap_err();
         assert_eq!(err, ComfiError::IncompleteMemberList.into());
 
         // Chunk 2: [M1(predecessor), M2(leaving), M3(active)]
@@ -10937,7 +10986,7 @@ mod tests {
         let a2 = AccountInfo::new(&m2_key, false, true, &mut l2, &mut m2_data, &owner, false);
         let a3 = AccountInfo::new(&m3_key, false, true, &mut l3, &mut m3_data, &owner, false);
         let chunk_2 = vec![a1_c2, a2, a3];
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &chunk_2).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &chunk_2).unwrap();
 
         // Rollover completes
         assert!(pool.rollover_cursor.is_none());
@@ -10987,7 +11036,7 @@ mod tests {
         // Chunk 1: [M1(leaving)]
         let mut l1 = 1_000_000;
         let a1 = AccountInfo::new(&m1_key, false, true, &mut l1, &mut m1_data, &owner, false);
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &[a1]).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a1]).unwrap();
 
         // M1 was head and left, so pool.head_member is updated to M2
         assert_eq!(pool.head_member, Some(m2_key));
@@ -11000,7 +11049,7 @@ mod tests {
         let mut l3 = 1_000_000;
         let a2 = AccountInfo::new(&m2_key, false, true, &mut l2, &mut m2_data, &owner, false);
         let a3 = AccountInfo::new(&m3_key, false, true, &mut l3, &mut m3_data, &owner, false);
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &[a2, a3]).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a2, a3]).unwrap();
 
         assert!(pool.rollover_cursor.is_none());
         assert!(pool.rollover_prev_member.is_none());
@@ -11037,7 +11086,7 @@ mod tests {
         let mut l2 = 1_000_000;
         let a1 = AccountInfo::new(&m1_key, false, true, &mut l1, &mut m1_data, &owner, false);
         let a2 = AccountInfo::new(&m2_key, false, true, &mut l2, &mut m2_data, &owner, false);
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &[a1, a2]).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a1, a2]).unwrap();
 
         assert_eq!(pool.rollover_cursor, Some(m3_key));
         assert_eq!(pool.rollover_prev_member, Some(m2_key));
@@ -11048,7 +11097,7 @@ mod tests {
         let mut l3 = 1_000_000;
         let a2_c2 = AccountInfo::new(&m2_key, false, true, &mut l2_c2, &mut m2_data, &owner, false);
         let a3 = AccountInfo::new(&m3_key, false, true, &mut l3, &mut m3_data, &owner, false);
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &[a2_c2, a3]).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a2_c2, a3]).unwrap();
 
         assert!(pool.rollover_cursor.is_none());
         assert!(pool.rollover_prev_member.is_none());
@@ -11089,7 +11138,7 @@ mod tests {
         // Chunk 1: [M1]
         let mut l1 = 1_000_000;
         let a1 = AccountInfo::new(&m1_key, false, true, &mut l1, &mut m1_data, &owner, false);
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &[a1]).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a1]).unwrap();
 
         assert_eq!(pool.rollover_cursor, Some(m2_key));
         assert_eq!(pool.rollover_prev_member, Some(m1_key));
@@ -11099,7 +11148,7 @@ mod tests {
         let mut l2 = 1_000_000;
         let a1_c2 = AccountInfo::new(&m1_key, false, true, &mut l1_c2, &mut m1_data, &owner, false);
         let a2 = AccountInfo::new(&m2_key, false, true, &mut l2, &mut m2_data, &owner, false);
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &[a1_c2, a2]).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a1_c2, a2]).unwrap();
 
         // M1.next_member was updated to M3. M1 remains rollover_prev_member!
         assert_eq!(pool.rollover_cursor, Some(m3_key));
@@ -11113,7 +11162,7 @@ mod tests {
         let a1_c3 = AccountInfo::new(&m1_key, false, true, &mut l1_c3, &mut m1_data, &owner, false);
         let a3 = AccountInfo::new(&m3_key, false, true, &mut l3, &mut m3_data, &owner, false);
         let a4 = AccountInfo::new(&m4_key, false, true, &mut l4, &mut m4_data, &owner, false);
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &[a1_c3, a3, a4]).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a1_c3, a3, a4]).unwrap();
 
         assert!(pool.rollover_cursor.is_none());
         assert!(pool.rollover_prev_member.is_none());
@@ -11148,7 +11197,7 @@ mod tests {
         let mut l4_s2 = 1_000_000;
         let a1_s2 = AccountInfo::new(&m1_key, false, true, &mut l1_s2, &mut m1_data, &owner, false);
         let a4_s2 = AccountInfo::new(&m4_key, false, true, &mut l4_s2, &mut m4_data, &owner, false);
-        pool_handlers::process_cycle_members(pool.global, &mut pool, &[a1_s2, a4_s2]).unwrap();
+        pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a1_s2, a4_s2]).unwrap();
         assert!(pool.rollover_cursor.is_none());
         assert!(pool.rollover_prev_member.is_none());
         assert_eq!(pool.member_count, 2);
@@ -11173,21 +11222,21 @@ mod tests {
         let mut bad_disc_data = vec![0u8; Member::SPACE]; // Discriminator is 0
         let mut l1 = 1_000_000;
         let a1_bad_disc = AccountInfo::new(&m1_key, false, true, &mut l1, &mut bad_disc_data, &owner, false);
-        let err = pool_handlers::process_cycle_members(pool.global, &mut pool, &[a1_bad_disc]).unwrap_err();
+        let err = pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a1_bad_disc]).unwrap_err();
         assert_eq!(err, ComfiError::IncompleteMemberList.into());
 
         // 2. Resuming chunk with leading account that is not writable
         let mut m1_data = create_test_member_data(pool.global, Pubkey::new_unique(), Some(m2_key), MemberStatus::Active, 100, true);
         let mut l1_ro = 1_000_000;
         let a1_ro = AccountInfo::new(&m1_key, false, false, &mut l1_ro, &mut m1_data, &owner, false); // is_writable = false
-        let err = pool_handlers::process_cycle_members(pool.global, &mut pool, &[a1_ro]).unwrap_err();
+        let err = pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a1_ro]).unwrap_err();
         assert_eq!(err, ComfiError::Unauthorized.into());
 
         // 3. Resuming chunk with leading account belonging to foreign pool
         let mut m1_foreign = create_test_member_data(foreign_pool, Pubkey::new_unique(), Some(m2_key), MemberStatus::Active, 100, true);
         let mut l1_for = 1_000_000;
         let a1_foreign = AccountInfo::new(&m1_key, false, true, &mut l1_for, &mut m1_foreign, &owner, false);
-        let err = pool_handlers::process_cycle_members(pool.global, &mut pool, &[a1_foreign]).unwrap_err();
+        let err = pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a1_foreign]).unwrap_err();
         assert_eq!(err, ComfiError::Unauthorized.into());
 
         // 4. Resuming chunk with leading account whose next_member does not match rollover_cursor
@@ -11195,7 +11244,7 @@ mod tests {
         let mut m1_wrong_next = create_test_member_data(pool.global, Pubkey::new_unique(), Some(wrong_next), MemberStatus::Active, 100, true);
         let mut l1_wn = 1_000_000;
         let a1_wrong_next = AccountInfo::new(&m1_key, false, true, &mut l1_wn, &mut m1_wrong_next, &owner, false);
-        let err = pool_handlers::process_cycle_members(pool.global, &mut pool, &[a1_wrong_next]).unwrap_err();
+        let err = pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a1_wrong_next]).unwrap_err();
         assert_eq!(err, ComfiError::IncompleteMemberList.into());
 
         // 5. Leaving member encountered when not head and no retained predecessor
@@ -11205,7 +11254,7 @@ mod tests {
         let mut m2_leaving = create_test_member_data(pool.global, Pubkey::new_unique(), None, MemberStatus::Leaving, 0, false);
         let mut l2 = 1_000_000;
         let a2_leaving = AccountInfo::new(&m2_key, false, true, &mut l2, &mut m2_leaving, &owner, false);
-        let err = pool_handlers::process_cycle_members(pool.global, &mut pool, &[a2_leaving]).unwrap_err();
+        let err = pool_handlers::process_cycle_members(pool.global, pool.current_cycle.saturating_sub(1), &mut pool, &[a2_leaving]).unwrap_err();
         assert_eq!(err, ComfiError::IncompleteMemberList.into());
     }
 
