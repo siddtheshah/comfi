@@ -19,6 +19,8 @@ One-time member and automation withdrawals (`ApproveWithdrawal`) settle **only i
 - [x] [Completed: Codex-Rollover-Policy] Resolve ADR 0010 and backlog decisions on ending-cycle benefits, collective withdrawal failure on shortfall, fresh proposals for failed payments and settlement before closure.
 - [x] [Completed: Codex-Crank-Rate] Update ADRs 0009 and 0010 and the backlog so the completing cranker's reward scales with the number of eligible operations performed during rollover.
 
+- [ ] [Claimed: Codex-ADR10-Progress | Deadline: 2026-12-24T00:10:00Z] Update the ADR 0010 task list with verified funding and rollover progress and remaining settlement work.
+
 ### ADR 0010 implementation scope
 
 **Pre-mainnet rollout.** No pools have been deployed on mainnet. Initialize fresh pools with the new layout and regenerate development fixtures. ADR 0010 requires no account migration, legacy rollover recovery or backward-compatible decoders.
