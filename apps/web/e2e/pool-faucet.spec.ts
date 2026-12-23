@@ -19,7 +19,7 @@ for (const scenario of ['server error', 'wrong recipient'] as const) {
         ? route.fulfill({ status: 422, json: { error: 'Localnet mint authority unavailable.' } })
         : route.fulfill({ json: { wallet: '11111111111111111111111111111111', signature: 'signature' } })
     })
-    await page.goto('/')
+    await page.goto('/?dev=true')
     await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
     await page.getByRole('button', { name: /In-Browser Wallet/ }).click()
     const address = (await page.locator('.wallet-pubkey-display').innerText()).trim()

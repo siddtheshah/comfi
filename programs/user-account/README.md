@@ -50,8 +50,7 @@ Links are separate fixed-size accounts with reserved limits of eight wallets and
 # Keep the standalone testing validator running on 127.0.0.1:18899.
 npm run user-account:localnet
 
-# In a second terminal, with the normal .env configured:
-VITE_SOLANA_RPC=http://127.0.0.1:18899 npm run dev
+# In a second terminal, run the web app command printed by the setup script.
 ```
 
 Open **User account** in the sidebar. Select **Use ComFi base wallet**, or connect Phantom/Backpack through **ComFi Wallet**. Fund the base wallet with local SOL (the ComFi wallet's **Request 1 SOL** button is available); it signs and pays transaction fees and account rent. The mock identity cannot create or update a UserAccount.

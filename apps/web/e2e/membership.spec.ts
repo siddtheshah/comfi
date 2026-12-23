@@ -209,7 +209,7 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
   })
 
   const readSecret = () => page.evaluate(key => localStorage.getItem(key), STORAGE_KEY_WALLET_SECRET)
-  await page.goto('/')
+  await page.goto('/?dev=true')
   expect(await readSecret()).toBeNull()
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await page.getByRole('button', { name: extension === 'Phantom' ? 'Phantom' : '🎒 Backpack', exact: true }).click()
@@ -419,7 +419,7 @@ test('wallet change during SOL shortfall review closes the modal without signing
     return route.fulfill({ json: Array.isArray(request) ? request.map(rpc) : rpc(request) })
   })
 
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await page.getByRole('button', { name: 'Phantom', exact: true }).click()
   await page.getByRole('button', { name: 'Connect Phantom', exact: true }).click()

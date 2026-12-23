@@ -26,7 +26,7 @@ test.beforeEach(async ({ page }) => {
 test('Phantom connection tracks the extension account and disconnect; mock actions are guarded', async ({ page }) => {
   let mockRequests = 0
   await page.route('**/__comfi/mock-wallet/create-pool', route => { mockRequests++; return route.abort() })
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await page.getByRole('button', { name: 'Phantom', exact: true }).click()
   await expect(page.getByText('Connect a wallet to see its address.')).toBeVisible()
@@ -49,7 +49,7 @@ test('Phantom connection tracks the extension account and disconnect; mock actio
 })
 
 test('rejected approval is visible and does not report a connected Phantom wallet', async ({ page }) => {
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.evaluate(() => { (window as any).solana.connect = async () => { throw new Error('User rejected the request.') } })
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await page.getByRole('button', { name: 'Phantom', exact: true }).click()
@@ -60,7 +60,7 @@ test('rejected approval is visible and does not report a connected Phantom walle
 })
 
 test('missing extension offers installation guidance and disables connection', async ({ page }) => {
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.evaluate(() => { delete (window as any).solana })
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await page.getByRole('button', { name: 'Phantom', exact: true }).click()
@@ -70,7 +70,7 @@ test('missing extension offers installation guidance and disables connection', a
 })
 
 test('switching wallet modes during approval ignores a late Phantom response', async ({ page }) => {
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.evaluate(() => {
     (window as any).solana.connect = () => new Promise(resolve => {
       (window as any).approvePhantom = () => resolve({ publicKey: { toBase58: () => '11111111111111111111111111111111' } })
@@ -90,7 +90,7 @@ test('switching wallet modes during approval ignores a late Phantom response', a
 
 test('Phantom guidance and wallet controls fit a narrow viewport', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await page.getByRole('button', { name: 'Phantom', exact: true }).click()
   const card = page.locator('.wallet-modal-card')

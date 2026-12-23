@@ -24,6 +24,7 @@ test('Base58 encoding and decoding round-trips correctly', () => {
   const encoded = toBase58(original)
   const decoded = fromBase58(encoded)
   assert.deepEqual(decoded, original)
+  assert.deepEqual(fromBase58('1'.repeat(64)), new Uint8Array(64))
 })
 
 test('fromBase58 rejects invalid and empty inputs without evading failures', () => {

@@ -48,7 +48,7 @@ async function setup(page: Page, signing = false) {
     }
     return route.fulfill({json:{jsonrpc:'2.0',id,result}})
   })
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByTestId('pool-pool-0').click()
   await page.getByTestId('tab-proposals').click()
   await expect(page.getByRole('heading',{name:'Governance & proposals'})).toBeVisible()

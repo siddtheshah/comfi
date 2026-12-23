@@ -73,7 +73,7 @@ export function fromBase58(str: string): Uint8Array {
       carry >>= 8
     }
   }
-  for (let i = 0; i < clean.length && clean[i] === '1'; i++) {
+  for (let i = 0; i < clean.length - 1 && clean[i] === '1'; i++) {
     bytes.push(0)
   }
   return new Uint8Array(bytes.reverse())

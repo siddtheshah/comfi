@@ -19,6 +19,7 @@ import {
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const valueOptions = new Set([
   'rpc-url',
+  'program-id',
   'operation',
   'state-dir',
   'administrator',
@@ -72,7 +73,7 @@ for (let index = 2; index < process.argv.length; index += 1) {
 
 const argumentValue = (name) => parsedArgs.get(name);
 const rpcUrl = parseLocalnetRpcUrl(argumentValue('rpc-url') ?? process.env.COMFI_LOCALNET_RPC ?? 'http://127.0.0.1:8899');
-const programId = new PublicKey('3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP');
+const programId = new PublicKey(argumentValue('program-id') ?? '3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP');
 const explicitStateDir = argumentValue('state-dir') ?? (process.env.COMFI_LOCALNET_STATE_DIR?.trim() || undefined);
 const isIsolatedStateDir = Boolean(explicitStateDir);
 const localnetDirectory = explicitStateDir ? resolve(explicitStateDir) : resolve(root, '.localnet');
@@ -137,6 +138,7 @@ async function fund(wallet) {
 
 const deployment = await inspectProgramUpgradeAuthority(connection, programId);
 const idl = JSON.parse(await readFile(resolve(root, 'target/idl/comfi.json'), 'utf8'));
+assert.equal(idl.address, programId.toBase58(), 'The built ComFi IDL must match the configured localnet program address.');
 const readOnlyProgram = new anchor.Program(idl, { connection });
 const [global] = PublicKey.findProgramAddressSync([Buffer.from('global')], programId);
 let globalAccount = await readOnlyProgram.account.globalConfig.fetchNullable(global);

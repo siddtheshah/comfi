@@ -1,10 +1,10 @@
-export const NETWORKS = ['localnet', 'devnet', 'testnet'] as const
+export const DEV_NETWORKS = ['localnet', 'devnet'] as const
+const NETWORKS = [...DEV_NETWORKS, 'testnet', 'mainnet'] as const
 export type SolanaNetwork = typeof NETWORKS[number]
-export const NETWORK_LABELS: Record<SolanaNetwork, string> = { localnet: 'Localnet', devnet: 'Devnet', testnet: 'Testnet' }
-export const DEFAULT_RPC: Record<SolanaNetwork, string> = {
+export const NETWORK_LABELS: Record<SolanaNetwork, string> = { localnet: 'Localnet', devnet: 'Devnet', testnet: 'Testnet', mainnet: 'Mainnet' }
+export const DEFAULT_DEV_RPC = {
   localnet: 'http://127.0.0.1:8899',
   devnet: 'https://api.devnet.solana.com',
-  testnet: 'https://api.testnet.solana.com',
 }
 
 export function validateNetwork(value: string): SolanaNetwork {
@@ -27,17 +27,8 @@ export function initialNetwork(endpoint: string, explicitNetwork?: string): Sola
   if (['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return 'localnet'
   if (url.hostname === 'api.devnet.solana.com') return 'devnet'
   if (url.hostname === 'api.testnet.solana.com') return 'testnet'
-  throw new Error('Set VITE_SOLANA_NETWORK to localnet, devnet, or testnet for a custom initial RPC.')
-}
-
-export function networkEndpoints(endpoint: string, network: SolanaNetwork, overrides: Partial<Record<SolanaNetwork, string>> = {}): Record<SolanaNetwork, string> {
-  validateNetwork(network)
-  const endpoints = { ...DEFAULT_RPC }
-  for (const name of NETWORKS) {
-    if (overrides[name]) endpoints[name] = validateRpcEndpoint(overrides[name])
-  }
-  endpoints[network] = validateRpcEndpoint(endpoint)
-  return endpoints
+  if (url.hostname === 'api.mainnet-beta.solana.com') return 'mainnet'
+  throw new Error('Set VITE_SOLANA_NETWORK to localnet or devnet for a custom development RPC.')
 }
 
 /** Rejects HTTP, RPC, malformed, timeout, and transport failures for the UI to present. */

@@ -10,9 +10,7 @@
   ],
   "scripts": {
     "dev": "npm run dev --workspace=@comfi/web",
-    "dev:testing": "npm run dev --workspace=@comfi/testing",
     "build": "npm run build --workspace=@comfi/web",
-    "build:testing": "npm run build --workspace=@comfi/testing",
     "test": "npm run test:user-account && npm run test:localnet-tools && npm run test:localnet-authority && npm run build --workspace=@comfi/sponsor-api && npm run test --workspaces --if-present",
     "test:localnet:upgrades": "bash scripts/localnet-upgrades/run.sh",
     "test:localnet-tools": "bash scripts/test-localnet-tools.sh",

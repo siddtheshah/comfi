@@ -24,7 +24,7 @@ This monorepo is organized into the following packages and services:
 | Package | Path | Description |
 | :--- | :--- | :--- |
 | **`@comfi/web`** | [`apps/web`](./apps/web) | Member web application (React, Vite, TypeScript) for pool exploration, multi-wallet connections, governance voting, and treasury management. |
-| **`@comfi/testing`** | [`apps/testing`](./apps/testing) | Developer test console and governance action simulator for localnet fixtures. |
+| **`@comfi/testing`** | [`apps/testing`](./apps/testing) | Localnet fixture simulator and keeper tests. |
 | **`@comfi/sponsor-api`** | [`services/sponsor-api`](./services/sponsor-api) | Off-chain enrollment and capacity quotes. Member actions are wallet-funded. |
 | **`comfi`** | [`programs/comfi`](./programs/comfi) | Anchor smart contract guarding USDC vaults, member accounts, cycles, and governance proposals. |
 
@@ -54,11 +54,14 @@ Each provider implements the on-chain `AutomationDeployerHeader` and `Automation
 
 To verify the full cross-program lifecycle on localnet—including deployer creation, per-pool instance deployment, parent-deployer slot/reviewer interaction, `PoolAutomationVault` funding, `pull_automation_sol` settlement, automation-originated `InvokeAutomation` proposals, and `UninstallAutomation`—run `npm run localnet:setup`, create a fresh cycle-zero pool with `npm run localnet:create-test-pool` (or `node scripts/create-test-pool.mjs --operation=next`), and run `node scripts/verify-automation-localnet.mjs`.
 
-## Local testing console
+## Development tools
 
-After localnet setup, run `npm run dev:testing` and open the loopback URL printed by Vite. Sign in with username `fixture` and the random password printed in that terminal. Restarting the server rotates the password. Keep the terminal output private and avoid forwarding the port.
-
-The console uses fixture keys in `.localnet` and only accepts the local validator at `http://127.0.0.1:8899` (also accepts `localhost:8899` over HTTP). Unset remote `VITE_SOLANA_RPC` or `COMFI_LOCALNET_RPC` overrides before starting it. Action requests require the console's exact HTTP origin and a JSON body of at most 16 KiB.
+Run `npm run localnet:setup` and use the frontend command it prints. In
+`/?dev=true`, open **Chain inspector** to check the ComFi program and global
+config, look up Solana accounts, and read transaction results and logs on the
+selected network. Use **My pools** and the pool tabs for balances, membership,
+proposals, and treasury activity. Run `npm run keeper:crank` to roll eligible
+Localnet cycles.
 
 ## Testing & Verification
 
@@ -108,9 +111,7 @@ provider when available, falling back to `window.solana` only if `isPhantom` is
 true. Account changes and extension disconnects update the app automatically;
 rejecting a request displays an error and leaves the wallet disconnected.
 
-Set `VITE_SOLANA_RPC` to `http://127.0.0.1:8899`,
-`https://api.devnet.solana.com`, or `https://api.testnet.solana.com` before starting
-the web app. In Phantom, use **Settings → Developer Settings → Change Network**
+In development mode, use **Settings → Developer Settings → Change Network** in Phantom
 (or **Testnet Mode**, depending on the extension version) to match that network.
 For localnet, configure a custom RPC if your Phantom version supports it;
 otherwise select the ComFi in-browser wallet. ComFi cannot switch or verify the
@@ -123,19 +124,24 @@ and [connection lifecycle](https://docs.phantom.com/solana/establishing-a-connec
 
 ### Switching Solana networks
 
-Use the navbar's **Localnet / Devnet / Testnet** selector to change ComFi's RPC
-connection without restarting the app. **RPC settings** lets you override the
-selected network's HTTP(S) endpoint for the current session. Each network keeps
-its own endpoint. The health indicator checks `getHealth` immediately and every
-30 seconds, with a five-second timeout; **Offline** includes the error details.
-Pool reads, wallet balances, and SOL airdrops use the selected connection. The
-mock deployment actions and test USDC faucet require the original localnet RPC.
+The default web view uses Mainnet. Set `VITE_MAINNET_RPC` and
+`VITE_MAINNET_PROGRAM_ID` when building the app to include its public deployment
+configuration. Until both values are set, the default URL displays a deployment
+error.
 
-Optional startup overrides are `VITE_LOCALNET_RPC`, `VITE_DEVNET_RPC`, and
-`VITE_TESTNET_RPC`. `VITE_SOLANA_RPC` remains the initial endpoint. For a custom
-initial hostname, set `VITE_SOLANA_NETWORK` explicitly. Set
-`VITE_DEVNET_PROGRAM_ID` or `VITE_TESTNET_PROGRAM_ID` when ComFi has different
-addresses on those clusters; otherwise the app queries `VITE_PROGRAM_ID`.
+Open `/?dev=true` to use the **Localnet / Devnet** selector. **RPC settings**
+lets you override the selected network's HTTP(S) endpoint for the current
+session. Each network keeps its own endpoint. The health indicator checks
+`getHealth` immediately and every 30 seconds. The mock deployment actions and
+test USDC faucet require the Vite server and its configured loopback Localnet RPC.
+
+Run `npm run localnet:setup` and copy the frontend command it prints to load
+the validator RPC and ComFi program address. To configure development manually,
+set `VITE_PROGRAM_ID` as a shared program address, or set
+`VITE_LOCALNET_PROGRAM_ID` and `VITE_DEVNET_PROGRAM_ID` independently.
+`VITE_LOCALNET_RPC` and `VITE_DEVNET_RPC` override the default RPCs.
+`VITE_SOLANA_RPC` takes precedence for the initial network. Set
+`VITE_SOLANA_NETWORK` to select the initial network when using a custom RPC.
 Changing ComFi's network does not change Phantom or Backpack's extension
 settings; match the network there before signing. On-chain pool views reset
 when switching networks so an old network's response cannot replace current data.
@@ -147,8 +153,8 @@ your selected base wallet and a passcode-encrypted browser authenticator. You
 can then submit a test transaction that updates the account's profile reference.
 This currently runs on localnet only; the mock wallet is unsupported.
 
-Run `npm run user-account:localnet`, then in another terminal start the app with
-`VITE_SOLANA_RPC=http://127.0.0.1:18899 npm run dev`. Select a base wallet, fund it
+Run `npm run user-account:localnet`, then run the web app command it prints in
+another terminal. Select a base wallet, fund it
 with test SOL, and create your account with a passcode. See the
 [UserAccount guide](programs/user-account/README.md#create-and-update-from-the-browser)
 for setup, storage, authorization, and live browser tests.

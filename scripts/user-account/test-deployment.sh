@@ -18,6 +18,12 @@ if [[ ! "$RPC_PORT" =~ ^[0-9]+$ ]] || (( 10#$RPC_PORT < 1024 || 10#$RPC_PORT > 6
 fi
 RPC_PORT="$((10#$RPC_PORT))"
 RPC_URL="http://127.0.0.1:$RPC_PORT"
+COMFI_PROGRAM_ID='3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP'
+MOCK_WALLET='GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB'
+print_web_command() {
+  printf 'VITE_SOLANA_NETWORK=localnet VITE_SOLANA_RPC=%q VITE_LOCALNET_PROGRAM_ID=%q VITE_PROGRAM_ID=%q VITE_MOCK_WALLET_PUBLIC_KEY=%q npm run dev --workspace=@comfi/web -- --open %q\n' \
+    "$RPC_URL" "$COMFI_PROGRAM_ID" "$COMFI_PROGRAM_ID" "$MOCK_WALLET" '/?dev=true'
+}
 if solana --url "$RPC_URL" cluster-version >/dev/null 2>&1; then
   echo "A validator already uses $RPC_URL; refusing to replace it" >&2
   exit 1
@@ -52,9 +58,9 @@ fi
 if [[ "$MODE" == pool || "$MODE" == pool-ui ]]; then
   install -m 0600 programs/comfi/localnet-keypair.json target/deploy/comfi-keypair.json
   anchor build --program-name comfi
-  [[ "$(solana-keygen pubkey target/deploy/comfi-keypair.json)" == '3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP' ]]
+  [[ "$(solana-keygen pubkey target/deploy/comfi-keypair.json)" == "$COMFI_PROGRAM_ID" ]]
   [[ -s target/deploy/comfi.so ]]
-  node --input-type=module -e 'import {readFileSync} from "node:fs"; import assert from "node:assert/strict"; assert.equal(JSON.parse(readFileSync("target/idl/comfi.json")).address, "3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP");'
+  node --input-type=module -e 'import {readFileSync} from "node:fs"; import assert from "node:assert/strict"; assert.equal(JSON.parse(readFileSync("target/idl/comfi.json")).address, process.argv[1]);' "$COMFI_PROGRAM_ID"
 fi
 PROGRAM_ID='7FHwv2r8R8avPiqq7ZaAUx3XYozt36F1zFfoNMHZeJ57'
 [[ "$(solana-keygen pubkey target/deploy/user_account-keypair.json)" == "$PROGRAM_ID" ]]
@@ -83,7 +89,7 @@ solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program show "$PROGRAM_
 if [[ "$MODE" == pool || "$MODE" == pool-ui ]]; then
   export COMFI_LOCALNET_STATE_DIR="$TEMP_DIR/state"
   solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program deploy --use-rpc --program-id target/deploy/comfi-keypair.json target/deploy/comfi.so
-  solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program show 3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP
+  solana --url "$RPC_URL" --keypair "$TEMP_DIR/payer.json" program show "$COMFI_PROGRAM_ID"
   node scripts/create-test-pool.mjs --rpc-url="$RPC_URL" --state-dir="$COMFI_LOCALNET_STATE_DIR" --administrator="$TEMP_DIR/payer.json" --operation=initialize
   if [[ "$MODE" == pool ]]; then
     node scripts/user-account/create-single-account.mjs --rpc-url="$RPC_URL" --payer="$TEMP_DIR/payer.json" --negative-tests
@@ -92,7 +98,8 @@ if [[ "$MODE" == pool || "$MODE" == pool-ui ]]; then
     node scripts/user-account/test-pool-contract.mjs "$RPC_URL"
   else
     echo "Account and pool localnet ready at $RPC_URL. In another terminal run:"
-    printf 'COMFI_LOCALNET_STATE_DIR=%q VITE_SOLANA_RPC=%q VITE_PROGRAM_ID=3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP npm run dev\n' "$COMFI_LOCALNET_STATE_DIR" "$RPC_URL"
+    printf 'COMFI_LOCALNET_STATE_DIR=%q ' "$COMFI_LOCALNET_STATE_DIR"
+    print_web_command
     wait "$VALIDATOR_PID"
   fi
 elif [[ "$MODE" == workflow ]]; then
@@ -102,7 +109,8 @@ elif [[ "$MODE" == production ]]; then
   node scripts/user-account/create-single-account.mjs --expect-disabled --rpc-url="$RPC_URL" --payer="$TEMP_DIR/payer.json"
 elif [[ "$MODE" == ui ]]; then
   echo "UserAccount localnet is ready at $RPC_URL."
-  echo "In another terminal: VITE_SOLANA_RPC=$RPC_URL npm run dev"
+  echo "In another terminal run:"
+  print_web_command
   echo 'Select User account, choose a base wallet, fund it with test SOL, and create your account. Press Ctrl+C here to stop.'
   wait "$VALIDATOR_PID"
 fi

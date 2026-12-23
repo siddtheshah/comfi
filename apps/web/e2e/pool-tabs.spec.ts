@@ -162,7 +162,7 @@ async function setupPool(page: Page) {
     return route.fulfill({ json: { jsonrpc: '2.0', id, result } })
   })
 
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByTestId('pool-pool-0').click()
 }
 

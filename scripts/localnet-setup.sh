@@ -240,6 +240,14 @@ echo "  Deployment / bootstrap authority: $PAYER_PUBKEY"
 echo "  Validator PID: $VALIDATOR_PID"
 echo "  Validator logs: $VALIDATOR_LOG"
 echo ""
+COMFI_PROGRAM_ID="$("$SOLANA_KEYGEN" pubkey "$WORKSPACE_DIR/target/deploy/comfi-keypair.json")"
+echo "  To open the web app in development mode, run in another terminal:"
+if [ -n "${COMFI_LOCALNET_STATE_DIR:-}" ]; then
+  printf 'COMFI_LOCALNET_STATE_DIR=%q ' "$LOCALNET_STATE_DIR"
+fi
+printf 'VITE_SOLANA_NETWORK=localnet VITE_SOLANA_RPC=%q VITE_LOCALNET_PROGRAM_ID=%q VITE_PROGRAM_ID=%q VITE_MOCK_WALLET_PUBLIC_KEY=GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB npm run dev --workspace=@comfi/web -- --open %q\n' \
+  "$RPC_URL" "$COMFI_PROGRAM_ID" "$COMFI_PROGRAM_ID" '/?dev=true'
+echo ""
 echo "  Localnet is active. Press Ctrl+C to stop localnet and clean up."
 echo "=========================================================================="
 echo ""

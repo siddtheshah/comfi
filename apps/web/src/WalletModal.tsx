@@ -129,13 +129,13 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
           >
             ⚡ In-Browser Wallet
           </button>
-          <button
+          {wallet.mockWallet.publicKey && <button
             type="button"
             className={`wallet-mode-tab ${walletMode === 'mock' ? 'active' : ''}`}
             onClick={() => { setImportError(null); setWalletMode('mock') }}
           >
             🧪 Mock Test Identity
-          </button>
+          </button>}
         </div>
 
         {/* Active Address Card */}
@@ -209,7 +209,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
             )}
 
             {/* Localnet / Devnet Airdrop Faucet */}
-            <div className="wallet-faucet-card">
+            {wallet.devMode && <div className="wallet-faucet-card">
               <span className="wallet-card-label">Localnet & Devnet Faucet</span>
               <p className="wallet-card-desc">
                 Instantly fund your browser keypair with test SOL and USDC.
@@ -235,7 +235,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
                   {inBrowserWallet.isAirdropping ? 'Minting…' : '💵 Mint 100 USDC'}
                 </button>
               </div>
-            </div>
+            </div>}
 
             {/* Key Management: Generate / Export / Import */}
             <div className="wallet-management-card">
@@ -323,8 +323,10 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
             <h3>Phantom browser wallet</h3>
             {!wallet.phantomAvailable && <p>Install <a href="https://phantom.com/download" target="_blank" rel="noreferrer">Phantom</a> and reload this page to connect.</p>}
             <p>App RPC: <code>{wallet.endpoint}</code></p>
-            <p>In Phantom, open Settings → Developer Settings → Change Network and select the same network as the app. Some versions call this Testnet Mode.</p>
-            <p>For localnet, select or configure <code>http://127.0.0.1:8899</code> if your Phantom version supports a custom RPC. If it does not, use the in-browser wallet for localnet.</p>
+            {wallet.devMode && <>
+              <p>In Phantom, open Settings → Developer Settings → Change Network and select the same network as the app. Some versions call this Testnet Mode.</p>
+              <p>For localnet, use the app RPC if your Phantom version supports a custom RPC. You can also use the in-browser wallet for localnet.</p>
+            </>}
             <p>ComFi cannot change or verify Phantom’s selected network. Connecting shares your public address; it does not sign a transaction.</p>
             <button type="button" className="primary" disabled={!wallet.phantomAvailable || wallet.isConnecting || wallet.connected}
               onClick={() => runWalletAction(wallet.connect)}>

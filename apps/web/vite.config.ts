@@ -6,6 +6,7 @@ import { defineConfig, loadEnv, type HtmlTagDescriptor, type Plugin } from 'vite
 import react from '@vitejs/plugin-react'
 import { createInvitationRelay, invitationPath } from './server/invitation-relay.mjs'
 import { Connection, PublicKey } from '@solana/web3.js'
+import { localnetTestDeployment, readAppDeployment } from './src/deployment.ts'
 
 const workspaceRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -37,7 +38,7 @@ function mockWalletPoolApi(rpcUrl: string, programIdStr: string): Plugin {
                 if (params.voteThresholdBps || params.voteThreshold) envOverrides.COMFI_VOTE_THRESHOLD = String(params.voteThresholdBps ?? params.voteThreshold)
                 if (params.executionMode) envOverrides.COMFI_EXEC_MODE = String(params.executionMode)
               }
-              const args = [resolve(workspaceRoot, 'scripts/create-test-pool.mjs')]
+              const args = [resolve(workspaceRoot, 'scripts/create-test-pool.mjs'), `--program-id=${programId.toBase58()}`]
               if (operation === 'fund-wallet') {
                 const params = JSON.parse(body)
                 const address = new PublicKey(params.walletAddress).toBase58()
@@ -235,15 +236,27 @@ function invitationRelay(filename: string): Plugin {
   }
 }
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ mode, command, isPreview }) => {
   const env = loadEnv(mode, workspaceRoot, '')
-  const rpcUrl = env.VITE_SOLANA_RPC || env.COMFI_LOCALNET_RPC
-  if (!rpcUrl) {
-    throw new Error('Missing required environment variable: VITE_SOLANA_RPC (or COMFI_LOCALNET_RPC)')
-  }
-  const programId = env.VITE_PROGRAM_ID
-  if (!programId) {
-    throw new Error('Missing required environment variable: VITE_PROGRAM_ID')
+  const plugins = [react(), invitationRelay(env.COMFI_INVITATION_DB || resolve(workspaceRoot, '.localnet/comfi-invitations.sqlite')), comfiVerificationMetadataPlugin()]
+  if (command === 'serve' && !isPreview && (env.VITE_PROGRAM_ID || env.VITE_LOCALNET_PROGRAM_ID)) {
+    const { deployment, error } = readAppDeployment('?dev=true', env)
+    if (deployment) {
+      const localnet = localnetTestDeployment(deployment)
+      if (localnet) plugins.push(mockWalletPoolApi(localnet.endpoint, localnet.programId))
+    } else {
+      plugins.push({
+        name: 'comfi-localnet-configuration-error',
+        configureServer(server) {
+          server.config.logger.warn(`ComFi localnet test API configuration error: ${error.message}`)
+          server.middlewares.use('/__comfi/mock-wallet', (_request, response) => {
+            response.statusCode = 503
+            response.setHeader('content-type', 'application/json')
+            response.end(JSON.stringify({ error: error.message }))
+          })
+        },
+      })
+    }
   }
   return {
     envDir: workspaceRoot,
@@ -255,6 +268,6 @@ export default defineConfig(({ mode }) => {
     define: {
       global: 'globalThis',
     },
-    plugins: [react(), invitationRelay(env.COMFI_INVITATION_DB || resolve(workspaceRoot, '.localnet/comfi-invitations.sqlite')), comfiVerificationMetadataPlugin(), mockWalletPoolApi(rpcUrl, programId)],
+    plugins,
   }
 })

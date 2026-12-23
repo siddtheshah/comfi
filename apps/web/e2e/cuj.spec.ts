@@ -42,7 +42,7 @@ test.beforeEach(async ({ page }) => {
 
 test('an empty network shows no default pools or demo filter', async ({ page }) => {
   await page.route('**/__comfi/mock-wallet/pools', route => route.fulfill({ json: { pools: [] } }))
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await expect(page.getByTestId('pool-empty-state')).toContainText('No pools found on Localnet.')
   await expect(page.locator('.pool-card')).toHaveCount(0)
   await expect(page.locator('.side-pools button')).toHaveCount(0)
@@ -52,7 +52,7 @@ test('an empty network shows no default pools or demo filter', async ({ page }) 
 })
 
 test('localnet mock wallet exposes the selected test identity', async ({ page }) => {
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await expect(page.getByTestId('localnet-wallet')).toContainText('Localnet mock wallet connected')
   await expect(page.getByTestId('wallet-status')).toContainText('Mock wallet')
 })
@@ -61,7 +61,7 @@ test('mock wallet deploys a pool through the local development endpoint', async 
   await page.route('**/__comfi/mock-wallet/create-pool', async route => {
     await route.fulfill({ json: { pool: 'H3hTVqczBEqDXw4CPNVXnEdeFSNz1jgY7W2oqMVspm9M' } })
   })
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByTestId('create-pool').click()
   await expect(page.getByRole('status')).toContainText('Pool deployed on localnet: H3hT…pm9M.')
 })
@@ -70,14 +70,14 @@ test('mock wallet can initialize the localnet deployer before pool creation', as
   await page.route('**/__comfi/mock-wallet/initialize', async route => {
     await route.fulfill({ json: { global: 'BVVfYV2AD4KsGWTF3zge1wfH9sb54he1M83UBWazwrNX' } })
   })
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByTestId('initialize-localnet').click()
   await expect(page.getByRole('status')).toContainText('Localnet deployer initialized: BVVf…wrNX.')
 })
 
 test('pool displays live metrics and contains no fabricated activity or actions', async ({ page }) => {
   await showTestPool(page)
-  await page.goto('/')
+  await page.goto('/?dev=true')
   const poolCard = page.getByTestId('pool-pool-0')
   await expect(poolCard).toContainText('$100.00')
   await expect(poolCard).toContainText('Locked · Cycle 9')
@@ -104,7 +104,7 @@ test('pool displays live metrics and contains no fabricated activity or actions'
 
 test('closing pool shows closure accounting and pending admission rules', async ({ page }) => {
   await showTestPool(page, { closing: true, locked: false, pending: true })
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByTestId('pool-pool-0').click()
   await expect(page.getByText(/Pool closing. New deposits/)).toBeVisible()
   await expect(page.getByText(/Auto-close after/)).toHaveCount(0)
@@ -120,7 +120,7 @@ test('malformed account data surfaces a load error', async ({ page }) => {
   await page.route('**/__comfi/mock-wallet/pools', route => route.fulfill({ json: { pools: [{
     address: poolAddress, data: poolBytes().subarray(0, 300).toString('base64'), vaultBalanceAtomic: '100000000',
   }] } }))
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await expect(page.locator('.pool-error')).toContainText('Invalid pool account data length')
   await expect(page.locator('.pool-card')).toHaveCount(0)
 })
@@ -128,7 +128,7 @@ test('malformed account data surfaces a load error', async ({ page }) => {
 test('pool metrics fit a mobile viewport', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await showTestPool(page)
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByTestId('pool-pool-0').click()
   await expect(page.getByRole('heading', { name: 'Quorum health' })).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
@@ -149,7 +149,7 @@ test('Copilot uses decoded metrics and has no fabricated proposals or execution 
     }]))
   })
   await showTestPool(page)
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByTestId('pool-pool-0').click()
   await page.getByTestId('copilot-toggle-btn').click()
   await page.getByRole('button', { name: /Pool Insights/ }).click()
@@ -191,7 +191,7 @@ test('user can open ComFi in-browser wallet manager, switch modes, and manage ke
       },
     })
   })
-  await page.goto('/')
+  await page.goto('/?dev=true')
 
   // Open wallet modal via quick button
   await page.getByRole('button', { name: /ComFi Wallet/i }).click()
@@ -235,7 +235,7 @@ test('user can open Create Pool modal and configure admission mode, obligation, 
   await page.route('**/__comfi/mock-wallet/create-pool', async route => {
     await route.fulfill({ json: { pool: 'H3hTVqczBEqDXw4CPNVXnEdeFSNz1jgY7W2oqMVspm9M' } })
   })
-  await page.goto('/')
+  await page.goto('/?dev=true')
 
   // Click customize pool button
   await page.getByTestId('open-create-pool').click()
@@ -366,7 +366,7 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
     return route.fulfill({ json: { jsonrpc: '2.0', id, result } })
   })
 
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await page.getByRole('button', { name: 'Phantom', exact: true }).click()
   await page.getByRole('button', { name: 'Connect Phantom', exact: true }).click()
@@ -625,7 +625,7 @@ test('provider deploys and publishes an AutomationDeployer and pool tab proposes
     }
     return route.fulfill({ json: { jsonrpc: '2.0', id, result } })
   })
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await page.getByRole('button', { name: 'Phantom', exact: true }).click()
   await page.getByRole('button', { name: 'Connect Phantom', exact: true }).click()

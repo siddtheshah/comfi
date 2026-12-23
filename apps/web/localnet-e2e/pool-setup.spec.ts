@@ -7,7 +7,7 @@ import { decodePoolAccountData } from '../src/solana'
 test('recover a deployed pool after reload, deposit, pause and departure', async ({ page }) => {
   const rpc = process.env.COMFI_POOL_TEST_RPC ?? 'http://127.0.0.1:18899'
   const connection = new Connection(rpc, 'confirmed'), program = new PublicKey('3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP')
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByRole('button', { name: 'User account', exact: true }).click()
   await page.getByRole('button', { name: 'Use ComFi base wallet' }).click()
   const wallet = new PublicKey((await page.locator('.account-base code').innerText()).trim())
@@ -103,4 +103,15 @@ test('recover a deployed pool after reload, deposit, pause and departure', async
   await page.getByRole('button', { name: /Confirm Overwrite/ }).click()
   await page.getByRole('button', { name: 'Done', exact: true }).click()
   await expect(page.getByTestId(`pool-pool-${pool.id}`)).toContainText('No pool membership')
+
+  await page.getByRole('button', { name: 'Chain inspector' }).click()
+  await expect(page.getByRole('region', { name: 'Deployment' }).getByText('Executable', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Inspect global config' }).click()
+  const lookup = page.getByRole('region', { name: 'Look up on-chain data' })
+  await expect(lookup).toContainText('114 bytes')
+  await lookup.getByLabel('Lookup type').selectOption('transaction')
+  await lookup.getByLabel('Transaction signature').fill(funding)
+  await lookup.getByRole('button', { name: 'Inspect', exact: true }).click()
+  await expect(lookup).toContainText('Succeeded')
+  await expect(lookup.getByRole('heading', { name: 'Transaction logs' })).toBeVisible()
 })

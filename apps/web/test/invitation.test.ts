@@ -163,6 +163,11 @@ test('generateShareUrl creates a clean URL and escalates on empty token', () => 
   )
 
   const url = generateShareUrl('token123', 'http://127.0.0.1:5173')
+  for (const network of ['localnet', 'devnet', 'mainnet'] as const) {
+    const share = new URL(generateShareUrl('a+b', 'http://127.0.0.1:5173', network))
+    assert.equal(share.searchParams.get('invite'), 'a+b')
+    assert.equal(share.searchParams.get('dev'), network === 'mainnet' ? null : 'true')
+  }
   assert.equal(url, 'http://127.0.0.1:5173/?invite=token123')
 })
 

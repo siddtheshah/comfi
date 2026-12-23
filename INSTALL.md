@@ -99,8 +99,7 @@ COMFI_LOCALNET_RPC=http://127.0.0.1:8899
 LOCALNET_LEDGER_DIR=/tmp/comfi-localnet-ledger
 LOCALNET_PAYER_KEYPAIR=/tmp/comfi-local-payer.json
 
-# Web UI configuration (read by Vite in apps/web):
-VITE_WALLET_MODE=mock
+# Development web UI configuration (read by Vite in apps/web):
 VITE_SOLANA_RPC=http://127.0.0.1:8899
 VITE_PROGRAM_ID=3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP
 VITE_MOCK_WALLET_PUBLIC_KEY=GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB
@@ -189,10 +188,13 @@ npm run dev
 
 Open your browser to:
 ```
-http://localhost:5173
+http://localhost:5173/?dev=true
 ```
 
 ### Exploring the UI:
+Open **Chain inspector** from the sidebar to check the deployment, inspect an
+account address, or look up a transaction signature on the selected network.
+
 1. **Mock Wallet**: Automatically connects the funded local test wallet (`GmaD…AEGB`) on `http://127.0.0.1:8899`.
 2. **Live On-Chain Pools**: The UI queries the Solana chain backend and displays real pools with an **On-chain** badge and their live USDC vault balances.
 3. **Inspect Governance Parameters**: Click any on-chain pool card to inspect its live smart contract parameters:
@@ -212,7 +214,7 @@ http://localhost:5173
 
 ### Using the ComFi In-Browser Wallet
 
-1. Start the localnet (`npm run localnet:setup`) and web app (`npm run dev`), then open **⚡ ComFi Wallet** in the top bar.
+1. Start localnet (`npm run localnet:setup`), run the frontend command it prints, then open **⚡ ComFi Wallet** in the top bar.
 2. Select **In-Browser Wallet**, then choose **Generate New** or import an existing Base58 or JSON keypair. The wallet is stored in this browser only.
 3. Select **Connect Wallet**, then use **Request 1 SOL** to fund transaction fees. The faucet works only against localnet and devnet.
 4. Use **Mint 100 USDC** only with the local testing server: it calls the local test faucet and is unavailable as a production funding mechanism.

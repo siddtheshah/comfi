@@ -8,6 +8,7 @@ import { Connection, PublicKey } from '@solana/web3.js'
 import { PoolAccountSetup } from './PoolAccountSetup'
 import { walletMemberships } from './pool-setup'
 import { UserAccountPanel } from './UserAccountPanel'
+import { ChainInspector } from './ChainInspector'
 import { NetworkSwitcher } from './NetworkSwitcher'
 import { NETWORK_LABELS } from './network'
 import { CopilotPanel } from './CopilotPanel'
@@ -23,8 +24,8 @@ import { InviteTrackingCard } from './InviteTrackingCard'
 import { useInvitations } from './useInvitations'
 import type { CreatePoolModalParams, InvitationPayload } from './invitation-types'
 
-type View = 'overview' | 'pool' | 'account' | 'automations'
-const viewLabels = { overview: 'Community pools', account: 'User account', automations: 'Automations' }
+type View = 'overview' | 'pool' | 'account' | 'automations' | 'inspector'
+const viewLabels = { overview: 'Community pools', account: 'User account', automations: 'Automations', inspector: 'Chain inspector' }
 const poolTabs = [
   ['overview', 'Overview'], ['proposals', 'Proposals'], ['automations', 'Automations'],
   ['people', 'People'], ['treasury', 'Treasury'], ['invites', 'Onboarding'], ['rules', 'Rules'],
@@ -137,7 +138,10 @@ export function App() {
   }, [loadOnChainPools, poolSource])
 
   useEffect(() => { refreshPools() }, [refreshPools])
-  useEffect(() => { setSelected(null); setView('overview') }, [wallet.network, wallet.endpoint, wallet.programId])
+  useEffect(() => {
+    setSelected(null)
+    setView(current => current === 'inspector' ? current : 'overview')
+  }, [wallet.network, wallet.endpoint, wallet.programId])
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -256,9 +260,10 @@ export function App() {
       <button className="brand" onClick={() => setView('overview')}><span className="brand-mark">c</span><span>comfi</span></button>
       <nav>
         <button className={view === 'overview' ? 'nav-active' : ''} onClick={() => { setView('overview'); setMenu(false) }}><Icon>⌂</Icon>My pools</button>
-        <button className={view === 'account' ? 'nav-active' : ''} onClick={() => { setView('account'); setMenu(false) }}><Icon>◎</Icon>User account</button>
+        {wallet.devMode && <button className={view === 'account' ? 'nav-active' : ''} onClick={() => { setView('account'); setMenu(false) }}><Icon>◎</Icon>User account</button>}
+        {wallet.devMode && <button className={view === 'inspector' ? 'nav-active' : ''} onClick={() => { setView('inspector'); setMenu(false) }}><Icon>⌕</Icon>Chain inspector</button>}
         <button className={view === 'automations' ? 'nav-active' : ''} onClick={() => { setView('automations'); setMenu(false) }}><Icon>⚙</Icon>Automations</button>
-        <button data-testid="start-pool" disabled={creatingPool || initializing} onClick={() => { onStartPool(); setMenu(false) }}><Icon>＋</Icon>Start a pool</button>
+        {wallet.devMode && <button data-testid="start-pool" disabled={creatingPool || initializing} onClick={() => { onStartPool(); setMenu(false) }}><Icon>＋</Icon>Start a pool</button>}
         <button data-testid="side-copilot-btn" onClick={() => { setCopilotOpen(true); setMenu(false) }}><Icon>🤖</Icon>ComFi Copilot</button>
       </nav>
       <div className="side-pools">
@@ -289,7 +294,7 @@ export function App() {
           )}
         </div>
         <div className="top-actions">
-          <NetworkSwitcher />
+          {wallet.devMode && <NetworkSwitcher />}
           <button
             className="copilot-toggle-btn"
             data-testid="copilot-toggle-btn"
@@ -312,7 +317,7 @@ export function App() {
           <button
             className="wallet-quick-btn"
             onClick={() => setWalletModalOpen(true)}
-            title="Open ComFi Web Wallet (Keypair, Balances, Faucets)"
+            title="Open ComFi Wallet Manager"
           >
             ⚡ ComFi Wallet
           </button>
@@ -350,7 +355,7 @@ export function App() {
           }}>Recover wallet</button>
         </div>
       )}
-      {wallet.connected && (
+      {wallet.devMode && wallet.connected && (
         <div className="localnet-banner" data-testid="localnet-wallet">
           {wallet.walletMode === 'mock'
             ? `${NETWORK_LABELS[wallet.network]} mock wallet connected`
@@ -410,21 +415,23 @@ export function App() {
           setOpenInvitePool(payload)
         }}
       />
-      {poolError && <div className="pool-error" role="alert">Could not load pools on {NETWORK_LABELS[wallet.network]}: {poolError}</div>}
+      {poolError && view !== 'inspector' && <div className="pool-error" role="alert">Could not load pools on {NETWORK_LABELS[wallet.network]}: {poolError}</div>}
       {notice && <div className="toast" role="status"><span>{notice}</span><button aria-label="Dismiss notice" onClick={closeNotice}>×</button></div>}
       {view === 'account' && <UserAccountPanel key={`${wallet.network}:${wallet.endpoint}:${wallet.walletMode}:${wallet.publicKey}`} />}
+      {wallet.devMode && view === 'inspector' && <ChainInspector key={`${wallet.network}:${wallet.endpoint}:${wallet.programId}`} />}
       {view === 'automations' && <AutomationDeployerRegistry key={`${poolSource}:${wallet.walletMode}`} />}
       {view === 'overview' && (
         <Overview
           networkName={NETWORK_LABELS[wallet.network]}
+          devMode={wallet.devMode}
           pools={onChainPools}
           onChainCount={onChainPools.length}
           onRefresh={refreshPools}
           loadingPools={loadingPools}
           onSelect={goPool}
-          onInitialize={initialize}
-          onStart={createPool}
-          onOpenCreateModal={onStartPool}
+          onInitialize={wallet.useLocalnetApi && wallet.walletMode === 'mock' ? initialize : undefined}
+          onStart={wallet.devMode ? createPool : undefined}
+          onOpenCreateModal={wallet.useLocalnetApi && wallet.walletMode === 'mock' ? onStartPool : undefined}
           creatingPool={creatingPool}
           initializing={initializing}
         />
@@ -450,6 +457,7 @@ export function App() {
 
 function Overview({
   networkName,
+  devMode,
   pools,
   onChainCount,
   onRefresh,
@@ -462,13 +470,14 @@ function Overview({
   initializing,
 }: {
   networkName: string
+  devMode: boolean
   pools: PoolItem[]
   onChainCount: number
   onRefresh: () => void
   loadingPools: boolean
   onSelect: (pool: PoolItem, tab?: PoolTab) => void
-  onInitialize: () => void
-  onStart: () => void
+  onInitialize?: () => void
+  onStart?: () => void
   onOpenCreateModal?: () => void
   creatingPool: boolean
   initializing: boolean
@@ -483,17 +492,17 @@ function Overview({
         <p>See what your communities are saving, deciding, and spending — all in one calm place.</p>
       </div>
       <div className="localnet-controls">
-        <button className="outline localnet-init" data-testid="initialize-localnet" disabled={initializing || creatingPool} onClick={() => void onInitialize()}>
+        {onInitialize && <button className="outline localnet-init" data-testid="initialize-localnet" disabled={initializing || creatingPool} onClick={() => void onInitialize()}>
           {initializing ? 'Initializing…' : 'Initialize localnet'}
-        </button>
+        </button>}
         {onOpenCreateModal && (
           <button className="outline" data-testid="open-create-pool" disabled={creatingPool || initializing} onClick={onOpenCreateModal}>
             Customize Pool ⚙
           </button>
         )}
-        <button className="primary" data-testid="create-pool" disabled={creatingPool || initializing} onClick={() => void onStart()}>
+        {onStart && <button className="primary" data-testid="create-pool" disabled={creatingPool || initializing} onClick={() => void onStart()}>
           {creatingPool ? 'Deploying on localnet…' : <>Start a pool <span>→</span></>}
-        </button>
+        </button>}
       </div>
     </div>
 
@@ -536,7 +545,7 @@ function Overview({
       </div>
     </div>
 
-    {pools.length === 0 && <p data-testid="pool-empty-state">{loadingPools ? 'Loading pools…' : `No pools found on ${networkName}. Start a pool or switch networks to find one.`}</p>}
+    {pools.length === 0 && <p data-testid="pool-empty-state">{loadingPools ? 'Loading pools…' : `No pools found on ${networkName}.${devMode ? ' Start a pool or switch networks to find one.' : ''}`}</p>}
     <div className="pool-grid">
       {pools.map(pool => (
         <article className="pool-card" key={pool.id} aria-label={pool.name}>

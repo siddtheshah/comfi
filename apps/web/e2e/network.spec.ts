@@ -23,19 +23,29 @@ test.beforeEach(async ({ page }) => {
   await page.route('http://127.0.0.1:8899/', route => route.fulfill({ json: { result: 'ok' } }))
 })
 
+test('the default view shows a blocking Mainnet error even with a test deployment configured', async ({ page }) => {
+  for (const url of ['/', '/?dev=false']) {
+    await page.goto(url)
+    await expect(page.getByRole('alert')).toHaveText(/ComFi Mainnet deployment is unavailable/)
+    await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
+    await expect(page.getByLabel('Solana network')).toHaveCount(0)
+    await expect(page.getByTestId('localnet-wallet')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Chain inspector' })).toHaveCount(0)
+  }
+})
+
 test('network switch updates pool reads, labels, health, and guards localnet signer actions', async ({ page }) => {
   let mockActions = 0
   await page.route('**/__comfi/mock-wallet/create-pool', route => { mockActions++; return route.abort() })
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await expect(page.getByTestId('rpc-health')).toHaveText('Online')
+  await expect(page.getByLabel('Solana network', { exact: true }).locator('option')).toHaveText(['Localnet', 'Devnet'])
   await page.getByLabel('Solana network', { exact: true }).selectOption('devnet')
   await expect(page.getByTestId('localnet-wallet')).toContainText('Devnet')
   await expect(page.getByTestId('localnet-wallet')).toContainText('https://api.devnet.solana.com')
   await expect(page.getByTestId('pool-pool-42')).toBeVisible()
   await page.getByTestId('pool-pool-42').click()
   await expect(page.getByText('On-chain (Devnet)', { exact: true })).toBeVisible()
-  await page.getByLabel('Solana network', { exact: true }).selectOption('testnet')
-  await expect(page.getByTestId('localnet-wallet')).toContainText('https://api.testnet.solana.com')
   await page.getByTestId('start-pool').click()
   await expect(page.getByRole('status')).toContainText('requires the configured localnet RPC')
   expect(mockActions).toBe(0)
@@ -44,7 +54,7 @@ test('network switch updates pool reads, labels, health, and guards localnet sig
 
 test('custom RPC validation, failure health, and network-specific saved endpoints', async ({ page }) => {
   await page.route('https://custom.example/rpc', route => route.fulfill({ status: 503, body: 'Unavailable' }))
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByText('RPC settings', { exact: true }).click()
   await page.getByLabel('RPC URL', { exact: true }).fill('ftp://example.com')
   await page.getByRole('button', { name: 'Apply RPC' }).click()
@@ -65,6 +75,14 @@ test('late pool responses from the previous network do not replace the current p
   let release!: () => void
   let started!: () => void
   const pending = new Promise<void>(resolve => { started = resolve })
+  await page.route('**/__comfi/mock-wallet/pools', route => route.fulfill({
+    json: { pools: [{ address: pool(42).pubkey, data: pool(42).account.data[0], vaultBalanceAtomic: '1000000' }] },
+  }))
+  await page.route('http://127.0.0.1:8899/', route => {
+    const { method, params, id } = route.request().postDataJSON()
+    const result = method === 'getMultipleAccounts' ? { context: { slot: 1 }, value: params[0].map(() => null) } : 'ok'
+    return route.fulfill({ json: { jsonrpc: '2.0', id, result } })
+  })
   await page.route('https://api.devnet.solana.com/', async route => {
     const { method, params, id } = route.request().postDataJSON()
     if (method === 'getMultipleAccounts') return route.fulfill({ json: { jsonrpc: '2.0', id, result: { context: { slot: 1 }, value: params[0].map(() => null) } } })
@@ -73,10 +91,10 @@ test('late pool responses from the previous network do not replace the current p
     await new Promise<void>(resolve => { release = resolve })
     await route.fulfill({ json: { result: [pool(9)] } })
   })
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByLabel('Solana network', { exact: true }).selectOption('devnet')
   await pending
-  await page.getByLabel('Solana network', { exact: true }).selectOption('testnet')
+  await page.getByLabel('Solana network', { exact: true }).selectOption('localnet')
   await expect(page.getByTestId('pool-pool-42')).toBeVisible()
   const oldResponse = page.waitForResponse(response => response.url().includes('api.devnet') && response.request().postDataJSON().method === 'getProgramAccounts')
   release()
@@ -87,7 +105,7 @@ test('late pool responses from the previous network do not replace the current p
 
 test('navbar network controls and RPC settings fit a mobile viewport', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByText('RPC settings', { exact: true }).click()
   await expect(page.getByRole('button', { name: 'Apply RPC' })).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
@@ -105,7 +123,6 @@ test('balance refresh uses the selected RPC and ignores a late previous-network 
   const account = (owner: string, data: Buffer) => ({ owner, data: [data.toString('base64'), 'base64'], lamports: 1, executable: false, rentEpoch: 0 })
   for (const [endpoint, balance] of [
     ['http://127.0.0.1:8899/', 5],
-    ['https://api.testnet.solana.com/', 2],
     ['https://api.devnet.solana.com/', 9],
   ] as const) {
     const mint = new PublicKey(Buffer.alloc(32, balance))
@@ -156,7 +173,7 @@ test('balance refresh uses the selected RPC and ignores a late previous-network 
       return route.fulfill({ json: { jsonrpc: '2.0', id, result } })
     })
   }
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await page.getByRole('button', { name: '⚡ In-Browser Wallet', exact: true }).click()
   await expect(page.getByText('5.0000 SOL', { exact: true })).toBeVisible()
@@ -164,25 +181,24 @@ test('balance refresh uses the selected RPC and ignores a late previous-network 
   await page.getByRole('button', { name: 'Done', exact: true }).click()
   await page.getByLabel('Solana network', { exact: true }).selectOption('devnet')
   await pending
-  await page.getByLabel('Solana network', { exact: true }).selectOption('testnet')
+  await page.getByLabel('Solana network', { exact: true }).selectOption('localnet')
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
-  await expect(page.getByText('2.0000 SOL', { exact: true })).toBeVisible()
-  await expect(page.getByText('$2.00', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: '💵 Mint 100 USDC', exact: true })).toBeDisabled()
+  await expect(page.getByText('5.0000 SOL', { exact: true })).toBeVisible()
+  await expect(page.getByText('$5.00', { exact: true })).toBeVisible()
   const oldResponse = page.waitForResponse(response => response.url().includes('api.devnet') && response.request().postDataJSON().method === 'getBalance')
   release()
   await oldResponse
-  await expect(page.getByText('2.0000 SOL', { exact: true })).toBeVisible()
+  await expect(page.getByText('5.0000 SOL', { exact: true })).toBeVisible()
   await expect(page.getByText('9.0000 SOL', { exact: true })).toHaveCount(0)
-  await expect(page.getByText('$2.00', { exact: true })).toBeVisible()
+  await expect(page.getByText('$5.00', { exact: true })).toBeVisible()
   await expect(page.getByText('$9.00', { exact: true })).toHaveCount(0)
 })
 
 
 test('the public USDC faucet action rejects other networks and custom localnet without a request', async ({ page }) => {
   let faucetRequests = 0
-  await page.route('**/api/action', route => { faucetRequests++; return route.abort() })
-  await page.goto('/')
+  await page.route('**/__comfi/mock-wallet/fund-wallet', route => { faucetRequests++; return route.abort() })
+  await page.goto('/?dev=true')
   await page.evaluate(async () => {
     // Render a consumer of the public wallet API in a separate test-only root.
     const walletSource = await (await fetch('/src/wallet.tsx')).text()
@@ -193,20 +209,24 @@ test('the public USDC faucet action rejects other networks and custom localnet w
     const { default: ReactDOM } = await import(rootUrl)
     const walletModuleUrl = '/src/wallet.tsx'
     const { MockWalletProvider, useWallet } = await import(walletModuleUrl)
+    const deploymentModuleUrl = '/src/deployment.ts'
+    const { resolveAppDeployment } = await import(deploymentModuleUrl)
+    const deployment = resolveAppDeployment(window.location.search, {
+      VITE_PROGRAM_ID: '3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP',
+      VITE_MOCK_WALLET_PUBLIC_KEY: 'GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB',
+    })
     const element = document.createElement('div')
     document.body.appendChild(element)
     function Harness() { (window as any).testWallet = useWallet(); return null }
     ;(window as any).testWalletRoot = ReactDOM.createRoot(element)
-    ;(window as any).testWalletRoot.render(React.createElement(MockWalletProvider, null, React.createElement(Harness)))
+    ;(window as any).testWalletRoot.render(React.createElement(MockWalletProvider, { deployment }, React.createElement(Harness)))
   })
   await page.waitForFunction(() => Boolean((window as any).testWallet))
-  for (const network of ['devnet', 'testnet']) {
-    await page.evaluate(value => { (window as any).testWallet.setNetwork(value) }, network)
-    await page.waitForFunction(value => (window as any).testWallet.network === value, network)
-    await assert.rejects(() => page.evaluate(() => (window as any).testWallet.inBrowserWallet.requestUsdcFaucet(100)), {
-      message: /The test USDC faucet requires the configured localnet RPC\./,
-    })
-  }
+  await page.evaluate(() => { (window as any).testWallet.setNetwork('devnet') })
+  await page.waitForFunction(() => (window as any).testWallet.network === 'devnet')
+  await assert.rejects(() => page.evaluate(() => (window as any).testWallet.inBrowserWallet.requestUsdcFaucet(100)), {
+    message: /The test USDC faucet requires the configured localnet RPC\./,
+  })
   await page.evaluate(() => { (window as any).testWallet.setNetwork('localnet') })
   await page.waitForFunction(() => (window as any).testWallet.network === 'localnet')
   await page.evaluate(() => { (window as any).testWallet.setRpcEndpoint('http://127.0.0.1:9900') })

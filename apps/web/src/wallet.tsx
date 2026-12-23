@@ -4,7 +4,8 @@ import { ReserveReview, type Review } from './ReserveReview'
 import { reviewAction } from './reserve-flow'
 import { toBase58 } from './solana'
 import { confirmWalletTransaction } from './transaction-confirmation'
-import { checkRpcHealth, initialNetwork, networkEndpoints, validateNetwork, validateRpcEndpoint, type SolanaNetwork } from './network'
+import { checkRpcHealth, validateRpcEndpoint, type SolanaNetwork } from './network'
+import { getDeployment, localnetTestDeployment, type AppDeployment } from './deployment'
 import { getPhantomProvider, PhantomSession, type PhantomWindow } from './phantom-wallet'
 import {
   getBackpackProvider,
@@ -25,13 +26,6 @@ import {
   requestSolAirdrop,
   storeWalletSecret,
 } from './in-browser-wallet'
-
-function requireEnv(key: string, value: string | undefined): string {
-  if (!value) {
-    throw new Error(`Missing required environment variable: ${key}. Configure it in .env.`)
-  }
-  return value
-}
 
 export type WalletMode = 'mock' | 'in-browser' | 'phantom' | 'backpack'
 
@@ -60,6 +54,7 @@ export type WalletState = {
   endpoint: string
   network: SolanaNetwork
   programId: string
+  devMode: boolean
   useLocalnetApi: boolean
   networkHealth: { status: 'checking' | 'online' | 'offline'; error?: string }
   setNetwork: (network: SolanaNetwork) => void
@@ -78,7 +73,7 @@ export type WalletState = {
   sendTransaction: (transaction: Transaction, onSubmission?: (signature: string, latest: BlockhashWithExpiryBlockHeight) => void) => Promise<string>
   inBrowserWallet: InBrowserWalletState
   mockWallet: {
-    publicKey: string
+    publicKey?: string
     endpoint: string
   }
 }
@@ -101,27 +96,25 @@ function loadBrowserWallet(createIfMissing: boolean) {
   }
 }
 
-export function MockWalletProvider({ children }: PropsWithChildren) {
-  const configuredEndpoint = requireEnv('VITE_SOLANA_RPC', import.meta.env.VITE_SOLANA_RPC)
-  const configuredNetwork = initialNetwork(configuredEndpoint, import.meta.env.VITE_SOLANA_NETWORK)
-  const [network, updateNetwork] = useState<SolanaNetwork>(configuredNetwork)
-  const [endpoints, updateEndpoints] = useState(() => networkEndpoints(configuredEndpoint, configuredNetwork, {
-    localnet: import.meta.env.VITE_LOCALNET_RPC,
-    devnet: import.meta.env.VITE_DEVNET_RPC,
-    testnet: import.meta.env.VITE_TESTNET_RPC,
-  }))
-  const endpoint = endpoints[network]
-  const programId = requireEnv('VITE_PROGRAM_ID',
-    (network === 'devnet' ? import.meta.env.VITE_DEVNET_PROGRAM_ID : network === 'testnet' ? import.meta.env.VITE_TESTNET_PROGRAM_ID : undefined)
-    || import.meta.env.VITE_PROGRAM_ID)
-  const useLocalnetApi = network === 'localnet' && configuredNetwork === 'localnet' && endpoint === configuredEndpoint
+export function MockWalletProvider({ children, deployment }: PropsWithChildren<{ deployment: AppDeployment }>) {
+  const { devMode, mockPublicKey } = deployment
+  const [network, updateNetwork] = useState(deployment.initialNetwork)
+  const [endpointOverrides, updateEndpoints] = useState<Partial<Record<SolanaNetwork, string>>>({})
+  const configured = getDeployment(deployment, network)
+  const programId = configured.programId
+  const endpoint = endpointOverrides[network] ?? configured.endpoint
+  const useLocalnetApi = import.meta.env.DEV && network === 'localnet' && endpoint === localnetTestDeployment(deployment)?.endpoint
   const [health, setHealth] = useState<{ endpoint: string; status: 'checking' | 'online' | 'offline'; error?: string }>({ endpoint, status: 'checking' })
   const networkHealth = health.endpoint === endpoint ? health : { status: 'checking' as const }
-  const setNetwork = useCallback((value: SolanaNetwork) => updateNetwork(validateNetwork(value)), [])
+  const setNetwork = useCallback((value: SolanaNetwork) => {
+    getDeployment(deployment, value)
+    updateNetwork(value)
+  }, [deployment])
   const setRpcEndpoint = useCallback((value: string) => {
+    if (!devMode) throw new Error('RPC settings are available in development mode.')
     const validated = validateRpcEndpoint(value)
     updateEndpoints(previous => ({ ...previous, [network]: validated }))
-  }, [network])
+  }, [devMode, network])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -137,10 +130,8 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
     const timer = setInterval(check, 30_000)
     return () => { controller.abort(); clearInterval(timer) }
   }, [endpoint])
-  const mockPublicKey = requireEnv('VITE_MOCK_WALLET_PUBLIC_KEY', import.meta.env.VITE_MOCK_WALLET_PUBLIC_KEY)
-
-  const [walletMode, updateWalletMode] = useState<WalletMode>('mock')
-  const [connected, setConnected] = useState(true)
+  const [walletMode, updateWalletMode] = useState<WalletMode>(mockPublicKey ? 'mock' : 'phantom')
+  const [connected, setConnected] = useState(Boolean(mockPublicKey))
   const [{ keypair, loadError }, setBrowserWallet] = useState(() => loadBrowserWallet(false))
   const browserPublicKey = keypair?.publicKey.toBase58()
 
@@ -174,6 +165,7 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
   }, [walletMode, backpackProvider, backpackSession])
 
   const setWalletMode = useCallback((mode: WalletMode) => {
+    if (mode === 'mock' && !mockPublicKey) throw new Error('The mock wallet is unavailable without a development test identity.')
     if (mode === walletMode) return
     connectionRevision.current++
     // Invalidate an extension approval immediately, before React runs effect cleanup.
@@ -186,7 +178,7 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
     if (mode === 'in-browser' && !keypair) setBrowserWallet(loadBrowserWallet(true))
     updateWalletMode(mode)
     setConnected(mode !== 'phantom' && mode !== 'backpack')
-  }, [phantomSession, backpackSession, walletMode, keypair])
+  }, [phantomSession, backpackSession, walletMode, keypair, mockPublicKey])
 
   const connect = useCallback(async () => {
     setConnectionError(null)
@@ -300,6 +292,7 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
   }, [keypair])
 
   const requestAirdrop = useCallback(async (solAmount = 1): Promise<string> => {
+    if (!devMode) throw new Error('SOL airdrops are available in development mode.')
     const pubkey = requireBrowserKeypair(keypair).publicKey.toBase58()
     clearMessages()
     if (solAmount <= 0) {
@@ -318,7 +311,7 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
     } finally {
       setIsAirdropping(false)
     }
-  }, [endpoint, keypair, clearMessages, refreshBalances])
+  }, [devMode, endpoint, keypair, clearMessages, refreshBalances])
 
   const requestUsdcFaucet = useCallback(async (amount = 100): Promise<void> => {
     if (!useLocalnetApi) throw new Error('The test USDC faucet requires the configured localnet RPC.')
@@ -468,6 +461,7 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
     endpoint,
     network,
     programId,
+    devMode,
     useLocalnetApi,
     networkHealth,
     setNetwork,
@@ -487,6 +481,7 @@ export function MockWalletProvider({ children }: PropsWithChildren) {
     endpoint,
     network,
     programId,
+    devMode,
     useLocalnetApi,
     networkHealth,
     setNetwork,

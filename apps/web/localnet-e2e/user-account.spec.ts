@@ -4,7 +4,7 @@ import { Connection, PublicKey } from '@solana/web3.js'
 import { authenticator, accountAddresses, credentialStorageKey, newCredential, openCredential, sealCredential, USER_ACCOUNT_PROGRAM } from '../src/user-account'
 
 test('create, reload, and update a passcode-authenticated UserAccount on the real localnet', async ({ page }) => {
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByRole('button', { name: 'User account', exact: true }).click()
   await expect(page.getByRole('alert')).toContainText('Connect a base wallet')
   await page.getByRole('button', { name: 'Use ComFi base wallet' }).click()
@@ -99,7 +99,7 @@ test('create, reload, and update a passcode-authenticated UserAccount on the rea
 })
 
 test('a legacy creation conflict can be recovered with the original encrypted key', async ({ page }) => {
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await page.getByRole('button', { name: 'User account', exact: true }).click()
   await page.getByRole('button', { name: 'Use ComFi base wallet' }).click()
   await expect(page.getByRole('button', { name: 'Create UserAccount', exact: true })).toBeEnabled()

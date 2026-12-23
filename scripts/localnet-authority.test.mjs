@@ -393,6 +393,7 @@ test('create-test-pool.mjs and localnet-setup.sh reject invalid CLI options and 
   };
 
   runNodeExpectFail(['--rpc-url=https://api.devnet.solana.com'], /Refusing to run outside localnet/);
+  runNodeExpectFail(['--program-id=123'], /Invalid public key input/);
   runNodeExpectFail(['--administrator='], /requires a non-empty value/);
   runNodeExpectFail(['--state-dir='], /requires a non-empty value/);
   runNodeExpectFail(['--unknown-option=1'], /Unsupported option/);

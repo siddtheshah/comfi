@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { NETWORKS, NETWORK_LABELS, type SolanaNetwork } from './network'
+import { DEV_NETWORKS, NETWORK_LABELS, type SolanaNetwork } from './network'
 import { useWallet } from './wallet'
 
 export function NetworkSwitcher() {
@@ -16,7 +16,7 @@ export function NetworkSwitcher() {
     <label className="network-select-label">
       <span className="sr-only">Solana network</span>
       <select aria-label="Solana network" value={wallet.network} onChange={event => wallet.setNetwork(event.target.value as SolanaNetwork)}>
-        {NETWORKS.map(network => <option key={network} value={network}>{NETWORK_LABELS[network]}</option>)}
+        {DEV_NETWORKS.map(network => <option key={network} value={network}>{NETWORK_LABELS[network]}</option>)}
       </select>
     </label>
     <span className={`rpc-health ${wallet.networkHealth.status}`} aria-live="polite" data-testid="rpc-health" aria-label="RPC connection health" title={wallet.networkHealth.error ?? wallet.endpoint}>

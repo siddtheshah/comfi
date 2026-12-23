@@ -182,7 +182,7 @@ export function decodeInvitationPayload(token: string): InvitationPayload {
 /**
  * Generates the sharable link for an invitation token.
  */
-export function generateShareUrl(token: string, baseUrl?: string): string {
+export function generateShareUrl(token: string, baseUrl?: string, network?: SolanaNetwork): string {
   if (!token || typeof token !== 'string') {
     throw new Error('Invitation token must be a non-empty string')
   }
@@ -194,7 +194,8 @@ export function generateShareUrl(token: string, baseUrl?: string): string {
       origin = 'http://localhost:5173'
     }
   }
-  return `${origin.replace(/\/$/, '')}/?invite=${encodeURIComponent(token)}`
+  const dev = network === 'localnet' || network === 'devnet' ? '&dev=true' : ''
+  return `${origin.replace(/\/$/, '')}/?invite=${encodeURIComponent(token)}${dev}`
 }
 
 /**
@@ -297,7 +298,7 @@ export function createInvitation(params: {
   }
 
   const token = encodeInvitationPayload(payload)
-  const shareUrl = generateShareUrl(token, params.baseUrl)
+  const shareUrl = generateShareUrl(token, params.baseUrl, params.network)
   const emailMessage = generateInvitationEmailMessage({
     poolName: payload.poolName,
     poolAddress,

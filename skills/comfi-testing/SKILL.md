@@ -64,12 +64,12 @@ Always verify that invalid inputs throw or reject immediately rather than return
 ```typescript
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { executeAction, formatUsdc } from '../src/backend/localnet.ts'
+import { executeAction, fixtureRpcUrl } from '../src/backend/localnet.ts'
 
-test('formatUsdc rejects invalid atomic inputs rather than evading failures', () => {
-  assert.throws(() => {
-    formatUsdc('invalid-amount')
-  }, { message: /Invalid atomic amount/ })
+test('fixtures reject a non-local RPC', () => {
+  assert.throws(() => fixtureRpcUrl('https://rpc.example'), {
+    message: 'Localnet fixtures require the validator at http://127.0.0.1:8899',
+  })
 })
 
 test('executeAction escalates on missing required poolAddress parameter', async () => {
@@ -91,9 +91,9 @@ When adding or testing new governance proposal types (`ClosePool`, `EvictMember`
 
 ---
 
-## 4. Localnet & Testing Console Integration
+## 4. Localnet Development View
 
-For interactive testing and on-chain verification, use the isolated localnet validator and the dedicated Dev Testing Console.
+For interactive testing and on-chain verification, use the isolated localnet validator and the web app's development view.
 
 ### Step 1: Start and Bootstrap Localnet
 ```bash
@@ -104,15 +104,13 @@ npm run localnet:setup
 npm run localnet:create-test-pool
 ```
 
-### Step 2: Start Dev Testing Console
-```bash
-npm run dev:testing
-```
-Open `http://localhost:5174` to access the Testing Console:
-- Inspect pool state, quorum health, and cycle numbers.
-- Switch between test wallets (`creator`, `member2`, `member3`, `spender`).
-- Test proposals (`SetSpenderLimit`, `ApproveWithdrawal`, `ClosePool`, `EvictMember`, `AdmitMember`).
-- Roll cycles manually or via the keeper script:
+### Step 2: Open the web development view
+
+Run the frontend command printed by Localnet setup to open `/?dev=true`.
+
+- Use **Chain inspector** to inspect the deployment, account data, and transaction logs.
+- Use the pool tabs to inspect quorum, cycles, members, and proposals and submit wallet-signed actions.
+- Roll eligible cycles with the keeper script.
   ```bash
   npm run keeper:crank
   ```

@@ -14,7 +14,7 @@ test('an unreadable stored wallet remains intact until an explicit recovery acti
     return route.fulfill({ json: { jsonrpc: '2.0', id, result } })
   })
 
-  await page.goto('/')
+  await page.goto('/?dev=true')
   await expect(page.getByRole('alert')).toContainText('The in-browser wallet could not be opened')
   await page.getByRole('button', { name: 'Recover wallet' }).click()
   const modal = page.getByRole('dialog')
