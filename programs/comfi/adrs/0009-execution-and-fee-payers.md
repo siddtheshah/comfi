@@ -3,6 +3,7 @@
 ## Status
 
 Accepted — 2026-12-21. Revised 2026-12-23 to limit pool rebates to cycle rollover.
+[ADR 0010](0010-pool-rebate-eligibility.md) defines which pool work qualifies.
 This is the execution and fee-payer model for
 [pool automations](0007-pool-service-automations.md) and
 [member wallets](0008-wallet-funding-and-onboarding.md). Core SOL-vault,
@@ -28,8 +29,8 @@ access policy internally.
 Pool-funded SOL allowances require someone to buy SOL and replenish each
 budget. Requiring ComFi itself to register or enforce automation keepers would
 couple the core protocol to provider operational choices. For pool operations,
-the initiator pays for each transaction. Only permissionless cycle rollover
-qualifies for a governance-set USDC rebate. For automations, ComFi stays
+the initiator pays for each transaction. The pool pays its governance-set
+USDC rebate only through cycle rollover. For automations, ComFi stays
 keeper-agnostic: each automation decides internally whether execution is
 restricted to a dedicated registered keeper or left open to any cranker, with
 callers fronting SOL and optional USDC rewards paid from the automation's own
@@ -45,7 +46,7 @@ grants no authority over funds.
 | Operation | Who authorizes the effect | Who supplies SOL for fees and new accounts | USDC source |
 | --- | --- | --- | --- |
 | Advance a pool cycle with `roll_cycle` | Pool program checks time, cycle and cursor | Cranker submitting the batch | Pool treasury for the optional completion rebate |
-| All other pool operations | Required signers and existing instruction rules | Initiator of each transaction | Only the underlying authorized transfer, if any. No pool rebate. |
+| Opinionated actions and standalone execution outside `roll_cycle` | Required signers and existing instruction rules | Initiator of each transaction | Only the underlying authorized transfer, if any. No pool rebate. |
 | Run a funded automation | Provider program validates its internal keeper policy (registered keeper or open crankers), the operation and any required evidence | Registered keeper (if configured by the automation) or any cranker | Automation's own USDC for service costs and optional rewards |
 
 The submitter supplies SOL up front, including any required account creation
@@ -53,13 +54,12 @@ funding. [Solana charges fees even on failed execution](https://solana.com/devel
 The pool holds no operating SOL balance. Rent-exempt balances remain protected.
 USDC ↔ SOL conversions are confined to user wallets and provider automations.
 
-### Rebate eligible only inside `roll_cycle`
+### Paying the cranker through `roll_cycle`
 
-Rollover captures the ending electorate, applies pending configuration, updates
-members and departures, checks quorum and automatic closure, and resolves
-eligible proposals supplied at the cycle boundary. These steps share one
-rebate. Resolving a vote leaves any subsequent execution subject to its usual
-timelock, cycle delay and authorization checks.
+[ADR 0010](0010-pool-rebate-eligibility.md) classifies both the pool's own
+logic and fulfillment of approved proposals as eligible work. Schedule these
+steps in `roll_cycle` when due, preserving all authorization and timing checks.
+They share a single rollover rebate.
 
 Governance may set a fixed USDC rebate, defaulting to zero. It is independent
 of SOL prices, priority bids and actual fees. Pay at most once per pool and
@@ -73,20 +73,18 @@ claims before enabling payment. Allow completion without payment, including
 during automatic closure or when funds are insufficient. Unpaid completion
 creates no deferred claim. Members can advance the pool if no keeper does.
 
-### Initiator pays for every other pool operation
+### Initiator costs
 
-The wallet submitting each standalone action pays its own fees and account
-creation costs. This includes creating or joining a pool, deposits, member
-updates, proposals, votes, departures, closure tallies and refund claims.
-Standalone `finalize_proposal` earns nothing even when it resolves a proposal
-omitted at rollover. The same applies to all proposal `execute_*` instructions.
-Bundling another instruction with `roll_cycle` never increases the rebate.
+The initiator pays SOL for opinionated actions such as proposing, voting or
+requesting a withdrawal. Anyone submitting a separate instruction also pays
+for that call. Standalone finalization, proposal execution, closure tallies
+and settlements have no independent payout, even if the underlying work
+qualifies for inclusion in rollover.
 
-For separate withdrawals the requester pays for the request and the executor
-pays for settlement, even if governance approved the withdrawal. For automation
-requests the calling wallet pays while the instance authority signs. A funded
-member still submits and pays for `spend_automation`. The authorized USDC
-transfer goes to its specified destination without a caller rebate.
+For automation funding requests the calling wallet pays while the instance
+authority signs. A funded member submits and pays for a separate
+`spend_automation` settlement. The authorized USDC transfer goes to its
+specified destination.
 
 The [one-time enrollment incentive](0008-wallet-funding-and-onboarding.md)
 uses its dedicated USDC budget. The joining wallet pays SOL and earns no

@@ -2,18 +2,21 @@
 
 ## Execution and fees
 
-Follow [ADR 0009](programs/comfi/adrs/0009-execution-and-fee-payers.md). Completed entries record earlier work, including designs since replaced.
+Follow [ADR 0010](programs/comfi/adrs/0010-pool-rebate-eligibility.md) for eligibility and [ADR 0009](programs/comfi/adrs/0009-execution-and-fee-payers.md) for payment. Completed entries record earlier work, including designs since replaced.
 
-| Pool operation | Who pays SOL for fees and account creation | Pool rebate |
+| Pool operation | Examples | Who pays |
 | --- | --- | --- |
-| Work performed inside `roll_cycle` (electorate snapshot, pending configuration, member updates, quorum checks, automatic closure and eligible proposal resolution) | The cranker submitting each batch | Only the cranker who completes the rollover can receive the optional USDC rebate, once per pool and ending cycle. |
-| Every other action, including joining, depositing, proposing, voting, standalone finalization or execution, separate withdrawal requests and settlements, closure tallies and refund claims | The initiator of each transaction | None, even for approved actions or instructions submitted alongside `roll_cycle`. |
+| Rebate eligible — fulfills an approved proposal or runs the pool's own logic | Apply approved changes, settle a specifically approved withdrawal, finalize votes, update member funding, check quorum, tally closure claims | Schedule in `roll_cycle`. Each cranker fronts SOL. Only the completing cranker can receive the optional USDC rebate, once per pool and ending cycle. |
+| Opinionated — expresses a choice or exercises discretion | Propose, vote, join, deposit, leave, request a withdrawal, spend under a cap, claim a personal refund | Initiator pays SOL. No pool rebate. |
+
+Separate execution is always initiator-paid, including a standalone settlement of an approved withdrawal. Only work performed inside `roll_cycle` contributes to the rebate.
 
 - [x] [Completed: Codex-Execution] Record the execution and fee-payer decision, revise ADRs 0007 and 0008, and plan the automation, pool and wallet changes.
 - [x] [Completed: Codex-Pool-Rebates] Classify pool operations in the task list and ADR 0009. Restrict pool rebates to work performed in `roll_cycle`, payable to the cranker. The initiator pays for every standalone action, including proposing, voting and separate withdrawals.
-- [ ] [Claimed: Codex-Rebate-ADR | Deadline: 2026-12-23T21:00:00Z] Record ADR 0010 and align ADR 0009 and the backlog. Fulfilling approved proposals and running the pool's own rules qualify for a rollover rebate. Opinionated actions are initiator-paid.
+- [x] [Completed: Codex-Rebate-ADR] Record ADR 0010 and align ADR 0009 and the backlog. Fulfilling approved proposals and running the pool's own rules qualify for a rollover rebate. Opinionated actions are initiator-paid.
 - [ ] [Claimed: Subagent-Rollover-Reward | Deadline: 2026-12-21T22:28:00Z] Add a governance-set USDC rebate to `roll_cycle` (default zero). Pay the completing cranker's verified account at most once per pool and ending cycle. Record a pool expense and protect surplus, eviction escrow, refunds and closure claims. Test multiple batches, competing crankers, retries, insufficient funds, automatic closure and unpaid completion without a later claim.
-- [ ] Verify standalone pool operations never earn a rebate. Cover proposal creation, voting, `finalize_proposal`, proposal `execute_*` instructions, `tally_closure_claims` and separate member and automation withdrawals (capped or approved). Check the initiator pays SOL, authorized transfers remain intact and cranking confers no membership, voting or spending rights.
+- [ ] Schedule due pool logic and approved proposal fulfillment in bounded `roll_cycle` batches. Cover proposal finalization and execution, exact approved member and automation withdrawals, and closure tallies. Handle the closing state without reopening the pool or advancing a closed cycle. Preserve required signers, timelocks, cycle delays, locks and replay protection.
+- [ ] Test that rollover covers applying an approved limit and settling a specifically approved withdrawal. Verify that requests, votes, proposals and discretionary spending under a cap earn nothing. Check that separate calls (`finalize_proposal`, `execute_*`, `spend`, `spend_automation` and `tally_closure_claims`) earn no rebate even when bundled with rollover. Cranking must grant no membership, voting or spending rights.
 - [ ] Keep the pool keeper (`scripts/crank-keeper.mjs`) focused on `roll_cycle`. Replace lamport-reimbursement messaging in the keeper, console and web views. Show each batch's SOL payer, potential completion rebate and actual USDC payout. Show initiator costs and no rebate for standalone actions. Reconcile uncertain submissions against on-chain state before retrying.
 
 ## Wallets and onboarding
