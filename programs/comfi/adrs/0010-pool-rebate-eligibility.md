@@ -158,21 +158,25 @@ In the last row each cycle 7 member records 28 USDC of benefit, including
 0.50 USDC for the rebate. At the same rate, 16 completed operations would
 reach the 3 USDC cap, assuming enough funds remain.
 
-### Rollover storage and upgrade
+### Rollover storage and rollout
 
-Store rollover progress in a versioned PDA keyed by the pool. Keep the
-existing pool, member, proposal, request and cycle electorate layouts,
-including the closure tally at offset 559 in the 616-byte pool account.
+No pools have been deployed on mainnet. Release ADR 0010 on fresh
+deployments and regenerate development fixtures with matching IDLs and
+decoders. Pool migrations, legacy rollover recovery and backward-compatible
+account decoding are outside the rollout scope.
+
+Store rollover progress in a PDA keyed by the pool. Pool account layouts
+may change with the corresponding updates to clients and fixtures.
 Store withdrawal outcomes separately, keyed by the approval proposal. A
 failed outcome links to its successor proposal when one is created. Vote
 receipts remain scoped to the proposal ID.
 
 Use the pool's `next_proposal_id` as the upper bound of the inventory.
 Member and automation proposals allocate contiguous IDs from the same
-counter. Store the next unindexed ID and a paged list of
-unresolved IDs. At the first inventory build, scan from zero in bounded
-batches. At later rollovers, scan the new ID range and revisit the unresolved
-list. Skip terminal proposals after reading their state and retire their
+counter. Initialize the next unindexed ID to zero and the paged inventory
+of unresolved IDs to empty. At each rollover, scan the new ID range in
+bounded batches and revisit the unresolved list. Skip terminal proposals
+after reading their state and retire their
 entries during the scan so ordinary rollovers do not repeat all proposal
 history. Standalone finalization or execution between rollovers is picked
 up from the proposal's latest committed state. Persist each cursor advance
@@ -201,26 +205,13 @@ The submitting cranker supplies rent for rollover progress, inventory pages,
 and the records and proposal accounts created during rollover. Reuse the
 progress account and inventory storage. Rent remains separate from the USDC
 rebate. Persist the last completed cycle and its payout outcome so restarting
-the process cannot pay it again. Keep historical electorate accounts and
-existing closure claim records available.
+the process cannot pay it again. Keep electorate snapshots and closure
+claim records available for the operations that rely on them.
 
-New pools begin with an empty inventory. For an existing pool, finish any
-legacy member batch already in flight before starting inventory bootstrap.
-Bootstrap validates a contiguous prefix of canonical proposals and reads
-their existing state. Queued, open and executable proposals remain in the inventory.
-Executed and rejected proposals stay historical. Keep pending requests and
-their existing approvals and receipts intact. Reconcile any IDs created
-during bootstrap. Activate the new path only in a transaction that verifies
-the index has caught up to the pool's current proposal counter. Check the existing closure
-tally initialization independently, and preserve claims already snapshotted
-or paid. Previously closed pools keep their terminal state and cannot earn
-a new rollover rebate.
-
-Activate rollover-only settlement with the new instruction accounts,
-planner and keeper together. The upgrade tests must cover interrupted
-inventory bootstrap, concurrent crankers, proposal creation and terminal
-transitions between batches, zero proposals, old approvals and a legacy
-rollover resumed before activation.
+Ship rollover-only settlement with its instruction accounts, planner and
+keeper. On fresh pools, verify empty inventories, interrupted inventory
+scans, concurrent crankers, proposal transitions between rollovers and
+approvals that remain pending across cycles.
 
 ## Threat Model and Attack Mitigations
 
