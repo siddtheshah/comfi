@@ -1,12 +1,26 @@
 # ComFi Web Application Issues & Misalignment Report
 
+The following dispositions were verified against `next-release`. Backend and UserAccount findings are tracked in the [root findings log](../../ISSUES.md).
+
+| Finding | Disposition |
+| --- | --- |
+| COMFI-WEB-01 | Addressed. The inviter's wallet signs an on-chain admission proposal, and the invitation tracks the confirmed proposal. [Invitation workflow](src/useInvitations.ts) |
+| COMFI-WEB-04 | Deferred to the browser extension. The web panel explains that its current mode is advisory. [Copilot plan](../../TASKLIST.md#copilot-browser-extension) |
+| COMFI-WEB-05 | Addressed. Governance evaluations record recommendations or policy decisions. Older entries that claimed execution display as unverified. [Evaluation engine](src/copilot-engine.ts) |
+| COMFI-WEB-06 | Addressed for the advisory release. The web panel offers recommendations and omits unavailable execution controls. Transaction permissions are tracked in the [Copilot plan](../../TASKLIST.md#copilot-browser-extension). |
+| COMFI-WEB-08 | Addressed. The Treasury tab displays cycle spending limits, pending withdrawals, and spend history from the chain. [Treasury view](src/TreasuryView.tsx) |
+| COMFI-WEB-09 | Addressed. The wallet shows clipboard errors and confirms a copy after the write succeeds. [Wallet manager](src/WalletModal.tsx) |
+| COMFI-WEB-10 | Addressed. The invitation form displays submission errors, including an inviter attempting to accept their own invitation. [Invitation form](src/InviteAcceptanceView.tsx) |
+
+## Original audit
+
 This document details critical, high, medium, and architectural misalignments, bugs, and design discrepancies identified in [`apps/web`](../../apps/web) relative to the Solana smart contract, [`TASKLIST.md`](../../TASKLIST.md), and workspace verification rules.
 
 Audited on `next-release` at `d7968cc` (2026-10-29). Removed historical COMFI-WEB-02 and COMFI-WEB-03: browser-wallet localnet pool creation and signing now use `PoolAccountSetup`/`pool-setup.ts`. Public-cluster UserAccount setup remains explicitly deferred. The November 30, 2026 review removed COMFI-WEB-07 after the People tab added the member directory, vouch lineage, and lifecycle controls in `ab31db3`. The People tab now supports signed deposits and direct joins for open-admission pools, and shows confirmed deposits from available network transaction history. Backend and UserAccount findings are tracked in the [root audit](../../ISSUES.md).
 
 ---
 
-## Executive Summary
+### Status at the time of the audit
 
 | Issue ID | Severity | Category | Description | Status |
 | :--- | :--- | :--- | :--- | :--- |
@@ -20,7 +34,7 @@ Audited on `next-release` at `d7968cc` (2026-10-29). Removed historical COMFI-WE
 
 ---
 
-## Detailed Findings
+### Detailed findings from the original audit
 
 ---
 

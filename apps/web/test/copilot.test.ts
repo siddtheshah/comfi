@@ -127,7 +127,7 @@ test('validateAuditEntry validates entry structure and score boundaries', () => 
 test('config storage loads defaults and persists updates', () => {
   const storage = createMockStorage()
   const initial = loadCopilotConfig(storage)
-  assert.equal(initial.tier, 'supervised')
+  assert.equal(initial.tier, 'advisory')
   assert.equal(initial.toggles.autoRollCycle, true)
 
   const customConfig: CopilotConfig = {
@@ -262,7 +262,7 @@ test('evaluatePoolGovernance Tier 1 (Advisory Mode) issues recommendations witho
   assert.equal(propExec?.confidenceScore, 94)
 })
 
-test('evaluatePoolGovernance Tier 2 (Supervised Automation) auto-executes routine and prompts high-impact', () => {
+test('evaluatePoolGovernance records supervised recommendations and approval requirements', () => {
   const now = 10000
   const pool: CopilotPoolSnapshot = {
     id: 'pool-2',
@@ -323,16 +323,16 @@ test('evaluatePoolGovernance Tier 2 (Supervised Automation) auto-executes routin
 
   const decisions = evaluatePoolGovernance(pool, supervisedConfig, now)
 
-  // Overdue cycle auto-rolls
+  // Overdue cycle rollover recommendation
   const cycleRoll = decisions.find(d => d.actionType === 'roll_cycle')
   assert.ok(cycleRoll)
-  assert.equal(cycleRoll?.status, 'executed')
+  assert.equal(cycleRoll?.status, 'recommended')
   assert.equal(cycleRoll?.confidenceScore, 98)
 
-  // Routine proposal #10 auto-executes
+  // Routine proposal #10 execution recommendation
   const routineProp = decisions.find(d => d.proposalId === 10)
   assert.ok(routineProp)
-  assert.equal(routineProp?.status, 'executed')
+  assert.equal(routineProp?.status, 'recommended')
   assert.equal(routineProp?.confidenceScore, 96)
 
   // High-impact proposal #11 prompts approval
@@ -341,14 +341,14 @@ test('evaluatePoolGovernance Tier 2 (Supervised Automation) auto-executes routin
   assert.equal(highImpactProp?.status, 'pending_approval')
   assert.equal(highImpactProp?.confidenceScore, 92)
 
-  // Lineage candidate auto-votes YES
+  // Lineage candidate vote recommendation
   const lineageVote = decisions.find(d => d.proposalId === 12 && d.actionType === 'vote_proposal')
   assert.ok(lineageVote)
-  assert.equal(lineageVote?.status, 'executed')
+  assert.equal(lineageVote?.status, 'recommended')
   assert.equal(lineageVote?.confidenceScore, 93)
 })
 
-test('evaluatePoolGovernance Tier 3 (Autonomous Delegation) cranks cycle and executes passed proposals', () => {
+test('evaluatePoolGovernance records recommendations even when the stored policy allows delegation', () => {
   const now = 20000
   const pool: CopilotPoolSnapshot = {
     id: 'pool-3',
@@ -390,17 +390,17 @@ test('evaluatePoolGovernance Tier 3 (Autonomous Delegation) cranks cycle and exe
 
   const cycleRoll = decisions.find(d => d.actionType === 'roll_cycle')
   assert.ok(cycleRoll)
-  assert.equal(cycleRoll?.status, 'executed')
+  assert.equal(cycleRoll?.status, 'recommended')
   assert.equal(cycleRoll?.confidenceScore, 99)
 
   const propExec = decisions.find(d => d.actionType === 'execute_proposal')
   assert.ok(propExec)
-  assert.equal(propExec?.status, 'executed')
+  assert.equal(propExec?.status, 'recommended')
   assert.equal(propExec?.confidenceScore, 98)
 
   const refundClaim = decisions.find(d => d.actionType === 'claim_refund')
   assert.ok(refundClaim)
-  assert.equal(refundClaim?.status, 'executed')
+  assert.equal(refundClaim?.status, 'recommended')
   assert.equal(refundClaim?.confidenceScore, 99)
 })
 
@@ -445,6 +445,9 @@ test('processCopilotQuery handles quorum, proposals, cycle, tier, and help queri
   const execRes = processCopilotQuery('Execute passed proposals', pool)
   assert.match(execRes.text, /Proposal #1/)
   assert.equal(execRes.actionSuggestion?.actionType, 'execute_proposal')
+
+  const crankRes = processCopilotQuery('Crank', pool)
+  assert.match(crankRes.text, /Review the proposal in Governance to execute it/)
 
   // Cycle query
   const cycleRes = processCopilotQuery('What is our cycle deadline?', pool)

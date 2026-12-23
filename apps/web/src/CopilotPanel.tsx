@@ -4,23 +4,17 @@ import type { PoolItem } from './data'
 import { formatUsdc, quorumHealth } from './solana'
 import { AiBridgesPanel } from './AiBridgesPanel'
 import type {
-  AutonomyTier,
-  CapabilityToggles,
-  CopilotConfig,
   CopilotMessage,
   CopilotPoolSnapshot,
   DecisionAuditEntry,
 } from './copilot-types'
 import {
-  DEFAULT_CAPABILITY_TOGGLES,
-  DEFAULT_COPILOT_CONFIG,
   appendAuditEntry,
   clearAuditLog,
   evaluatePoolGovernance,
   loadAuditLog,
   loadCopilotConfig,
   processCopilotQuery,
-  saveCopilotConfig,
 } from './copilot-engine'
 
 interface CopilotPanelProps {
@@ -32,8 +26,6 @@ interface CopilotPanelProps {
   programId?: string
   walletConnected: boolean
   walletAddress?: string
-  onExecuteProposal?: (proposalId: number) => Promise<void> | void
-  onRollCycle?: () => Promise<void> | void
 }
 
 type Tab = 'chat' | 'bridges' | 'autonomy' | 'audit' | 'insights'
@@ -47,11 +39,9 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
   programId,
   walletConnected,
   walletAddress,
-  onExecuteProposal,
-  onRollCycle,
 }) => {
   const [tab, setTab] = useState<Tab>('chat')
-  const [config, setConfig] = useState<CopilotConfig>(() => ({ ...loadCopilotConfig(), tier: 'advisory' }))
+  const [config] = useState(() => ({ ...loadCopilotConfig(), tier: 'advisory' as const }))
   const [auditLog, setAuditLog] = useState<DecisionAuditEntry[]>(() => loadAuditLog())
   const [queryInput, setQueryInput] = useState('')
   const [messages, setMessages] = useState<CopilotMessage[]>([
@@ -89,36 +79,12 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
     }
   }, [selectedPool])
 
-  // Save config changes
-  const updateConfig = (newConfig: CopilotConfig) => {
-    setConfig(newConfig)
-    saveCopilotConfig(newConfig)
-  }
-
-  const setTier = (tier: AutonomyTier) => {
-    if (tier !== 'advisory') {
-      setActionNotice('Automation is unavailable until transaction signing is connected.')
-      return
-    }
-    updateConfig({ ...config, tier })
-  }
-
-  const toggleCapability = (key: keyof CapabilityToggles) => {
-    updateConfig({
-      ...config,
-      toggles: {
-        ...config.toggles,
-        [key]: !config.toggles[key],
-      },
-    })
-  }
-
   const handleClearAudit = () => {
     clearAuditLog()
     setAuditLog([])
   }
 
-  // Run autonomous governance evaluation
+  // Review the loaded pool metrics
   const runEvaluation = () => {
     if (!poolSnapshot) {
       setActionNotice('Please select an active pool to evaluate.')
@@ -135,7 +101,7 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
           currentLogs = appendAuditEntry(d)
         }
         setAuditLog(currentLogs)
-        setActionNotice(`Evaluated ${decisions.length} decision(s) across quorum, cycles, and proposals.`)
+        setActionNotice(`Recorded ${decisions.length} recommendation(s) from the loaded pool metrics.`)
       }
     } finally {
       setEvaluating(false)
@@ -193,36 +159,6 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
     setQueryInput(prompt)
   }
 
-  // Handle 1-click execution from copilot recommendations
-  const handleExecuteSuggestion = async (suggestion: { label: string; actionType: DecisionAuditEntry['actionType']; proposalId?: number }) => {
-    setActionNotice(`Executing ${suggestion.label}…`)
-    try {
-      if (suggestion.actionType === 'roll_cycle' && onRollCycle) {
-        await onRollCycle()
-      } else if (suggestion.actionType === 'execute_proposal' && suggestion.proposalId != null && onExecuteProposal) {
-        await onExecuteProposal(suggestion.proposalId)
-      } else {
-        throw new Error('Transaction signing is not connected. No transaction has been submitted.')
-      }
-      const entry: DecisionAuditEntry = {
-        id: `audit-exec-${Date.now()}`,
-        timestamp: Date.now(),
-        tier: config.tier,
-        actionType: suggestion.actionType,
-        title: `Executed: ${suggestion.label}`,
-        rationale: 'User triggered 1-click execution directly via Copilot suggestion.',
-        confidenceScore: 99,
-        status: 'executed',
-        poolId: poolSnapshot?.id,
-        proposalId: suggestion.proposalId,
-      }
-      setAuditLog(appendAuditEntry(entry))
-      setActionNotice(`Successfully executed: ${suggestion.label}`)
-    } catch (err: unknown) {
-      setActionNotice(err instanceof Error ? err.message : String(err))
-    }
-  }
-
   // Keyboard shortcut ESC
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -234,12 +170,6 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
 
   if (!isOpen) return null
 
-  const tierBadges = {
-    advisory: { label: 'Tier 1: Advisory (Low Risk)', color: '#3182ce', bg: '#ebf8ff' },
-    supervised: { label: 'Tier 2: Supervised (Medium Risk)', color: '#2b6cb0', bg: '#edf2f7' },
-    autonomous: { label: 'Tier 3: Autonomous (Full Delegation)', color: '#276749', bg: '#e6fffa' },
-  }
-
   return (
     <div className="copilot-overlay" data-testid="copilot-panel">
       <div className="copilot-container">
@@ -250,18 +180,10 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
             <div>
               <div className="copilot-brand-title">
                 <h2>ComFi Copilot</h2>
-                <span
-                  className="copilot-tier-pill"
-                  style={{
-                    color: tierBadges[config.tier].color,
-                    backgroundColor: tierBadges[config.tier].bg,
-                  }}
-                >
-                  {tierBadges[config.tier].label}
-                </span>
+                <span className="copilot-tier-pill" style={{ color: '#3182ce', backgroundColor: '#ebf8ff' }}>Advisory</span>
               </div>
               <p className="copilot-subtitle">
-                Autonomous Delegated Pool Assistant · {networkName}
+                Pool Assistant · {networkName}
               </p>
             </div>
           </div>
@@ -270,7 +192,7 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
               className="copilot-eval-btn"
               onClick={runEvaluation}
               disabled={evaluating}
-              title="Audit quorum, cycles, and proposals"
+              title="Review quorum and cycle metrics"
             >
               ⚡ {evaluating ? 'Analyzing…' : 'Run Audit'}
             </button>
@@ -325,7 +247,7 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
 
         {/* Content Body */}
         <div className="copilot-body">
-          <p className="copilot-section-desc">Advisory only. Proposals and member refunds are not loaded; transaction signing is not connected.</p>
+          <p className="copilot-section-desc">Advisory only. Proposals and member refunds are not loaded. Transaction signing is unavailable.</p>
           {/* TAB 1: Conversational Chat */}
           {tab === 'chat' && (
             <div className="copilot-chat-view">
@@ -341,17 +263,6 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
                       )}
                     </div>
                     <p className="copilot-msg-text">{msg.text}</p>
-                    {msg.actionSuggestion && (
-                      <div className="copilot-msg-action">
-                        <button
-                          className="copilot-action-exec-btn"
-                          disabled={!onRollCycle && !onExecuteProposal}
-                          onClick={() => handleExecuteSuggestion(msg.actionSuggestion!)}
-                        >
-                          ▶ {msg.actionSuggestion.label}
-                        </button>
-                      </div>
-                    )}
                   </div>
                 ))}
               </div>
@@ -367,18 +278,6 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
                 </button>
                 <button
                   className="copilot-chip"
-                  onClick={() => handleSuggestedPrompt('Are there pending proposals to vote on?')}
-                >
-                  Pending proposals to vote on?
-                </button>
-                <button
-                  className="copilot-chip"
-                  onClick={() => handleSuggestedPrompt('Execute passed proposals')}
-                >
-                  Execute passed proposals
-                </button>
-                <button
-                  className="copilot-chip"
                   onClick={() => handleSuggestedPrompt('What is our cycle deadline?')}
                 >
                   Cycle deadline
@@ -390,7 +289,7 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
                 <input
                   type="text"
                   className="copilot-chat-input"
-                  placeholder="Ask Copilot about quorum, proposals, cycle renewals…"
+                  placeholder="Ask Copilot about quorum or cycle deadlines…"
                   value={queryInput}
                   onChange={e => setQueryInput(e.target.value)}
                 />
@@ -409,138 +308,14 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
             />
           )}
 
-          {/* TAB 2: Autonomy & Risk Settings */}
           {tab === 'autonomy' && (
-            <div className="copilot-settings-view">
-              <section className="copilot-section">
-                <h3 className="copilot-section-title">Autonomy & Risk Tiers</h3>
-                <p className="copilot-section-desc">
-                  Select the level of autonomous authority granted to ComFi Copilot for executing
-                  smart contract instructions on your behalf.
-                </p>
-
-                <div className="copilot-tiers-grid">
-                  {/* Tier 1 */}
-                  <div
-                    className={`copilot-tier-card ${config.tier === 'advisory' ? 'selected' : ''}`}
-                    onClick={() => setTier('advisory')}
-                  >
-                    <div className="copilot-tier-card-head">
-                      <span className="copilot-tier-name">Tier 1: Advisory Mode</span>
-                      <span className="copilot-risk-badge low">Low Risk / Zero Autonomy</span>
-                    </div>
-                    <p className="copilot-tier-desc">
-                      Proactively monitors pool metrics, flags quorum drops, highlights executable
-                      proposals, and recommends votes without executing transactions.
-                    </p>
-                  </div>
-
-                  {/* Tier 2 */}
-                  <div
-                    className={`copilot-tier-card ${config.tier === 'supervised' ? 'selected' : ''}`}
-                    onClick={() => setTier('supervised')}
-                  >
-                    <div className="copilot-tier-card-head">
-                      <span className="copilot-tier-name">Tier 2: Supervised Automation</span>
-                      <span className="copilot-risk-badge med">Medium Risk / Semi-Autonomous</span>
-                    </div>
-                    <p className="copilot-tier-desc">
-                      Auto-votes on recurring routine proposals matching user rules, auto-rolls overdue
-                      cycles, and prompts for approval on large spends, evictions, or config modifications.
-                    </p>
-                  </div>
-
-                  {/* Tier 3 */}
-                  <div
-                    className={`copilot-tier-card ${config.tier === 'autonomous' ? 'selected' : ''}`}
-                    onClick={() => setTier('autonomous')}
-                  >
-                    <div className="copilot-tier-card-head">
-                      <span className="copilot-tier-name">Tier 3: Autonomous Delegation</span>
-                      <span className="copilot-risk-badge high">High Risk / Full Autonomy</span>
-                    </div>
-                    <p className="copilot-tier-desc">
-                      Automatically cranks cycle rolls, executes passed proposals, and auto-vouches
-                      verified invited candidate addresses via the webhook pipeline.
-                    </p>
-                  </div>
-                </div>
-              </section>
-
-              <section className="copilot-section">
-                <h3 className="copilot-section-title">Granular Capability Toggles</h3>
-                <p className="copilot-section-desc">
-                  Configure specific permissions delegated to the Copilot background crank.
-                </p>
-
-                <div className="copilot-toggles-list">
-                  <label className="copilot-toggle-item">
-                    <input
-                      type="checkbox"
-                      disabled
-                      checked={config.toggles.autoRollCycle}
-                      onChange={() => toggleCapability('autoRollCycle')}
-                    />
-                    <div>
-                      <strong>Auto-roll cycle when deadline passes</strong>
-                      <small>Executes cycle advance immediately upon voting period deadline expiry.</small>
-                    </div>
-                  </label>
-
-                  <label className="copilot-toggle-item">
-                    <input
-                      type="checkbox"
-                      disabled
-                      checked={config.toggles.autoExecutePassedProposals}
-                      onChange={() => toggleCapability('autoExecutePassedProposals')}
-                    />
-                    <div>
-                      <strong>Auto-execute passed proposals</strong>
-                      <small>Dispatches execution transactions for proposals meeting threshold.</small>
-                    </div>
-                  </label>
-
-                  <label className="copilot-toggle-item">
-                    <input
-                      type="checkbox"
-                      disabled
-                      checked={config.toggles.autoVouchCandidates}
-                      onChange={() => toggleCapability('autoVouchCandidates')}
-                    />
-                    <div>
-                      <strong>Auto-vouch invited candidates from webhook responses</strong>
-                      <small>Signs admit vouches for accepted candidate invite links automatically.</small>
-                    </div>
-                  </label>
-
-                  <label className="copilot-toggle-item">
-                    <input
-                      type="checkbox"
-                      disabled
-                      checked={config.toggles.autoVoteLineageYes}
-                      onChange={() => toggleCapability('autoVoteLineageYes')}
-                    />
-                    <div>
-                      <strong>Auto-vote YES on vouched candidates in user lineage</strong>
-                      <small>Backs network partners with automated affirmative governance votes.</small>
-                    </div>
-                  </label>
-
-                  <label className="copilot-toggle-item">
-                    <input
-                      type="checkbox"
-                      disabled
-                      checked={config.toggles.autoClaimSurplusRefund}
-                      onChange={() => toggleCapability('autoClaimSurplusRefund')}
-                    />
-                    <div>
-                      <strong>Auto-claim surplus or refund upon pool closure</strong>
-                      <small>Collects pro-rata surplus escrows to your wallet during pool sunset.</small>
-                    </div>
-                  </label>
-                </div>
-              </section>
-            </div>
+            <section className="copilot-section">
+              <h3 className="copilot-section-title">Advisory mode</h3>
+              <p className="copilot-section-desc">
+                Copilot reviews pool metrics and recommends actions. Supervised and autonomous modes are
+                planned for the browser extension and require wallet permissions.
+              </p>
+            </section>
           )}
 
           {/* TAB 3: Decision & Audit Log */}
@@ -548,10 +323,9 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
             <div className="copilot-audit-view">
               <div className="copilot-audit-head">
                 <div>
-                  <h3 className="copilot-section-title">Autonomous Decision & Audit Log</h3>
+                  <h3 className="copilot-section-title">Copilot Audit Log</h3>
                   <p className="copilot-section-desc">
-                    Real-time immutable log of evaluated governance conditions, confidence scores, and
-                    dispatched transactions.
+                    Recommendations stored in this browser.
                   </p>
                 </div>
                 {auditLog.length > 0 && (
@@ -570,29 +344,33 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
                 </div>
               ) : (
                 <div className="copilot-audit-stream">
-                  {auditLog.map(entry => (
-                    <div key={entry.id} className={`copilot-audit-entry ${entry.status}`}>
-                      <div className="copilot-audit-entry-top">
-                        <span className={`copilot-status-badge ${entry.status}`}>
-                          {entry.status.toUpperCase()}
-                        </span>
-                        <strong className="copilot-audit-title">{entry.title}</strong>
-                        <span className="copilot-audit-time">
-                          {new Date(entry.timestamp).toLocaleTimeString()}
-                        </span>
+                  {auditLog.map(entry => {
+                    const unverified = entry.status === 'executed'
+                    const status = unverified ? 'unverified' : entry.status
+                    return (
+                      <div key={entry.id} className={`copilot-audit-entry ${status}`}>
+                        <div className="copilot-audit-entry-top">
+                          <span className={`copilot-status-badge ${status}`}>
+                            {status.toUpperCase()}
+                          </span>
+                          <strong className="copilot-audit-title">{unverified ? 'Previous execution record' : entry.title}</strong>
+                          <span className="copilot-audit-time">
+                            {new Date(entry.timestamp).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        <p className="copilot-audit-rationale">{unverified ? 'This record has no on-chain confirmation.' : entry.rationale}</p>
+                        <div className="copilot-audit-meta">
+                          <span className="copilot-score-chip">
+                            Confidence: <b>{entry.confidenceScore}%</b>
+                          </span>
+                          <span className="copilot-tier-chip">Tier: {entry.tier}</span>
+                          {entry.proposalId != null && (
+                            <span className="copilot-prop-chip">Proposal #{entry.proposalId}</span>
+                          )}
+                        </div>
                       </div>
-                      <p className="copilot-audit-rationale">{entry.rationale}</p>
-                      <div className="copilot-audit-meta">
-                        <span className="copilot-score-chip">
-                          Confidence: <b>{entry.confidenceScore}%</b>
-                        </span>
-                        <span className="copilot-tier-chip">Tier: {entry.tier}</span>
-                        {entry.proposalId != null && (
-                          <span className="copilot-prop-chip">Proposal #{entry.proposalId}</span>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
             </div>

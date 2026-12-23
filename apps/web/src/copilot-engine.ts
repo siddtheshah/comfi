@@ -16,7 +16,7 @@ export const DEFAULT_CAPABILITY_TOGGLES: CapabilityToggles = {
 }
 
 export const DEFAULT_COPILOT_CONFIG: CopilotConfig = {
-  tier: 'supervised',
+  tier: 'advisory',
   toggles: { ...DEFAULT_CAPABILITY_TOGGLES },
   autoCrankEnabled: true,
 }
@@ -154,8 +154,7 @@ export function isHighImpactProposal(actionType: string): boolean {
 }
 
 /**
- * Autonomous and delegated decision engine that continuously audits pool governance,
- * proposals, cycle deadlines, quorum health, and member vouches.
+ * Evaluates a governance snapshot and returns local recommendations and policy decisions.
  */
 export function evaluatePoolGovernance(
   pool: CopilotPoolSnapshot,
@@ -220,10 +219,10 @@ export function evaluatePoolGovernance(
             timestamp: nowSeconds * 1000,
             tier: config.tier,
             actionType: 'roll_cycle',
-            title: `Auto-Rolled Overdue Cycle #${pool.currentCycle}`,
-            rationale: `Overdue cycle (${Math.floor(overdueSeconds / 60)}m elapsed) detected. Supervised automation crank executed cycle advance per user toggle.`,
+            title: `Recommend Rolling Overdue Cycle #${pool.currentCycle}`,
+            rationale: `Overdue cycle (${Math.floor(overdueSeconds / 60)}m elapsed) detected. Supervised policy recommends a cycle advance.`,
             confidenceScore: 98,
-            status: 'executed',
+            status: 'recommended',
             poolId: pool.id,
             poolAddress: pool.address,
             details: { currentCycle: pool.currentCycle, overdueSeconds },
@@ -249,10 +248,10 @@ export function evaluatePoolGovernance(
             timestamp: nowSeconds * 1000,
             tier: config.tier,
             actionType: 'roll_cycle',
-            title: `Autonomous Crank: Advanced Cycle #${pool.currentCycle}`,
-            rationale: `Autonomous agent detected overdue cycle deadline. Cranked cycle advance transaction without requiring user manual intervention.`,
+            title: `Recommend Advancing Cycle #${pool.currentCycle}`,
+            rationale: `The cycle deadline has passed. Policy recommends a cycle advance.`,
             confidenceScore: 99,
-            status: 'executed',
+            status: 'recommended',
             poolId: pool.id,
             poolAddress: pool.address,
             details: { currentCycle: pool.currentCycle, overdueSeconds },
@@ -282,7 +281,6 @@ export function evaluatePoolGovernance(
       const isExecutable = prop.state === 'Executable' || (isPassed && prop.state === 'Open')
 
       if (isExecutable && prop.state !== 'Executed' && prop.state !== 'Rejected') {
-        const isRoutine = prop.isRoutine || isRoutineProposal(prop.actionType)
         const isHighImpact = isHighImpactProposal(prop.actionType)
 
         if (config.tier === 'advisory') {
@@ -292,7 +290,7 @@ export function evaluatePoolGovernance(
             tier: config.tier,
             actionType: 'execute_proposal',
             title: `Proposal #${prop.id} Ready: ${prop.actionType}`,
-            rationale: `Proposal #${prop.id} reached required threshold (${prop.yesVotes}/${prop.voteThreshold} votes). Advisory mode recommends 1-click execution.`,
+            rationale: `Proposal #${prop.id} reached required threshold (${prop.yesVotes}/${prop.voteThreshold} votes). Review the proposal in Governance to execute it.`,
             confidenceScore: 94,
             status: 'recommended',
             proposalId: prop.id,
@@ -320,10 +318,10 @@ export function evaluatePoolGovernance(
               timestamp: nowSeconds * 1000,
               tier: config.tier,
               actionType: 'execute_proposal',
-              title: `Auto-Executed Routine Proposal #${prop.id}`,
-              rationale: `Routine proposal #${prop.id} (${prop.actionType}) satisfied threshold (${prop.yesVotes}/${prop.voteThreshold}). Executed autonomously under supervised policy.`,
+              title: `Recommend Executing Proposal #${prop.id}`,
+              rationale: `Proposal #${prop.id} (${prop.actionType}) satisfied threshold (${prop.yesVotes}/${prop.voteThreshold}). Supervised policy recommends execution.`,
               confidenceScore: 96,
-              status: 'executed',
+              status: 'recommended',
               proposalId: prop.id,
               poolId: pool.id,
               poolAddress: pool.address,
@@ -350,10 +348,10 @@ export function evaluatePoolGovernance(
               timestamp: nowSeconds * 1000,
               tier: config.tier,
               actionType: 'execute_proposal',
-              title: `Autonomous Execution: Proposal #${prop.id}`,
-              rationale: `Autonomous delegation dispatched execution instruction for passed proposal #${prop.id} (${prop.actionType}) meeting threshold requirements.`,
+              title: `Recommend Executing Proposal #${prop.id}`,
+              rationale: `Policy recommends executing passed proposal #${prop.id} (${prop.actionType}) meeting threshold requirements.`,
               confidenceScore: 98,
-              status: 'executed',
+              status: 'recommended',
               proposalId: prop.id,
               poolId: pool.id,
               poolAddress: pool.address,
@@ -384,10 +382,10 @@ export function evaluatePoolGovernance(
             timestamp: nowSeconds * 1000,
             tier: config.tier,
             actionType: 'vote_proposal',
-            title: `Auto-Voted YES: Vouched Candidate #${prop.id}`,
-            rationale: `Candidate admission #${prop.id} was vouched by lineage partner ${prop.vouchedBy.slice(0, 4)}…${prop.vouchedBy.slice(-4)}. Auto-vote YES cast per lineage policy.`,
+            title: `Recommend YES on Vouched Candidate #${prop.id}`,
+            rationale: `Candidate admission #${prop.id} was vouched by lineage partner ${prop.vouchedBy.slice(0, 4)}…${prop.vouchedBy.slice(-4)}. Lineage policy recommends voting YES.`,
             confidenceScore: 93,
-            status: 'executed',
+            status: 'recommended',
             proposalId: prop.id,
             poolId: pool.id,
             poolAddress: pool.address,
@@ -419,10 +417,10 @@ export function evaluatePoolGovernance(
         timestamp: nowSeconds * 1000,
         tier: config.tier,
         actionType: 'claim_refund',
-        title: `Auto-Claimed Pro-Rata Closure Surplus`,
-        rationale: `Pool is in closing state. Autonomous delegation claimed member pro-rata surplus share directly to connected wallet.`,
+        title: `Recommend Claiming Closure Surplus`,
+        rationale: `The closing pool has a pending surplus refund. Policy recommends claiming it.`,
         confidenceScore: 99,
-        status: 'executed',
+        status: 'recommended',
         poolId: pool.id,
         poolAddress: pool.address,
       })
@@ -481,9 +479,9 @@ export function processCopilotQuery(
 
     let messageText = `Pool "${pool.name}" has ${members} of ${cap} active members. Required vote threshold: ${threshold} members.`
     if (isLocked) {
-      messageText += ` ⚠️ Quorum warning: The pool is currently locked due to consecutive missed quorums. Autonomous voting is paused until participation resumes.`
+      messageText += ` ⚠️ Quorum warning: The pool is currently locked due to consecutive missed quorums.`
     } else {
-      messageText += ` Quorum health is nominal. Current voting tier: ${config.tier.toUpperCase()}.`
+      messageText += ` Quorum health is nominal. Current recommendation policy: ${config.tier.toUpperCase()}.`
     }
 
     return {
@@ -572,7 +570,7 @@ export function processCopilotQuery(
       sender: 'assistant',
       timestamp: now,
       confidenceScore: 98,
-      text: `Proposal #${target.id} (${target.actionType}) is eligible for execution with ${target.yesVotes} votes (threshold: ${target.voteThreshold}). Dispatched execution instruction.`,
+      text: `Proposal #${target.id} (${target.actionType}) is eligible for execution with ${target.yesVotes} votes (threshold: ${target.voteThreshold}). Review the proposal in Governance to execute it.`,
       actionSuggestion: {
         label: `Execute Proposal #${target.id}`,
         actionType: 'execute_proposal',
@@ -604,7 +602,7 @@ export function processCopilotQuery(
     if (duration > 0) {
       if (isOverdue) {
         const mins = Math.floor((nowSec - deadline) / 60)
-        text += ` ⚠️ This cycle is ${mins} minute(s) overdue. ${config.toggles.autoRollCycle ? 'Autonomous auto-roll is primed to crank the renewal.' : 'Recommend executing a cycle advance.'}`
+        text += ` ⚠️ This cycle is ${mins} minute(s) overdue. Review cycle rollover in the pool.`
         return {
           id: `msg-${now}`,
           sender: 'assistant',
@@ -655,6 +653,6 @@ export function processCopilotQuery(
     sender: 'assistant',
     timestamp: now,
     confidenceScore: 92,
-    text: `I am your ComFi Copilot, delegated to manage and monitor pool governance. Try asking:\n• "What is our quorum status?"\n• "Are there pending proposals to vote on?"\n• "Execute passed proposals"\n• "What is our cycle deadline?"\n• "What is my current autonomy tier?"`,
+    text: `I am your ComFi Copilot. I can explain pool metrics and suggest actions. Try asking:\n• "What is our quorum status?"\n• "Are there pending proposals to vote on?"\n• "Execute passed proposals"\n• "What is our cycle deadline?"\n• "What is my current autonomy tier?"`,
   }
 }

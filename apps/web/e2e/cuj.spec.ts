@@ -136,6 +136,18 @@ test('pool metrics fit a mobile viewport', async ({ page }) => {
 })
 
 test('Copilot uses decoded metrics and has no fabricated proposals or execution claims', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('comfi_copilot_audit_v1', JSON.stringify([{
+      id: 'previous-roll',
+      timestamp: 1_789_000_000_000,
+      tier: 'supervised',
+      actionType: 'roll_cycle',
+      title: 'Auto-Rolled Overdue Cycle #1',
+      rationale: 'The automation advanced the cycle.',
+      confidenceScore: 98,
+      status: 'executed',
+    }]))
+  })
   await showTestPool(page)
   await page.goto('/')
   await page.getByTestId('pool-pool-0').click()
@@ -145,7 +157,7 @@ test('Copilot uses decoded metrics and has no fabricated proposals or execution 
   await expect(page.getByText('Proposal lifecycle integration is pending.')).toBeVisible()
   await expect(page.getByText('Authorize cycle budget')).toHaveCount(0)
   await page.getByRole('button', { name: /Assistant/, exact: false }).click()
-  const input = page.getByPlaceholder('Ask Copilot about quorum, proposals, cycle renewals…')
+  const input = page.getByPlaceholder('Ask Copilot about quorum or cycle deadlines…')
   await input.fill('What is our quorum status?')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page.getByText(/Funded participation: 1 \/ 4 \(25.00%\)/)).toBeVisible()
@@ -160,12 +172,25 @@ test('Copilot uses decoded metrics and has no fabricated proposals or execution 
   await expect(page.getByText(/There are currently no active or pending proposals|No executable proposals found/)).toHaveCount(0)
   await expect(page.locator('.copilot-action-exec-btn')).toHaveCount(0)
   await page.getByRole('button', { name: /Autonomy & Risk/ }).click()
-  await page.getByText('Tier 3: Autonomous Delegation', { exact: true }).click()
-  await expect(page.getByText('Automation is unavailable until transaction signing is connected.')).toBeVisible()
-  await expect(page.locator('.copilot-tier-card.selected')).toContainText('Tier 1: Advisory Mode')
+  await expect(page.getByRole('heading', { name: 'Advisory mode' })).toBeVisible()
+  await expect(page.getByText(/Supervised and autonomous modes are planned for the browser extension/)).toBeVisible()
+  await page.getByRole('button', { name: /Audit Log/ }).click()
+  await expect(page.getByText('UNVERIFIED', { exact: true })).toBeVisible()
+  await expect(page.getByText('This record has no on-chain confirmation.')).toBeVisible()
+  await expect(page.getByText('Auto-Rolled Overdue Cycle #1')).toHaveCount(0)
 })
 
 test('user can open ComFi in-browser wallet manager, switch modes, and manage keys', async ({ page }) => {
+  await page.addInitScript(() => {
+    let attempts = 0
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        async writeText() {
+          if (++attempts === 1) throw new DOMException('Clipboard permission denied', 'NotAllowedError')
+        },
+      },
+    })
+  })
   await page.goto('/')
 
   // Open wallet modal via quick button
@@ -178,9 +203,14 @@ test('user can open ComFi in-browser wallet manager, switch modes, and manage ke
   await expect(page.getByText('SOL Balance')).toBeVisible()
   await expect(page.getByText('USDC Balance')).toBeVisible()
 
-  // Test copy address
-  await page.getByRole('button', { name: /Copy Address/i }).click()
-  await expect(page.getByRole('button', { name: /Copied/i })).toBeVisible()
+  const walletModal = page.getByRole('dialog')
+  const copyAddress = walletModal.getByRole('button', { name: /Copy Address/i })
+  await copyAddress.click()
+  await expect(walletModal.getByText('Could not copy to the clipboard.')).toBeVisible()
+  await expect(walletModal.getByRole('button', { name: /Copied/i })).toHaveCount(0)
+  await copyAddress.click()
+  await expect(walletModal.getByRole('button', { name: /Copied/i })).toBeVisible()
+  await expect(walletModal.getByText('Could not copy to the clipboard.')).toHaveCount(0)
 
   // Test export secret key
   await page.getByRole('button', { name: /Export Secret Key/i }).click()

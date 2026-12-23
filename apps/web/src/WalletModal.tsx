@@ -12,6 +12,8 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
   const { inBrowserWallet, walletMode, setWalletMode } = wallet
 
   const [copiedField, setCopiedField] = useState<string | null>(null)
+  const [copyError, setCopyError] = useState<string | null>(null)
+  const copyAttempt = useRef(0)
   const [showExport, setShowExport] = useState(false)
   const [importInput, setImportInput] = useState('')
   const [importError, setImportError] = useState<string | null>(null)
@@ -25,14 +27,18 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
   if (!isOpen) return null
 
   const copyToClipboard = async (text: string, fieldName: string) => {
+    const attempt = ++copyAttempt.current
+    setCopiedField(null)
+    setCopyError(null)
     try {
       await navigator.clipboard.writeText(text)
+      if (attempt !== copyAttempt.current) return
       setCopiedField(fieldName)
-      setTimeout(() => setCopiedField(null), 2000)
+      setTimeout(() => {
+        if (attempt === copyAttempt.current) setCopiedField(null)
+      }, 2000)
     } catch {
-      // Fallback
-      setCopiedField(fieldName)
-      setTimeout(() => setCopiedField(null), 2000)
+      if (attempt === copyAttempt.current) setCopyError('Could not copy to the clipboard.')
     }
   }
 
@@ -66,6 +72,9 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
   }
 
   const closeModal = () => {
+    copyAttempt.current++
+    setCopiedField(null)
+    setCopyError(null)
     setConfirmGenerate(false)
     onClose()
   }
@@ -147,6 +156,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
           </div>
         </div>
 
+        {copyError && <p className="wallet-alert error" role="alert">{copyError}</p>}
         {wallet.connectionError && <p className="wallet-alert error" role="alert">{wallet.connectionError}</p>}
 
         {/* In-Browser Wallet Content */}
