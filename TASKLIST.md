@@ -16,6 +16,7 @@ One-time member and automation withdrawals (`ApproveWithdrawal`) settle **only i
 - [x] [Completed: Codex-Rebate-ADR] Record ADR 0010 and align ADR 0009 and the backlog. Fulfilling approved proposals and running the pool's own rules qualify for a rollover rebate. Opinionated actions are initiator-paid.
 - [x] [Completed: Codex-Withdrawal-Policy] Document rollover-only settlement of all one-time withdrawals in the ADRs and backlog. The withdrawer waits for an eligible rollover and pays no settlement fee.
 - [x] [Completed: Codex-ADR10-Scope] Scope ADR 0010 alignment against the current program and clients. Break the remaining implementation into ordered tasks with dependencies, open decisions and verification criteria.
+- [ ] [Claimed: Codex-Rollover-Policy | Deadline: 2026-12-23T21:18:00Z] Resolve ADR 0010 and backlog decisions on ending-cycle benefits, collective withdrawal failure on shortfall, fresh proposals for failed payments and settlement before closure.
 
 ### ADR 0010 implementation scope
 
