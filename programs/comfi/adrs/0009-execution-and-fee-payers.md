@@ -61,11 +61,20 @@ logic and fulfillment of approved proposals as eligible work. Schedule these
 steps in `roll_cycle` when due, preserving all authorization and timing checks.
 They share a single rollover rebate.
 
-Governance may set a fixed USDC rebate, defaulting to zero. It is independent
-of SOL prices, priority bids and actual fees. Pay at most once per pool and
-ending cycle, atomically on completion, to the completing cranker's verified
-USDC account. Intermediate batches earn nothing, even when different wallets
-submit them. Show this distinction before submission.
+Governance sets a USDC rate per [completed operation](0010-pool-rebate-eligibility.md#counting-completed-operations)
+and a maximum rebate per cycle. Both default to zero. Snapshot the ending
+cycle's settings before applying incoming configuration. A busier cycle
+then pays more at the same rate, up to the spending limit.
+
+`rebate = min(cycle_cap, rate_per_operation × completed_operations)`
+
+Calculate in atomic USDC units using checked, widened arithmetic. Neither
+SOL prices nor transaction fees affect the rate. Pay the full calculated
+amount only if unencumbered funds cover it after withdrawal settlement.
+Otherwise complete unpaid. Pay at most once per pool and ending cycle,
+atomically on completion, to the completing cranker's verified USDC account.
+Earlier batches contribute work to the count but receive no separate payout.
+Show the estimate and this payment rule before submission.
 
 Record the rebate as a pool expense using only authorized, unencumbered
 treasury funds after the collective withdrawal funding check. Under

@@ -48,8 +48,32 @@ an automation.
 Schedule eligible work in `roll_cycle` when it becomes executable. Each
 cranker fronts SOL for their batch. The cranker who completes the rollover
 can receive one optional USDC rebate for the pool and ending cycle under
-[ADR 0009](0009-execution-and-fee-payers.md). Completing more proposals
-does not multiply the rebate.
+[ADR 0009](0009-execution-and-fee-payers.md).
+
+### Counting completed operations
+
+Apply one governance-set rate to each unit below. Add the units across all
+batches and apply the cycle cap once at completion. This lets the reward
+grow with membership and proposal activity without changing the rate.
+
+| Work completed inside `roll_cycle` | Units |
+| --- | --- |
+| Advance the cycle, including the electorate snapshot and quorum check | One per completed cycle |
+| Process member funding, status or departure | One per member processed, regardless of how many fields change |
+| Finalize a vote | One per proposal resolved, whether passed or rejected |
+| Execute an approved action | One per action completed. An approved withdrawal counts once when paid, including its transfer and accounting. |
+| Tally closure claims | One per member tallied |
+
+Finalization and execution are separate operations. Count each only in the
+rollover that performs it. For example, paying a withdrawal finalized in
+an earlier cycle adds one unit. Failure handling, including automatically
+reproposing a failed payment, adds no units. This avoids paying for repeated
+failed attempts. Opinionated and standalone actions remain excluded.
+
+The program counts committed work from its own progress records. Advance
+the count atomically with the corresponding work. Resubmitting accounts,
+retrying a batch, splitting transactions, switching crankers or adding
+unrelated instructions cannot increase the total. No-op calls earn nothing.
 
 ### One-time withdrawals settle only at rollover
 
@@ -119,12 +143,20 @@ attempt. Rejected proposals do not trigger a fresh vote.
 
 ### Example
 
-Cycle 7 has four funded members and two due withdrawals of 60 and 50 USDC.
-With 100 USDC spendable, both fail. If the pool continues, two new proposals
-open in cycle 8 with zero votes. With 112 USDC spendable, both can instead
-settle in full and a configured 2 USDC rebate can be paid. Each cycle 7
-member records 28 USDC of benefit, including 0.50 USDC for the rebate.
-With exactly 110 USDC, both settle and the rebate goes unpaid.
+Cycle 7 has four funded members. Rollover processes those four members,
+finalizes one unrelated vote and has two previously approved withdrawals
+due for 60 and 50 USDC. Suppose the rate is 0.25 USDC per operation and
+the cap is 3 USDC. These values illustrate the calculation.
+
+| Spendable funds | Withdrawal outcome | Completed operations | Cranker rebate |
+| --- | --- | --- | --- |
+| 100 USDC | Both fail. If cycle 8 opens, both return for fresh votes. | 6 (cycle, four members, one vote finalized) | 1.50 USDC |
+| 110 USDC | Both settle in full. | 8 (including two payments) | 0 USDC because no funds remain |
+| 112 USDC | Both settle in full. | 8 | 2 USDC |
+
+In the last row each cycle 7 member records 28 USDC of benefit, including
+0.50 USDC for the rebate. At the same rate, 16 completed operations would
+reach the 3 USDC cap, assuming enough funds remain.
 
 ## Threat Model and Attack Mitigations
 
