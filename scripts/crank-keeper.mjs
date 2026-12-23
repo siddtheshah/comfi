@@ -1,3 +1,4 @@
+import { indexNewProposals, rolloverProgressAddress } from '../apps/shared/rollover-inventory.ts';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -108,6 +109,7 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
   const effectiveChunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE;
   const shouldRollAll = options.allChunks ?? false;
   const txs = [];
+  const inventoryTxs = [];
 
   let currentPool = pool;
   let done = false;
@@ -129,11 +131,16 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
       initialBalance = await conn.getBalance(cranker.publicKey);
     }
 
+    if (txs.length === 0 && !timing.isResuming) {
+      inventoryTxs.push(...await indexNewProposals(program, poolPubkey, currentPool.nextProposalId, cranker));
+    }
     const tx = await program.methods
       .rollCycle()
       .accounts({
         pool: poolPubkey,
         cranker: cranker.publicKey,
+        progress: rolloverProgressAddress(programId, poolPubkey),
+        vault: currentPool.vault,
         cycleElectorate: cycleElectorateAddress(programId, poolPubkey, rolloverPlan.endingCycle),
       })
       .remainingAccounts(rolloverPlan.remainingAccounts)
@@ -168,6 +175,7 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
     rolled: true,
     tx: lastTx,
     txs,
+    inventoryTxs,
     netLamports,
     pool: poolKeyStr,
     chunksRolled: txs.length,

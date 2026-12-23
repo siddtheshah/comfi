@@ -1,3 +1,4 @@
+import { indexNewProposals } from '../apps/shared/rollover-inventory.ts'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -250,10 +251,14 @@ const creatorUsdc = deriveAta(creator.publicKey, mint)
 const rollCycle = async () => {
   const poolSolBefore = await solBalance(pool)
   const poolState = await comfi.account.pool.fetch(pool)
+  await indexNewProposals(comfi, pool, poolState.nextProposalId, creator)
   const cycleElectorate = deriveCycleElectoratePda(comfiKey, pool, BigInt(poolState.currentCycle.toString()))
   const sig = await comfi.methods
     .testRollCycle()
-    .accounts({ pool, cranker: creator.publicKey, cycleElectorate })
+    .accounts({
+      pool, cranker: creator.publicKey, cycleElectorate, vault: poolState.vault,
+      progress: PublicKey.findProgramAddressSync([Buffer.from('rollover'), pool.toBuffer()], comfiKey)[0],
+    })
     .remainingAccounts([{ pubkey: member, isWritable: true, isSigner: false }])
     .rpc()
   assert.equal(await solBalance(pool), poolSolBefore, 'roll_cycle must never debit pool SOL')

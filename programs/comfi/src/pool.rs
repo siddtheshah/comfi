@@ -1,7 +1,7 @@
 use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Token, TokenAccount, Transfer};
 use crate::deployer::GlobalConfig;
-use crate::{AutomationInstallation, ComfiError};
+use crate::{AutomationInstallation, ComfiError, RolloverProgress};
 
 pub fn transfer_user_tokens<'info>(
     _token_program: &Program<'info, Token>,
@@ -193,6 +193,14 @@ pub struct RollCycle<'info> {
         bump
     )]
     pub cycle_electorate: Account<'info, CycleElectorate>,
+    #[account(
+        init_if_needed, payer = cranker,
+        space = 8 + RolloverProgress::INIT_SPACE,
+        seeds = [RolloverProgress::SEED, pool.key().as_ref()], bump
+    )]
+    pub progress: Box<Account<'info, RolloverProgress>>,
+    #[account(address = pool.vault @ ComfiError::InvalidVault)]
+    pub vault: Box<Account<'info, TokenAccount>>,
     pub system_program: Program<'info, System>,
 }
 
@@ -1440,7 +1448,7 @@ impl Proposal {
     pub(crate) const SEED: &'static [u8] = b"proposal";
     pub const SPACE: usize = 8 + 32 + 8 + 32 + 65 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 1 + 4 + 1;
 
-    fn verify_address(&self, key: &Pubkey) -> Result<()> {
+    pub(crate) fn verify_address(&self, key: &Pubkey) -> Result<()> {
         let (expected, bump) = Pubkey::find_program_address(
             &[Self::SEED, self.pool.as_ref(), &self.id.to_le_bytes()],
             &crate::ID,
@@ -1919,10 +1927,11 @@ pub fn set_paused(ctx: Context<MemberOnly>, paused: bool) -> Result<()> {
 pub fn process_cycle_proposals<'info>(
     pool_key: Pubkey,
     pool: &mut Pool,
-    ending_cycle: u64,
+    progress: &RolloverProgress,
     electorate: Option<VotingElectorate>,
     remaining_accounts: &[AccountInfo<'info>],
 ) -> Result<()> {
+    let ending_cycle = progress.ending_cycle;
     for account_info in remaining_accounts.iter() {
         if !account_info.is_writable || account_info.data_len() < 8 {
             continue;
@@ -1970,17 +1979,12 @@ pub fn process_cycle_proposals<'info>(
 
         if passed {
             proposal.state = ProposalState::Executable;
-            let current_ts = if pool.testing_enabled {
-                pool.cycle_started_at
-            } else {
-                Clock::get()?.unix_timestamp
-            };
-            proposal.executable_after = current_ts
-                .checked_add(pool.timelock_seconds)
+            proposal.executable_after = progress.cutoff
+                .checked_add(progress.timelock_seconds)
                 .ok_or(ComfiError::MathOverflow)?;
             proposal.executable_cycle = ending_cycle
-                .max(proposal.voting_cycle)
-                .saturating_add(pool.proposal_execution_delay_cycles);
+                .checked_add(progress.execution_delay)
+                .ok_or(ComfiError::MathOverflow)?;
         } else {
             proposal.state = ProposalState::Rejected;
         }
@@ -2229,24 +2233,30 @@ pub(super) fn process_cycle_members<'info>(
 }
 
 pub fn roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
+    roll_batch(ctx, None, false)
+}
+
+fn roll_batch(ctx: Context<RollCycle>, atomic_advance: Option<u64>, testing: bool) -> Result<()> {
     let pool_info = ctx.accounts.pool.to_account_info();
     let pool_key = ctx.accounts.pool.key();
     let pool = &mut ctx.accounts.pool;
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
-
-    let ending_cycle = pool.rollover_ending_cycle();
+    let now = Clock::get()?.unix_timestamp;
+    let progress = &mut ctx.accounts.progress;
+    progress.begin_or_resume(pool_key, pool, ctx.accounts.vault.amount, now)?;
     if pool.rollover_cursor.is_none() {
-        let next_start = pool.next_cycle_start()?;
-        require!(
-            pool.testing_enabled || Clock::get()?.unix_timestamp >= next_start,
-            ComfiError::CycleNotReady
-        );
-        start_cycle_rollover(pool, &mut ctx.accounts.cycle_electorate, 1, next_start)?;
+        let next_start = if testing { now } else { pool.next_cycle_start()? };
+        require!(pool.testing_enabled || now >= next_start, ComfiError::CycleNotReady);
+        start_cycle_rollover(pool, &mut ctx.accounts.cycle_electorate, atomic_advance.unwrap_or(1), next_start)?;
     }
-    let exited_claims =
-        finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)?;
+    let exited_claims = finish_cycle_rollover(
+        pool_key, pool, progress, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts,
+    )?;
+    if atomic_advance.is_some() {
+        require!(pool.rollover_cursor.is_none(), ComfiError::IncompleteMemberList);
+    }
     ClosureClaims::add_exited(&pool_info, exited_claims)?;
-
+    progress.finish_member_batch(pool);
     Ok(())
 }
 
@@ -2272,15 +2282,16 @@ pub(super) fn start_cycle_rollover(
 pub(super) fn finish_cycle_rollover<'info>(
     pool_key: Pubkey,
     pool: &mut Pool,
-    ending_cycle: u64,
+    progress: &RolloverProgress,
     electorate: Option<VotingElectorate>,
     remaining_accounts: &[AccountInfo<'info>],
 ) -> Result<u128> {
+    let ending_cycle = progress.ending_cycle;
     let exited_claims = process_cycle_members(pool_key, ending_cycle, pool, remaining_accounts)?;
     if pool.rollover_cursor.is_none() {
         pool.evaluate_lock_and_auto_close(pool_key);
         if !pool.is_closing {
-            process_cycle_proposals(pool_key, pool, ending_cycle, electorate, remaining_accounts)?;
+            process_cycle_proposals(pool_key, pool, progress, electorate, remaining_accounts)?;
         }
     }
     Ok(exited_claims)
@@ -2288,36 +2299,16 @@ pub(super) fn finish_cycle_rollover<'info>(
 
 #[cfg(any(test, feature = "testing"))]
 pub fn test_roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
-    let pool_info = ctx.accounts.pool.to_account_info();
-    let pool_key = ctx.accounts.pool.key();
-    let pool = &mut ctx.accounts.pool;
-    pool.ensure_testing_enabled()?;
-    require!(!pool.is_closing, ComfiError::PoolIsClosing);
-
-    let ending_cycle = pool.rollover_ending_cycle();
-    if pool.rollover_cursor.is_none() {
-        start_cycle_rollover(pool, &mut ctx.accounts.cycle_electorate, 1, Clock::get()?.unix_timestamp)?;
-    }
-    let exited_claims =
-        finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)?;
-    ClosureClaims::add_exited(&pool_info, exited_claims)
+    ctx.accounts.pool.ensure_testing_enabled()?;
+    roll_batch(ctx, None, true)
 }
 
 #[cfg(any(test, feature = "testing"))]
 pub fn test_advance_cycles(ctx: Context<RollCycle>, count: u64) -> Result<()> {
     require!(count > 0, ComfiError::InvalidAmount);
-    let pool_info = ctx.accounts.pool.to_account_info();
-    let pool_key = ctx.accounts.pool.key();
-    let pool = &mut ctx.accounts.pool;
-    pool.ensure_testing_enabled()?;
-    require!(!pool.is_closing, ComfiError::PoolIsClosing);
-    require!(pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
-    let ending_cycle = pool.current_cycle;
-    start_cycle_rollover(pool, &mut ctx.accounts.cycle_electorate, count, Clock::get()?.unix_timestamp)?;
-    let exited_claims =
-        finish_cycle_rollover(pool_key, pool, ending_cycle, ctx.accounts.cycle_electorate.electorate, ctx.remaining_accounts)?;
-    require!(pool.rollover_cursor.is_none(), ComfiError::IncompleteMemberList);
-    ClosureClaims::add_exited(&pool_info, exited_claims)
+    ctx.accounts.pool.ensure_testing_enabled()?;
+    require!(ctx.accounts.pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
+    roll_batch(ctx, Some(count), true)
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -7862,7 +7853,7 @@ mod tests {
         pool.funded_member_count = 2;
         let accounts = vec![acc_spend, acc_close];
         let electorate = pool.voting_electorate();
-        pool_handlers::process_cycle_proposals(pool_key, &mut pool, 1, Some(electorate), &accounts).unwrap();
+        pool_handlers::process_cycle_proposals(pool_key, &mut pool, &RolloverProgress { ending_cycle: 1, ..Default::default() }, Some(electorate), &accounts).unwrap();
 
         // Deserializing proposals:
         let updated_spend = Proposal::try_deserialize(&mut &data_spend[..]).unwrap();
@@ -7896,7 +7887,7 @@ mod tests {
             proposal.try_serialize(&mut &mut data[..]).unwrap();
             let mut lamports = 0;
             let account = AccountInfo::new(key, false, true, &mut lamports, &mut data, owner, false);
-            let result = pool_handlers::process_cycle_proposals(pool_key, &mut pool, 2, None, &[account]);
+            let result = pool_handlers::process_cycle_proposals(pool_key, &mut pool, &RolloverProgress { ending_cycle: 2, ..Default::default() }, None, &[account]);
             assert_eq!(result.unwrap_err(), ComfiError::InvalidRolloverProposal.into());
             assert_eq!(Proposal::try_deserialize(&mut &data[..]).unwrap().state, ProposalState::Open);
         }
@@ -10670,7 +10661,7 @@ mod tests {
                 pool_handlers::start_cycle_rollover(&mut pool, &mut snapshot, 1, 1000).unwrap();
                 if split {
                     pool_handlers::finish_cycle_rollover(
-                        pool_key, &mut pool, ending_cycle, snapshot.electorate, std::slice::from_ref(&first_account),
+                        pool_key, &mut pool, &RolloverProgress { ending_cycle, ..Default::default() }, snapshot.electorate, std::slice::from_ref(&first_account),
                     ).unwrap();
                     assert_eq!(pool.rollover_cursor, Some(second));
                     assert_eq!(pool.rollover_ending_cycle(), ending_cycle);
@@ -10679,7 +10670,7 @@ mod tests {
                     snapshot = CycleElectorate::try_deserialize(&mut &bytes[..]).unwrap();
                 }
                 pool_handlers::finish_cycle_rollover(
-                    pool_key, &mut pool, ending_cycle, snapshot.electorate, &[first_account, second_account, proposal_account],
+                    pool_key, &mut pool, &RolloverProgress { ending_cycle, ..Default::default() }, snapshot.electorate, &[first_account, second_account, proposal_account],
                 ).unwrap();
                 assert_eq!(pool.rollover_cursor, None);
                 assert!(!pool.is_locked);
@@ -10687,6 +10678,57 @@ mod tests {
                 assert_eq!(snapshot.electorate.unwrap().governance_voters, 2);
                 assert_eq!(Proposal::try_deserialize(&mut &proposal_data[..]).unwrap().state, ProposalState::Rejected);
             }
+        }
+    }
+
+    #[test]
+    fn rollover_freezes_funding_across_batches_and_rejects_stale_progress() {
+        let key = Pubkey::new_unique();
+        let mut pool = create_test_pool();
+        pool.current_cycle = 7;
+        pool.funded_member_count = 4;
+        pool.total_conferred_capital = 120;
+        pool.total_non_conferred_capital = 18;
+        pool.total_escrowed_surplus = 10;
+        pool.next_proposal_id = 8;
+        let mut progress = RolloverProgress::default();
+        assert_eq!(progress.begin_or_resume(key, &pool, 130, 100).unwrap_err(),
+            ComfiError::IncompleteRolloverInventory.into());
+        assert_eq!(progress.next_unindexed, 0);
+        progress.next_unindexed = 8;
+        progress.begin_or_resume(key, &pool, 130, 100).unwrap();
+        assert_eq!(progress.spendable, 112);
+        assert_eq!(progress.next_unindexed, 8);
+        assert_eq!(progress.unresolved_count, 0);
+        assert_eq!(progress.last_completed_cycle, None);
+        let mut bytes = Vec::new();
+        progress.try_serialize(&mut bytes).unwrap();
+        let mut progress = RolloverProgress::try_deserialize(&mut &bytes[..]).unwrap();
+        pool.current_cycle = 8;
+        pool.rollover_cursor = Some(Pubkey::new_unique());
+        pool.funded_member_count = 1;
+        pool.next_proposal_id = 9;
+        progress.finish_member_batch(&pool);
+        assert!(progress.active);
+        assert_eq!(progress.begin_or_resume(Pubkey::new_unique(), &pool, 500, 200).unwrap_err(),
+            ComfiError::InvalidRolloverProgress.into());
+        progress.begin_or_resume(key, &pool, 500, 200).unwrap();
+        assert_eq!((progress.spendable, progress.cutoff, progress.funded_members, progress.upper_bound),
+            (112, 100, 4, 8));
+        pool.rollover_cursor = None;
+        progress.finish_member_batch(&pool);
+        assert_eq!(progress.last_completed_cycle, Some(7));
+        assert_eq!(progress.last_rebate_paid, 0);
+        pool.current_cycle = 7;
+        assert_eq!(progress.begin_or_resume(key, &pool, 500, 200).unwrap_err(),
+            ComfiError::InvalidRolloverProgress.into());
+        progress.next_unindexed = 9;
+        for (cycle, balance, members, expected) in [(8, 500, 1, 120), (9, 15, 1, 0), (10, 500, 0, 0)] {
+            pool.current_cycle = cycle;
+            pool.funded_member_count = members;
+            progress.begin_or_resume(key, &pool, balance, 200).unwrap();
+            assert_eq!(progress.spendable, expected);
+            progress.finish_member_batch(&pool);
         }
     }
 
@@ -10724,7 +10766,7 @@ mod tests {
             let mut snapshot = CycleElectorate { electorate: None };
             pool_handlers::start_cycle_rollover(&mut pool, &mut snapshot, cycles, 1000).unwrap();
             let exited_claims = pool_handlers::finish_cycle_rollover(
-                pool_key, &mut pool, ending_cycle, snapshot.electorate, &accounts,
+                pool_key, &mut pool, &RolloverProgress { ending_cycle, ..Default::default() }, snapshot.electorate, &accounts,
             ).unwrap();
 
             let leaving = Member::try_deserialize(&mut &leaving_data[..]).unwrap();

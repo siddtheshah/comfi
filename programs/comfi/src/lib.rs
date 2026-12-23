@@ -4,6 +4,8 @@ pub mod automation;
 pub mod deployer;
 pub mod enrollment;
 pub mod pool;
+pub mod rollover;
+pub use rollover::*;
 
 pub use automation::{
     AutomationAccountRoleSpec, AutomationCallSpec, AutomationDeployerHeader,
@@ -97,6 +99,10 @@ pub mod comfi {
 
     pub fn set_paused(ctx: Context<MemberOnly>, paused: bool) -> Result<()> {
         pool::pool_handlers::set_paused(ctx, paused)
+    }
+
+    pub fn index_rollover_proposals(ctx: Context<IndexRolloverProposals>, page: u64) -> Result<()> {
+        rollover::index_batch(ctx, page)
     }
 
     pub fn roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
@@ -390,4 +396,8 @@ pub enum ComfiError {
     EnrollmentExhausted,
     #[msg("Rollover proposal account does not match its program, pool or proposal ID.")]
     InvalidRolloverProposal,
+    #[msg("Rollover progress or inventory page does not match the expected pool and cursor.")]
+    InvalidRolloverProgress,
+    #[msg("Index all new proposals before starting member rollover.")]
+    IncompleteRolloverInventory,
 }

@@ -64,6 +64,30 @@ Clients should derive accounts from the PDA seeds documented beside each account
 type in `src/lib.rs`, fetch the pool's vault ATA from `Pool.vault`, and pass
 only the canonical native-USDC mint stored in `GlobalConfig`.
 
+### Rollover funding and proposal inventory
+
+The first indexing or rollover transaction creates a per-pool progress PDA
+with seeds `["rollover", pool]`. A fresh pool has no pages and starts at
+proposal ID zero. Before member processing, call `index_rollover_proposals`
+with consecutive read-only proposal PDAs starting at `next_unindexed`.
+The program verifies each address and skips executed or rejected proposals.
+Each page holds 64 unresolved IDs and uses seeds
+`["rollover-inventory", pool, page.to_le_bytes()]` with a zero-based u64
+page number. The submitting cranker funds rent on first use. The
+[shared planner](../../apps/shared/rollover-inventory.ts) reads confirmed
+progress after each batch and limits submissions to the free page space.
+
+Pass the progress PDA writable and the pool's USDC vault read-only to
+`roll_cycle`. The first member batch requires all new IDs to be indexed.
+It fixes the cutoff, timelock, execution delay, funded count and spendable
+USDC before applying new funding. Another cranker can resume the same
+boundary. The existing Pool and closure account layouts are unchanged.
+
+The inventory records candidates. Rechecking previously indexed proposals,
+retiring resolved entries and enforcing settlement before completion remain
+[open work](../../TASKLIST.md). The completion record currently covers member
+rollover and always records zero rebate. No USDC moves through this path.
+
 ### Proposal electorate at rollover
 
 Before updating membership or applying the incoming cycle's configuration, the

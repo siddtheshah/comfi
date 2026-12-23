@@ -1,3 +1,4 @@
+import { indexNewProposals, rolloverProgressAddress } from '../../../shared/rollover-inventory.ts'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -347,9 +348,9 @@ export function buildRolloverRemainingAccounts(
   const head = poolAccount.headMember ?? poolAccount.head_member
   const chainMembers = traverseMemberChain(cursor ?? head, poolMembers)
 
-  // Fixed accounts include the electorate PDA and System Program. A distinct
+  // Fixed accounts include electorate and progress PDAs, vault and System Program. A distinct
   // fee payer adds a key and signature. Test advances add an eight-byte count.
-  const fixedBytes = (options?.separateFeePayer === false ? 277 : 373) + (options?.atomic ? 8 : 0)
+  const fixedBytes = (options?.separateFeePayer === false ? 343 : 439) + (options?.atomic ? 8 : 0)
   const accountLimit = Math.floor((PACKET_DATA_SIZE - fixedBytes) / 33)
   const rawChunkSize = options?.chunkSize ?? (options?.atomic ? accountLimit : DEFAULT_CHUNK_SIZE)
   const chunkSize = Number(rawChunkSize)
@@ -802,6 +803,8 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         : wallets.administrator
 
       let currentPool = await program.account.pool.fetch(poolPubkey)
+      const inventoryTxs = currentPool.rolloverCursor ? []
+        : await indexNewProposals(program, poolPubkey, currentPool.nextProposalId, crankerKp)
       let done = false
 
       while (!done) {
@@ -825,6 +828,8 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           .accounts({
             pool: poolPubkey,
             cranker: crankerKp.publicKey,
+            progress: rolloverProgressAddress(programId, poolPubkey),
+            vault: currentPool.vault,
             cycleElectorate: cycleElectorateAddress(programId, poolPubkey, rolloverPlan.endingCycle),
           })
           .remainingAccounts(rolloverPlan.remainingAccounts)
@@ -847,6 +852,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         tx: txs[txs.length - 1],
         txs,
         pool: poolAddress,
+        inventoryTxs,
         chunksRolled: txs.length,
       }
     }
@@ -864,6 +870,8 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       const txs: string[] = []
 
       let currentPool = await program.account.pool.fetch(poolPubkey)
+      const inventoryTxs = currentPool.rolloverCursor ? []
+        : await indexNewProposals(program, poolPubkey, currentPool.nextProposalId, wallets.administrator)
       let done = false
 
       while (!done) {
@@ -887,6 +895,8 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           .accounts({
             pool: poolPubkey,
             cranker: wallets.administrator.publicKey,
+            progress: rolloverProgressAddress(programId, poolPubkey),
+            vault: currentPool.vault,
             cycleElectorate: cycleElectorateAddress(programId, poolPubkey, rolloverPlan.endingCycle),
           })
           .remainingAccounts(rolloverPlan.remainingAccounts)
@@ -908,6 +918,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         tx: txs[txs.length - 1],
         txs,
         pool: poolAddress,
+        inventoryTxs,
         chunksRolled: txs.length,
       }
     }
@@ -929,17 +940,20 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         { separateFeePayer: false, atomic: true },
       )
 
+      const inventoryTxs = await indexNewProposals(program, poolPubkey, poolAccount.nextProposalId, wallets.administrator)
       const tx = await program.methods
         .testAdvanceCycles(new BN(count))
         .accounts({
           pool: poolPubkey,
           cranker: wallets.administrator.publicKey,
+          progress: rolloverProgressAddress(programId, poolPubkey),
+          vault: poolAccount.vault,
           cycleElectorate: cycleElectorateAddress(programId, poolPubkey, rolloverPlan.endingCycle),
         })
         .remainingAccounts(rolloverPlan.remainingAccounts)
         .rpc()
 
-      return { tx, pool: poolAddress, count }
+      return { tx, pool: poolAddress, count, inventoryTxs }
     }
 
     case 'test_set_cycle': {

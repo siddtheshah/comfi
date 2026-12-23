@@ -1,3 +1,4 @@
+import { indexNewProposals } from '../apps/shared/rollover-inventory.ts'
 // Run on an isolated localnet with the testing build and an initialized GlobalConfig.
 import assert from 'node:assert/strict'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -67,10 +68,33 @@ async function verifyRefundOrder(order, signers) {
   const deposit = (member, amount = 10) => program.methods.deposit(units(amount)).accounts({
     global, pool, vault, member: member.member, memberWallet: member.wallet, sourceUsdc: member.usdc,
   }).signers([member.signer]).rpc()
+  const progress = pda(seed('rollover'), pool.toBuffer())
   const roll = async members => {
     const cycleElectorate = pda(seed('cycle-electorate'), pool.toBuffer(), number((await state()).currentCycle))
-    await program.methods.testRollCycle().accounts({ pool, cranker: payer.publicKey, cycleElectorate })
-      .remainingAccounts(members.map(member => meta(member.member, true))).rpc()
+    const before = await state()
+    await indexNewProposals(program, pool, before.nextProposalId, payer)
+    const submit = (batch, cranker) => program.methods.testRollCycle()
+      .accounts({ pool, vault, progress, cranker: cranker.publicKey, cycleElectorate })
+      .remainingAccounts(batch.map(member => meta(member.member, true)))
+      .signers(cranker === payer ? [] : [cranker]).rpc()
+    if (members.length > 1) {
+      await submit(members.slice(0, 1), payer)
+      const frozen = await program.account.rolloverProgress.fetch(progress)
+      assert.equal(frozen.active, true)
+      assert.equal(frozen.fundedMembers, before.fundedMemberCount)
+      assert(frozen.endingCycle.eq(before.currentCycle))
+      assert(frozen.upperBound.eq(before.nextProposalId))
+      await submit(members, creator.signer)
+      const done = await program.account.rolloverProgress.fetch(progress)
+      assert(done.cutoff.eq(frozen.cutoff))
+      assert(done.spendable.eq(frozen.spendable))
+    } else {
+      await submit(members, payer)
+    }
+    const completed = await program.account.rolloverProgress.fetch(progress)
+    assert.equal(completed.active, false)
+    assert(completed.lastCompletedCycle.eq(before.currentCycle))
+    assert(completed.lastRebatePaid.isZero())
   }
   const propose = async (action, remaining = []) => {
     const proposal = pda(seed('proposal'), pool.toBuffer(), number((await state()).nextProposalId))
@@ -91,6 +115,24 @@ async function verifyRefundOrder(order, signers) {
 
   const leaverAdmission = await propose({ admitMember: { candidateWallet: leaver.wallet, vouchedBy: creator.wallet } })
   const smallAdmission = await propose({ admitMember: { candidateWallet: small.wallet, vouchedBy: creator.wallet } })
+  const inventory = pda(seed('rollover-inventory'), pool.toBuffer(), number(0))
+  const index = (...proposals) => program.methods.indexRolloverProposals(new BN(0))
+    .accounts({ pool, progress, inventory, cranker: payer.publicKey })
+    .remainingAccounts(proposals.map(key => meta(key))).rpc()
+  assert.equal(await connection.getAccountInfo(progress), null)
+  await assert.rejects(index(smallAdmission), /InvalidRolloverProposal/)
+  await assert.rejects(index(leaverAdmission, leaverAdmission), /InvalidRolloverProposal/)
+  assert.equal(await connection.getAccountInfo(progress), null)
+  const firstElectorate = pda(seed('cycle-electorate'), pool.toBuffer(), number(0))
+  await assert.rejects(program.methods.testRollCycle()
+    .accounts({ pool, vault, progress, cranker: payer.publicKey, cycleElectorate: firstElectorate })
+    .remainingAccounts([meta(creator.member, true)]).rpc(), /IncompleteRolloverInventory/)
+  assert.equal(await connection.getAccountInfo(firstElectorate), null)
+  await index(leaverAdmission)
+  await assert.rejects(index(leaverAdmission), /InvalidRolloverProposal/)
+  assert.equal((await program.account.rolloverProgress.fetch(progress)).nextUnindexed.toNumber(), 1)
+  await index(smallAdmission)
+  assert.deepEqual((await program.account.rolloverInventory.fetch(inventory)).ids.map(id => id.toNumber()), [0, 1])
   await deposit(creator)
   await roll([creator])
   await pass(leaverAdmission, [creator])

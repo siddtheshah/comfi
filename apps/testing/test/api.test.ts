@@ -351,6 +351,7 @@ test('processPoolCycleRoll continues immediately when rolloverCursor is present 
       cycleDurationSeconds: new BN(3600),
       cycleStartedAt: new BN(futureStart),
       headMember: headPk,
+      nextProposalId: new BN(7),
       rolloverCursor: cursorPk,
       voteThreshold: 5001,
     }
@@ -383,6 +384,7 @@ test('processPoolCycleRoll continues immediately when rolloverCursor is present 
   const result = await processPoolCycleRoll(mockProgram, mockPoolItem, mockCranker, { skipBalanceCheck: true })
   assert.equal(result.rolled, true)
   assert.equal(result.tx, 'tx_mock_signature_chunk')
+  assert.deepEqual(result.inventoryTxs, [])
   assert.equal(passedRemainingAccounts.length, 1)
   assert.equal(passedRemainingAccounts[0].pubkey.toBase58(), cursorPk.toBase58())
 })
@@ -538,7 +540,7 @@ test('rollover splits members to fit proposal accounts in a legacy transaction',
     cycleStartedAt: new BN(1000),
     headMember: memberKeys[0],
   }
-  const proposals = Array.from({ length: 25 }, () => ({
+  const proposals = Array.from({ length: 23 }, () => ({
     publicKey: Keypair.generate().publicKey,
     account: {
       state: { open: {} },
@@ -546,7 +548,7 @@ test('rollover splits members to fit proposal accounts in a legacy transaction',
       deadlineCycle: new BN(5),
     },
   }))
-  const fittingProposals = proposals.slice(0, 24)
+  const fittingProposals = proposals.slice(0, 22)
   const first = buildRolloverRemainingAccounts(poolPk, pool, members, fittingProposals)
   assert.equal(first.isComplete, false)
   assert.deepEqual(first.remainingAccounts.map(account => account.pubkey), memberKeys.slice(0, 2))
@@ -573,6 +575,8 @@ test('rollover splits members to fit proposal accounts in a legacy transaction',
       { pubkey: poolPk, isWritable: true, isSigner: false },
       { pubkey: Keypair.generate().publicKey, isWritable: true, isSigner: true },
       { pubkey: Keypair.generate().publicKey, isWritable: true, isSigner: false },
+      { pubkey: Keypair.generate().publicKey, isWritable: true, isSigner: false },
+      { pubkey: Keypair.generate().publicKey, isWritable: false, isSigner: false },
       { pubkey: SystemProgram.programId, isWritable: false, isSigner: false },
       ...last.remainingAccounts,
     ],
@@ -580,8 +584,8 @@ test('rollover splits members to fit proposal accounts in a legacy transaction',
   }))
   assert.equal(transaction.serialize({ requireAllSignatures: false }).length, PACKET_DATA_SIZE - 1)
   const thresholdCandidate = {
-    ...proposals[24],
-    account: { ...proposals[24].account, deadlineCycle: new BN(6), executionMode: { thresholdMet: {} }, yesVotes: 1 },
+    ...proposals[22],
+    account: { ...proposals[22].account, deadlineCycle: new BN(6), executionMode: { thresholdMet: {} }, yesVotes: 1 },
   }
   const crowded = buildRolloverRemainingAccounts(poolPk, resumedPool, members, [thresholdCandidate, ...fittingProposals])
   assert.equal(crowded.isComplete, true)
@@ -590,7 +594,7 @@ test('rollover splits members to fit proposal accounts in a legacy transaction',
 
   const singleSigner = buildRolloverRemainingAccounts(poolPk, pool, members, proposals, { separateFeePayer: false })
   assert.equal(singleSigner.isComplete, true)
-  assert.equal(singleSigner.remainingAccounts.length, 28)
+  assert.equal(singleSigner.remainingAccounts.length, 26)
 })
 
 test('cycle electorate address rejects cycle seeds outside u64', () => {

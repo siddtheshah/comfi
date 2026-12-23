@@ -1,3 +1,4 @@
+import { indexNewProposals } from '../../apps/shared/rollover-inventory.ts'
 // Exercise the ordinary ComFi binary on an isolated localnet, including the
 // ExecuteSpenderLimit account validator whose stack usage is checked at build.
 import assert from 'node:assert/strict';
@@ -111,8 +112,21 @@ async function roll({ pool, member }, proposals = []) {
     const time = await connection.getBlockTime(await connection.getSlot('confirmed'));
     if (time !== null && time >= boundary) {
       const cycleElectorate = pda(text('cycle-electorate'), pool.toBuffer(), number(state.currentCycle));
-      await program.methods.rollCycle().accounts({ pool, cranker: creator.publicKey, cycleElectorate })
+      await indexNewProposals(program, pool, state.nextProposalId, creator);
+      const progress = pda(text('rollover'), pool.toBuffer());
+      const vaultBalance = new BN((await connection.getTokenAccountBalance(state.vault)).value.amount);
+      const available = BN.max(new BN(0), vaultBalance.sub(state.totalNonConferredCapital));
+      const spendable = state.fundedMemberCount ? BN.min(available, state.totalConferredCapital) : new BN(0);
+      await program.methods.rollCycle().accounts({ pool, cranker: creator.publicKey, cycleElectorate, progress, vault: state.vault })
         .remainingAccounts([member, ...proposals].map(pubkey => ({ pubkey, isSigner: false, isWritable: true }))).rpc();
+      const recorded = await program.account.rolloverProgress.fetch(progress);
+      assert(recorded.pool.equals(pool));
+      assert(recorded.spendable.eq(spendable));
+      assert(recorded.lastCompletedCycle.eq(state.currentCycle));
+      assert(recorded.upperBound.eq(state.nextProposalId));
+      assert.equal(recorded.fundedMembers, state.fundedMemberCount);
+      assert.equal(recorded.active, false);
+      assert(recorded.lastRebatePaid.isZero());
       const snapshot = (await program.account.cycleElectorate.fetch(cycleElectorate)).electorate;
       const governanceVoters = state.votingMaturationCycles.isZero() && state.votingMemberCount === 0
         ? state.fundedMemberCount : state.votingMemberCount;
