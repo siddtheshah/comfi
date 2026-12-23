@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted — 2026-12-21. This is the execution and fee-payer model for
+Accepted — 2026-12-21. Revised 2026-12-23 to limit pool rebates to cycle rollover.
+This is the execution and fee-payer model for
 [pool automations](0007-pool-service-automations.md) and
 [member wallets](0008-wallet-funding-and-onboarding.md). Core SOL-vault,
 rollover-reimbursement, and SOL enrollment retirements have landed; remaining
@@ -27,8 +28,8 @@ access policy internally.
 Pool-funded SOL allowances require someone to buy SOL and replenish each
 budget. Requiring ComFi itself to register or enforce automation keepers would
 couple the core protocol to provider operational choices. For pool operations,
-we choose caller-funded transactions and permissionless execution of bounded
-work with optional governance-set USDC rewards. For automations, ComFi stays
+the initiator pays for each transaction. Only permissionless cycle rollover
+qualifies for a governance-set USDC rebate. For automations, ComFi stays
 keeper-agnostic: each automation decides internally whether execution is
 restricted to a dedicated registered keeper or left open to any cranker, with
 callers fronting SOL and optional USDC rewards paid from the automation's own
@@ -36,54 +37,61 @@ USDC balance.
 
 ## Decision Outcome
 
-A **crank** is an instruction that advances eligible on-chain work —
-permissionless for ComFi pool operations, and either restricted to an
-automation's internally registered keeper or open to any cranker for automation
-operations. A **keeper** is an off-chain process that finds and submits that
-work. Any eligible wallet can submit the same instruction manually. The
-respective program determines who may call, what is due and what may change.
-Paying fees grants no authority over funds.
+A pool **cranker** submits `roll_cycle`. Any wallet can do this, including a
+nonmember. A **keeper** is an off-chain process that finds and submits due work.
+An automation may restrict its own cranks to a registered keeper. Paying fees
+grants no authority over funds.
 
 | Operation | Who authorizes the effect | Who supplies SOL for fees and new accounts | USDC source |
 | --- | --- | --- | --- |
-| Create a pool, join, contribute, propose or vote | The required wallet signer and pool rules | The initiating user | Personal wallet for deposits and applicable charges; optional one-time USDC enrollment reward from a dedicated pool USDC budget |
-| Execute an approved pool action (`finalize_proposal`, `execute_*`, `tally_closure_claims`, eligible approved withdrawals) | The proposal and the instruction's executor rules | Submitting wallet | Pool treasury for authorized spending and optional governance-approved caller reward |
-| Advance a pool cycle | Pool program checks time, cycle and cursor | Any cranker, including a member | Optional governance-approved pool reward |
-| Request automation funding | Provider program signs through the instance authority PDA | Calling wallet or provider keeper | No transfer at request time |
-| Settle an automation withdrawal | Funded member executes under the applicable cap or approval | Executing member | Pool USDC treasury |
+| Advance a pool cycle with `roll_cycle` | Pool program checks time, cycle and cursor | Cranker submitting the batch | Pool treasury for the optional completion rebate |
+| All other pool operations | Required signers and existing instruction rules | Initiator of each transaction | Only the underlying authorized transfer, if any. No pool rebate. |
 | Run a funded automation | Provider program validates its internal keeper policy (registered keeper or open crankers), the operation and any required evidence | Registered keeper (if configured by the automation) or any cranker | Automation's own USDC for service costs and optional rewards |
 
 The submitter supplies SOL up front, including any required account creation
 funding. [Solana charges fees even on failed execution](https://solana.com/developers/docs/core/fees/fee-structure).
-A reward is a price for successful work. It does not track actual fees, priority
-bids or SOL prices. Rent-exempt balances on program accounts remain protected.
-There is no operating SOL balance on the pool, including for rollovers,
-automations or enrollment. Sponsored enrollments associate a new member account
-with its sponsoring pool as a one-time operation and pay a small USDC reward
-from a dedicated USDC budget while the joining member fronts SOL fees and
-account setup rent. USDC ↔ SOL conversions are confined to user wallets and
-provider automations (which may hold SOL purely as an implementation detail for
-SOL-native interactions).
+The pool holds no operating SOL balance. Rent-exempt balances remain protected.
+USDC ↔ SOL conversions are confined to user wallets and provider automations.
 
-### Pool progress
+### Rebate eligible only inside `roll_cycle`
 
-Rollover lamport reimbursement is retired. `roll_cycle` and other bounded pool
-execution operations (`finalize_proposal`, proposal `execute_*` instructions,
-`tally_closure_claims`, and eligible approved withdrawal settlements) may offer
-an optional fixed USDC caller reward approved by governance, defaulting to zero.
-For `roll_cycle`, bound total payout per pool and ending cycle even if rollover
-spans multiple transactions, paying at most once on completion to the successful
-cranker's verified USDC account. Intermediate batches can be advanced by members
-or keepers without a reward. Show this distinction before submission.
+Rollover captures the ending electorate, applies pending configuration, updates
+members and departures, checks quorum and automatic closure, and resolves
+eligible proposals supplied at the cycle boundary. These steps share one
+rebate. Resolving a vote leaves any subsequent execution subject to its usual
+timelock, cycle delay and authorization checks.
 
-Only spend authorized, unencumbered treasury funds. Preserve member surplus,
-eviction escrow, refunds and closure claims. Record any reward as a pool
-expense, and prevent duplicate payouts on retries or concurrent callers. Do not
-enable positive rewards until the accounting enforces these constraints. A
-caller must be able to complete rollover or other pool execution operations
-without claiming a reward, including during automatic closure or when funds are
-insufficient. An unpaid execution creates no deferred claim. Members remain
-responsible for advancing their pool when no keeper volunteers.
+Governance may set a fixed USDC rebate, defaulting to zero. It is independent
+of SOL prices, priority bids and actual fees. Pay at most once per pool and
+ending cycle, atomically on completion, to the completing cranker's verified
+USDC account. Intermediate batches earn nothing, even when different wallets
+submit them. Show this distinction before submission.
+
+Record the rebate as a pool expense using only authorized, unencumbered
+treasury funds. Protect member surplus, eviction escrow, refunds and closure
+claims before enabling payment. Allow completion without payment, including
+during automatic closure or when funds are insufficient. Unpaid completion
+creates no deferred claim. Members can advance the pool if no keeper does.
+
+### Initiator pays for every other pool operation
+
+The wallet submitting each standalone action pays its own fees and account
+creation costs. This includes creating or joining a pool, deposits, member
+updates, proposals, votes, departures, closure tallies and refund claims.
+Standalone `finalize_proposal` earns nothing even when it resolves a proposal
+omitted at rollover. The same applies to all proposal `execute_*` instructions.
+Bundling another instruction with `roll_cycle` never increases the rebate.
+
+For separate withdrawals the requester pays for the request and the executor
+pays for settlement, even if governance approved the withdrawal. For automation
+requests the calling wallet pays while the instance authority signs. A funded
+member still submits and pays for `spend_automation`. The authorized USDC
+transfer goes to its specified destination without a caller rebate.
+
+The [one-time enrollment incentive](0008-wallet-funding-and-onboarding.md)
+uses its dedicated USDC budget. The joining wallet pays SOL and earns no
+rollover rebate. Provider rewards for running a funded automation come from
+the automation's own balance and follow its own execution policy.
 
 ### Automation progress
 
@@ -125,7 +133,7 @@ the shortfall and defer or expire the operation according to its terms.
   clearing the registered keeper to the automation's authorized path. Neither a
   registered keeper nor an open cranker gains pool membership, voting or direct
   pool treasury withdrawal authority.
-- Bind a pool reward to the ending cycle (or target pool operation) and an
+- Bind a pool rebate to the pool and ending cycle and an
   automation reward to the instance and underlying business event. Changing a
   request ID, updating configuration or retrying cannot make the same completed
   work payable twice.
@@ -168,10 +176,8 @@ budgets.
   reimbursements and the pool automation SOL vault, SOL policies, pull
   instructions and SOL settlement accounts, while preserving funded-member
   automation USDC settlement (`spend_automation`) and pool USDC withdrawal
-  rules. Optional governance-set USDC caller rewards for `roll_cycle` and other
-  pool execution operations (`finalize_proposal`, proposal `execute_*`,
-  `tally_closure_claims`, and eligible approved withdrawal settlements) remain
-  tracked in the [backlog](../../../TASKLIST.md).
+  rules. The USDC completion rebate for `roll_cycle` remains in the
+  [backlog](../../../TASKLIST.md).
 - [Sponsored enrollment](../src/enrollment.rs) already implements the simplified
   one-time USDC-reward enrollment model (`fund_enrollment`, `cancel_enrollment`,
   `sponsored_join_pool`) with member-fronted SOL fees and retired pool SOL
@@ -186,6 +192,6 @@ budgets.
   the [backlog](../../../TASKLIST.md).
 - The [pool cycle keeper](../../../scripts/crank-keeper.mjs) currently cranks
   `roll_cycle` and still contains stale lamport-reimbursement log messaging;
-  updating it alongside console and web views for USDC execution rewards,
-  reconciliation and additional pool execution operations is tracked in the
+  updating it alongside console and web views for rollover rebates,
+  initiator costs and reconciliation is tracked in the
   [backlog](../../../TASKLIST.md).
