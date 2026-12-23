@@ -162,7 +162,7 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
 
   const lastTx = txs[txs.length - 1];
   console.log(`[Keeper] Successfully rolled cycle for pool ${poolKeyStr}! Tx: ${lastTx}`);
-  console.log(`[Keeper] Cranker balance changed by ${netLamports} lamports after fees, snapshot rent, and reimbursements.`);
+  console.log(`[Keeper] Cranker balance changed by ${netLamports} lamports including transaction fees and account rent. The pool pays no SOL.`);
 
   return {
     rolled: true,

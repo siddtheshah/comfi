@@ -125,6 +125,73 @@ and initiator-paid. Other permitted standalone actions earn no rebate.
    approval, including those still under timelock. There is no N+1 vote
    in a closed pool.
 
+### Operational funding
+
+Use the pool's existing USDC vault. Governance sets the rate and cap in
+atomic USDC units. Both start at zero. Freeze them for cycle N before
+applying any changes for N+1. Crankers supply their own SOL for fees and
+rent even when the pool pays no rebate.
+
+At the cutoff, compute the following amounts in atomic units.
+
+```text
+headroom = min(vault balance − non-conferred capital, conferred capital)
+spendable = max(0, headroom − other reserves)
+```
+
+Non-conferred capital already includes eviction escrow. Other reserves
+cover only fixed obligations still included in both sides of the minimum,
+such as an outstanding refund that has no other protection. Deduct each
+obligation once. A departed member's positive net contribution is a weight
+for dividing the junior balance at closure, not a fixed USDC debt. Never
+spend against a finalized closure balance. With no funded members in N,
+set spendable to zero. Due payments then fail and rollover completes unpaid.
+
+Use the frozen budget throughout the boundary. Deposits, newly conferred
+capital and unsolicited vault credits during processing cannot enlarge it.
+Sum the distinct due amounts with checked widened arithmetic. If they fit,
+hold the full sum until every request has an outcome. Release any unused
+reservation only after verified failures. If they do not fit, reserve zero
+and fail the entire set. In either case subtract only successful payments
+from spendable before considering the rebate.
+
+### Fixing the rebate before claims
+
+1. Resolve withdrawals and other actions with uncertain outcomes. Determine
+   whether the pool will close, including the result of the quorum check.
+   Preserve the ending membership and stage departures. Do not finalize
+   their claim weights yet.
+2. Freeze the exact list of remaining mandatory work from program state.
+   Include each remaining member update, required closure tally and the
+   cycle advance once. Count tally entries even when their claim weight
+   will be zero. The rebate amount cannot change which entries must be
+   processed. Planning passes earn no units.
+3. Add these required units to the completed count. Compute
+   `min(cap, rate × units)` using a widened product. Reserve the full
+   result if it fits the remaining budget, otherwise fix the rebate at
+   zero. Persist the decision across batches. A one-unit shortfall pays
+   zero and creates no debt.
+4. Stage claim weights using the benefit index after successful payments
+   and the reserved rebate. For each expense add
+   `floor(amount × BENEFIT_SCALE / funded_members_in_N)` to the index.
+   Preserve fractional accrual through the existing member index. Use the
+   vault balance net of the reserved rebate for the closure snapshot.
+   Keep refunds and claims inaccessible until completion.
+5. Verify the actual committed count matches the plan and all cursors are
+   exhausted. Atomically pay any reserved rebate to the completing
+   cranker's verified USDC account, commit the expense, publish the staged
+   claims and record completion. A bad payout account or interrupted batch
+   leaves the same reservation for retry by any cranker. It cannot turn a
+   funded plan into unpaid completion or change claim weights.
+
+A standalone close must first finish any due boundary. If it closes between
+boundaries, tally against the existing balances without another cycle
+advance or rebate. Preserve the last rollover payment record.
+
+The [client estimate](../../../apps/shared/rollover-funding.ts) assumes
+all due requests without a verified failure succeed. Only the program's
+completion record confirms a payout.
+
 ### Failed payments require a fresh vote
 
 When N+1 opens, the pool automatically creates exactly one new proposal per

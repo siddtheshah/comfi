@@ -81,7 +81,8 @@ treasury funds after the collective withdrawal funding check. Under
 [ADR 0010](0010-pool-rebate-eligibility.md#settlement-order-at-the-end-of-cycle-n),
 share the benefit of each paid rebate and approved payment equally across
 the ending cycle's funded members. Protect surplus, escrow, refunds and closure
-claims before enabling payment. Allow completion without payment, including
+claims before enabling payment. Follow the [reservation and claim order in ADR 0010](0010-pool-rebate-eligibility.md#fixing-the-rebate-before-claims).
+Allow completion without payment, including
 during automatic closure or when funds are insufficient. Unpaid completion
 creates no deferred claim. Members can advance the pool if no keeper does.
 
@@ -204,7 +205,7 @@ budgets.
   configuration, enforcement, rotation and client/keeper support is tracked in
   the [backlog](../../../TASKLIST.md).
 - The [pool cycle keeper](../../../scripts/crank-keeper.mjs) currently cranks
-  `roll_cycle` and still contains stale lamport-reimbursement log messaging;
-  updating it alongside console and web views for rollover rebates,
+  `roll_cycle` and reports the cranker’s SOL balance change. Connecting the funding
+  estimate and confirmed payout to keeper, console and web views for rebates,
   initiator costs and reconciliation is tracked in the
   [backlog](../../../TASKLIST.md).
