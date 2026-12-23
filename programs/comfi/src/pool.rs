@@ -262,7 +262,7 @@ pub struct CreateProposal<'info> {
         init,
         payer = proposer_wallet,
         space = Proposal::SPACE,
-        seeds = [b"proposal", pool.key().as_ref(), &pool.next_proposal_id.to_le_bytes()],
+        seeds = [Proposal::SEED, pool.key().as_ref(), &pool.next_proposal_id.to_le_bytes()],
         bump
     )]
     pub proposal: Account<'info, Proposal>,
@@ -1437,7 +1437,17 @@ pub struct Proposal {
 }
 
 impl Proposal {
+    pub(crate) const SEED: &'static [u8] = b"proposal";
     pub const SPACE: usize = 8 + 32 + 8 + 32 + 65 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 1 + 4 + 1;
+
+    fn verify_address(&self, key: &Pubkey) -> Result<()> {
+        let (expected, bump) = Pubkey::find_program_address(
+            &[Self::SEED, self.pool.as_ref(), &self.id.to_le_bytes()],
+            &crate::ID,
+        );
+        require!(*key == expected && self.bump == bump, ComfiError::InvalidRolloverProposal);
+        Ok(())
+    }
 
     #[cfg(test)]
     fn required_votes_for_pool(&self, pool: &Pool) -> Result<u32> {
@@ -1923,17 +1933,15 @@ pub fn process_cycle_proposals<'info>(
             if &data[..8] != Proposal::DISCRIMINATOR {
                 continue;
             }
-            let mut slice: &[u8] = &data;
-            match Proposal::try_deserialize(&mut slice) {
-                Ok(p) => p,
-                Err(_) => continue,
-            }
+            require_keys_eq!(*account_info.owner, crate::ID, ComfiError::InvalidRolloverProposal);
+            Proposal::try_deserialize(&mut &data[..])?
         };
 
-        if proposal.pool != pool_key
-            || ending_cycle < proposal.voting_cycle
-            || ending_cycle > proposal.deadline_cycle
-        {
+        if proposal.pool != pool_key {
+            continue;
+        }
+        proposal.verify_address(account_info.key)?;
+        if ending_cycle < proposal.voting_cycle || ending_cycle > proposal.deadline_cycle {
             continue;
         }
         if proposal.state != ProposalState::Queued && proposal.state != ProposalState::Open {
@@ -7796,6 +7804,14 @@ mod tests {
         };
         let action_close = ProposalAction::ClosePool;
 
+        let (key_1, bump_1) = Pubkey::find_program_address(
+            &[Proposal::SEED, pool_key.as_ref(), &1u64.to_le_bytes()],
+            &owner,
+        );
+        let (key_2, bump_2) = Pubkey::find_program_address(
+            &[Proposal::SEED, pool_key.as_ref(), &2u64.to_le_bytes()],
+            &owner,
+        );
         let p_spend = Proposal {
             pool: pool_key,
             id: 1,
@@ -7809,7 +7825,7 @@ mod tests {
             deadline: 1000,
             executable_after: 0,
             state: ProposalState::Open,
-            bump: 255,
+            bump: bump_1,
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 5001,
             target_is_voter: false,
@@ -7827,7 +7843,7 @@ mod tests {
             deadline: 1000,
             executable_after: 0,
             state: ProposalState::Open,
-            bump: 255,
+            bump: bump_2,
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 5001,
             target_is_voter: false,
@@ -7840,8 +7856,6 @@ mod tests {
 
         let mut l1 = 1_000_000;
         let mut l2 = 1_000_000;
-        let key_1 = Pubkey::new_unique();
-        let key_2 = Pubkey::new_unique();
         let acc_spend = AccountInfo::new(&key_1, false, true, &mut l1, &mut data_spend, &owner, false);
         let acc_close = AccountInfo::new(&key_2, false, true, &mut l2, &mut data_close, &owner, false);
 
@@ -7858,6 +7872,34 @@ mod tests {
         assert_eq!(updated_spend.state, ProposalState::Open);
         // ClosePool proposal should be resolved to Executable:
         assert_eq!(updated_close.state, ProposalState::Executable);
+    }
+
+    #[test]
+    fn rollover_rejects_proposal_with_wrong_address_or_owner() {
+        let pool_key = Pubkey::new_unique();
+        let mut pool = create_test_pool();
+        let mut proposal = deadline_proposal(pool_key, 2, 1);
+        let (expected, bump) = Pubkey::find_program_address(
+            &[Proposal::SEED, pool_key.as_ref(), &proposal.id.to_le_bytes()],
+            &crate::ID,
+        );
+        proposal.bump = bump;
+        let wrong_key = Pubkey::new_unique();
+        let wrong_owner = Pubkey::new_unique();
+        for (key, owner, recorded_bump) in [
+            (&wrong_key, &crate::ID, bump),
+            (&expected, &wrong_owner, bump),
+            (&expected, &crate::ID, bump.wrapping_add(1)),
+        ] {
+            proposal.bump = recorded_bump;
+            let mut data = vec![0; Proposal::SPACE];
+            proposal.try_serialize(&mut &mut data[..]).unwrap();
+            let mut lamports = 0;
+            let account = AccountInfo::new(key, false, true, &mut lamports, &mut data, owner, false);
+            let result = pool_handlers::process_cycle_proposals(pool_key, &mut pool, 2, None, &[account]);
+            assert_eq!(result.unwrap_err(), ComfiError::InvalidRolloverProposal.into());
+            assert_eq!(Proposal::try_deserialize(&mut &data[..]).unwrap().state, ProposalState::Open);
+        }
     }
 
     #[test]
@@ -10599,7 +10641,7 @@ mod tests {
         for split in [false, true] {
             for (voting_cycle, votes) in [(2, 1), (1, 2)] {
                 let mut pool = create_test_pool();
-                let [pool_key, first, second, proposal_key] = std::array::from_fn(|_| Pubkey::new_unique());
+                let [pool_key, first, second] = std::array::from_fn(|_| Pubkey::new_unique());
                 pool.head_member = Some(first);
                 pool.current_cycle = 2;
                 pool.member_count = 2;
@@ -10612,7 +10654,13 @@ mod tests {
                 let mut first_data = create_test_member_data(pool_key, first, Some(second), MemberStatus::Active, 50, true);
                 let mut second_data = create_test_member_data(pool_key, second, None, MemberStatus::Active, 0, true);
                 let mut proposal_data = vec![0; Proposal::SPACE];
-                deadline_proposal(pool_key, voting_cycle, votes).try_serialize(&mut &mut proposal_data[..]).unwrap();
+                let mut proposal = deadline_proposal(pool_key, voting_cycle, votes);
+                let (proposal_key, bump) = Pubkey::find_program_address(
+                    &[Proposal::SEED, pool_key.as_ref(), &proposal.id.to_le_bytes()],
+                    &owner,
+                );
+                proposal.bump = bump;
+                proposal.try_serialize(&mut &mut proposal_data[..]).unwrap();
                 let (mut first_lamports, mut second_lamports, mut proposal_lamports) = (0, 0, 0);
                 let first_account = AccountInfo::new(&first, false, true, &mut first_lamports, &mut first_data, &owner, false);
                 let second_account = AccountInfo::new(&second, false, true, &mut second_lamports, &mut second_data, &owner, false);

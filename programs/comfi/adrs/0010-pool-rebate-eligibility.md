@@ -158,6 +158,70 @@ In the last row each cycle 7 member records 28 USDC of benefit, including
 0.50 USDC for the rebate. At the same rate, 16 completed operations would
 reach the 3 USDC cap, assuming enough funds remain.
 
+### Rollover storage and upgrade
+
+Store rollover progress in a versioned PDA keyed by the pool. Keep the
+existing pool, member, proposal, request and cycle electorate layouts,
+including the closure tally at offset 559 in the 616-byte pool account.
+Store withdrawal outcomes separately, keyed by the approval proposal. A
+failed outcome links to its successor proposal when one is created. Vote
+receipts remain scoped to the proposal ID.
+
+Use the pool's `next_proposal_id` as the upper bound of the inventory.
+Member and automation proposals allocate contiguous IDs from the same
+counter. Store the next unindexed ID and a paged list of
+unresolved IDs. At the first inventory build, scan from zero in bounded
+batches. At later rollovers, scan the new ID range and revisit the unresolved
+list. Skip terminal proposals after reading their state and retire their
+entries during the scan so ordinary rollovers do not repeat all proposal
+history. Standalone finalization or execution between rollovers is picked
+up from the proposal's latest committed state. Persist each cursor advance
+with the corresponding inventory changes.
+
+Each batch must supply the next expected proposal account. Derive its
+address from the pool and ID, and verify ownership, the account type, the
+stored ID and the pool. Observe active proposals in ascending ID order.
+For withdrawal funding, deduplicate by request PDA. Process each verified
+request once, and resolve other approvals for that same request without a
+second transfer or successor. A missing or mismatched account leaves the
+cursor at the same item. The program completes the scan only after it
+reaches the captured upper bound and visits every previously indexed
+unresolved entry, including work that remains pending for a later cycle.
+
+At the first batch of a boundary, persist the ending cycle, cutoff time,
+electorates, funded member count, active rule settings and proposal upper
+bound. Hold that snapshot until the final batch, including when the member
+cursor is empty. A proposal first made executable during the rollover
+uses the captured finalization time for its timelock. Waiting between
+batches cannot make new work due at that boundary. Conflicting instructions
+must validate the canonical progress account before mutating the pool or
+its proposal, member and withdrawal records.
+
+The submitting cranker supplies rent for rollover progress, inventory pages,
+and the records and proposal accounts created during rollover. Reuse the
+progress account and inventory storage. Rent remains separate from the USDC
+rebate. Persist the last completed cycle and its payout outcome so restarting
+the process cannot pay it again. Keep historical electorate accounts and
+existing closure claim records available.
+
+New pools begin with an empty inventory. For an existing pool, finish any
+legacy member batch already in flight before starting inventory bootstrap.
+Bootstrap validates a contiguous prefix of canonical proposals and reads
+their existing state. Queued, open and executable proposals remain in the inventory.
+Executed and rejected proposals stay historical. Keep pending requests and
+their existing approvals and receipts intact. Reconcile any IDs created
+during bootstrap. Activate the new path only in a transaction that verifies
+the index has caught up to the pool's current proposal counter. Check the existing closure
+tally initialization independently, and preserve claims already snapshotted
+or paid. Previously closed pools keep their terminal state and cannot earn
+a new rollover rebate.
+
+Activate rollover-only settlement with the new instruction accounts,
+planner and keeper together. The upgrade tests must cover interrupted
+inventory bootstrap, concurrent crankers, proposal creation and terminal
+transitions between batches, zero proposals, old approvals and a legacy
+rollover resumed before activation.
+
 ## Threat Model and Attack Mitigations
 
 - Derive the effect from the approved proposal or pool state. Verify the

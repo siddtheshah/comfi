@@ -388,4 +388,6 @@ pub enum ComfiError {
     InvalidEnrollmentBudget,
     #[msg("No sponsored enrollment slots remain.")]
     EnrollmentExhausted,
+    #[msg("Rollover proposal account does not match its program, pool or proposal ID.")]
+    InvalidRolloverProposal,
 }

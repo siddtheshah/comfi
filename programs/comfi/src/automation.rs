@@ -694,7 +694,7 @@ pub struct CreateAutomationProposal<'info> {
         init,
         payer = proposal_rent_payer,
         space = Proposal::SPACE,
-        seeds = [b"proposal".as_ref(), pool.key().as_ref(), &pool.next_proposal_id.to_le_bytes()],
+        seeds = [Proposal::SEED, pool.key().as_ref(), &pool.next_proposal_id.to_le_bytes()],
         bump
     )]
     pub proposal: Box<Account<'info, Proposal>>,
