@@ -76,15 +76,15 @@ creates no deferred claim. Members can advance the pool if no keeper does.
 ### Initiator costs
 
 The initiator pays SOL for opinionated actions such as proposing, voting or
-requesting a withdrawal. Anyone submitting a separate instruction also pays
-for that call. Standalone finalization, proposal execution, closure tallies
-and settlements have no independent payout, even if the underlying work
-qualifies for inclusion in rollover.
+requesting a withdrawal. Permitted standalone actions such as proposal
+finalization, execution and closure tallies earn no rebate.
 
-For automation funding requests the calling wallet pays while the instance
-authority signs. A funded member submits and pays for a separate
-`spend_automation` settlement. The authorized USDC transfer goes to its
-specified destination.
+[One-time withdrawals](0010-pool-rebate-eligibility.md#one-time-withdrawals-settle-only-at-rollover)
+settle exclusively in `roll_cycle`. The cranker fronts SOL and the recipient
+receives the full approved amount without a settlement fee. This also applies
+to approved automation withdrawals. For automation funding requests the
+calling wallet pays while the instance authority signs. A funded member
+still pays for a separate `spend_automation` under a spending cap.
 
 The [one-time enrollment incentive](0008-wallet-funding-and-onboarding.md)
 uses its dedicated USDC budget. The joining wallet pays SOL and earns no
@@ -117,8 +117,9 @@ internal implementation detail; the pool never supplies SOL.
 
 An automation must secure funding before promising payouts. A spending limit
 alone supplies no balance. A keeper (registered or open) can trigger a funding
-request, but cannot bypass member settlement. Providers must monitor balances
-and request funds in time for a member to act. If funding is unavailable, expose
+request, but cannot bypass pool settlement rules. Providers must allow
+time for rollover on one-time withdrawals or member action on capped spends.
+If funding is unavailable, expose
 the shortfall and defer or expire the operation according to its terms.
 
 ## Threat Model and Attack Mitigations

@@ -58,7 +58,7 @@ These are logical inputs and outputs. The wire specification will define Anchor 
 | --- | --- |
 | `install(pool, initial_config)` | Invoked on governance-approved activation. Initializes the integration and makes its link active. The hook and activation commit together. |
 | `configure(config_bytes)` | Invoked for a governance-approved update to pool-facing configuration. The automation defines the encoding and interpretation. ComFi binds the approved bytes to the proposal and advances the recorded configuration revision on success. The automation can separately maintain application state through its own instructions. |
-| `request_automation_withdrawal` | The provider calls ComFi through its instance authority PDA. A funded member settles the request under the rules below. |
+| `request_automation_withdrawal` | The provider calls ComFi through its instance authority PDA. Settlement follows the withdrawal rules below. |
 | `uninstall()` | A governance-approved ComFi action revokes the link. The provider may implement an uninstall hook for its own cleanup. Governance can revoke access even if the hook fails or the provider is unavailable. |
 | `parent_pool` | Immutable address of the ComFi pool. Automations and clients can use it to read the pool and its membership records from ComFi. |
 
@@ -70,7 +70,7 @@ Keep governance dispatch and funding requests in separate calls. The provider in
 
 An active installation can receive the same cycle-specific `SetSpenderLimit` authorization as a member. Its spender identity is the ComFi PDA derived from `["automation_spender", installation, generation_le_u64, approved_deployment_slot_le_u64]`. The address identifies the spender in the proposal, `SpenderCycle.member` and `WithdrawalRequest.requester`. It has no member account or vote. Reinstallation or approval of another deployment invalidates previous grants and requests. ComFi verifies the live provider deployment when granting, requesting and settling.
 
-The instance authority signs a request by CPI. A funded member executes the exact amount through the common withdrawal logic. A capped transfer requires a USDC account owned by the instance authority. An approved withdrawal can pay the specified merchant account directly. A cap expires at rollover and pending requests are evaluated against the execution cycle. All funded members share the accounting benefit because there is no requesting member to exclude. A grant alone moves no money. Installing an automation grants no spending limit.
+The instance authority signs a request by CPI. A funded member settles capped spending to a USDC account owned by the instance authority. A cap expires at rollover and pending capped requests are evaluated against the execution cycle. [One-time withdrawals](0010-pool-rebate-eligibility.md#one-time-withdrawals-settle-only-at-rollover) settle only in `roll_cycle` for the exact approved amount and destination, which may be a merchant account. All funded members share the accounting benefit because there is no requesting member to exclude. A grant alone moves no money. Installing an automation grants no spending limit.
 
 ### Provider execution and retries
 
@@ -115,7 +115,7 @@ on-chain state before retrying. See
 ### Weekly tennis court rental
 
 Members approve a venue installation and a cycle spending limit. The venue
-requests USDC ahead of the reservation and a funded member settles it. When
+requests USDC under its cap and a funded member settles it before the reservation. When
 a slot is due, the automation's registered keeper — or any cranker if the
 automation leaves execution open — presents the venue's signed commitment. The
 program checks its internal keeper policy (if configured) and the parent

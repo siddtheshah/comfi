@@ -19,8 +19,10 @@ effect. Members should bear the cost of expressing their own preferences.
 
 ## Considered Options
 
-An instruction name alone cannot settle eligibility. Both an individually
-approved withdrawal and a discretionary spend under a cap can use `spend`.
+The current `spend` instruction handles both individually approved
+withdrawals and discretionary spending under a cap. A paid fast path would let
+some recipients receive funds sooner by covering settlement costs.
+Rollover gives every approved payment the same timing rule.
 We classify the work by who determines the outcome.
 
 ## Decision Outcome
@@ -49,11 +51,24 @@ can receive one optional USDC rebate for the pool and ending cycle under
 [ADR 0009](0009-execution-and-fee-payers.md). Completing more proposals
 does not multiply the rebate.
 
-Anyone choosing a separate execution path pays for that transaction. For
-example, a funded member settling an approved withdrawal separately pays
-the fees and receives no rebate. The same work performed during rollover
-counts toward the shared rebate. A standalone instruction bundled alongside
-`roll_cycle` remains separate.
+### One-time withdrawals settle only at rollover
+
+A one-time withdrawal is a specific request approved by an
+`ApproveWithdrawal` proposal, whether for a member or an automation.
+**Only `roll_cycle` may pay it.** Approval leaves the request pending.
+At the first eligible rollover after the timelock and cycle delay have
+elapsed, the pool transfers the full approved amount to the recorded
+recipient and marks the request spent and the proposal executed atomically.
+Recheck authorization, available funds and pool protections before transfer.
+
+The withdrawer waits for rollover but pays no settlement fee and need not
+submit a second transaction. A 40 USDC approval delivers 40 USDC, even if
+the cranker rebate is zero. The initiator still pays to submit the request
+and each voter pays to vote.
+
+Reject standalone settlement through `spend` or `spend_automation`, even
+when bundled with `roll_cycle`. Spending under a cap remains discretionary
+and initiator-paid. Other permitted standalone actions earn no rebate.
 
 ## Threat Model and Attack Mitigations
 
@@ -73,8 +88,8 @@ proposer, voters or requester a rebate.
 
 ## Consequences
 
-Eligible work may wait for a rollover. Preserve unpaid progress and
-authorized standalone paths for time-sensitive work. Enrollment incentives
+Show approved one-time withdrawals as pending until the transfer confirms.
+There is no paid option to accelerate settlement. Enrollment incentives
 and provider-funded automation rewards retain their separate budgets.
 
 ## Implementation References
@@ -82,6 +97,6 @@ and provider-funded automation rewards retain their separate budgets.
 [Pool logic](../src/pool.rs) already resolves some proposals at rollover.
 It still handles proposal execution and withdrawal settlement separately.
 `tally_closure_claims` runs after closure, when ordinary rollover is blocked.
-These operations need a rollover path that preserves their preconditions
-before they can contribute to a rebate. The existing standalone calls pay
-no rebate.
+The [backlog](../../../TASKLIST.md) tracks moving these operations into
+rollover and removing standalone settlement for one-time withdrawals.
+Existing standalone calls pay no rebate.
