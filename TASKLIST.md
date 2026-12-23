@@ -57,6 +57,8 @@ The collective funding check and failure records depend on an authoritative prop
 
 Keep the rebate disabled until completion and accounting are verified. Pay `min(cycle cap, rate per operation × completed operations)` once at completion.
 
+- [ ] [Claimed: Codex-Pool-Funding | Deadline: 2026-12-24T00:30:00Z] Finalize ADR 0010 operational funding, including protected balances, withdrawal priority and the rebate basis for departures and closure. Add a shared, tested funding calculation for clients.
+
 The rebate depends on the final operation count, which includes closure tallies. Its benefit also changes the net claims used in those tallies and the claims recorded for funded departures. Define when the amount and funding decision become fixed, then verify that no claim becomes final against a pre-rebate basis when a rebate is paid. Test both paid and unpaid completion across batches.
 
 - [ ] Add a governance-set USDC rate per operation and cycle cap, both defaulting to zero. Snapshot both for the ending cycle. Calculate in atomic units with checked, widened arithmetic. Test zero settings, cap boundaries, large totals and rate changes during rollover.
