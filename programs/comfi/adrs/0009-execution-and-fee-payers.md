@@ -68,7 +68,10 @@ USDC account. Intermediate batches earn nothing, even when different wallets
 submit them. Show this distinction before submission.
 
 Record the rebate as a pool expense using only authorized, unencumbered
-treasury funds. Protect member surplus, eviction escrow, refunds and closure
+treasury funds after the collective withdrawal funding check. Under
+[ADR 0010](0010-pool-rebate-eligibility.md#settlement-order-at-the-end-of-cycle-n),
+share the benefit of each paid rebate and approved payment equally across
+the ending cycle's funded members. Protect surplus, escrow, refunds and closure
 claims before enabling payment. Allow completion without payment, including
 during automatic closure or when funds are insufficient. Unpaid completion
 creates no deferred claim. Members can advance the pool if no keeper does.
@@ -80,8 +83,10 @@ requesting a withdrawal. Permitted standalone actions such as proposal
 finalization, execution and closure tallies earn no rebate.
 
 [One-time withdrawals](0010-pool-rebate-eligibility.md#one-time-withdrawals-settle-only-at-rollover)
-settle exclusively in `roll_cycle`. The cranker fronts SOL and the recipient
-receives the full approved amount without a settlement fee. This also applies
+settle exclusively in `roll_cycle`. The cranker fronts SOL. Successful
+payments deliver the full amount without a settlement fee. A shortfall
+fails all due withdrawals before closure. Each failed payment requires a
+fresh proposal with zero votes when the next cycle opens. This also applies
 to approved automation withdrawals. For automation funding requests the
 calling wallet pays while the instance authority signs. A funded member
 still pays for a separate `spend_automation` under a spending cap.

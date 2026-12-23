@@ -57,18 +57,74 @@ A one-time withdrawal is a specific request approved by an
 `ApproveWithdrawal` proposal, whether for a member or an automation.
 **Only `roll_cycle` may pay it.** Approval leaves the request pending.
 At the first eligible rollover after the timelock and cycle delay have
-elapsed, the pool transfers the full approved amount to the recorded
-recipient and marks the request spent and the proposal executed atomically.
-Recheck authorization, available funds and pool protections before transfer.
+elapsed, include the request in the funding check below. For each successful
+payment, transfer the full amount to the recorded recipient, mark the request
+spent and mark the proposal executed in one atomic operation.
 
 The withdrawer waits for rollover but pays no settlement fee and need not
-submit a second transaction. A 40 USDC approval delivers 40 USDC, even if
+submit a second transaction. A successful 40 USDC payment delivers 40 USDC, even if
 the cranker rebate is zero. The initiator still pays to submit the request
 and each voter pays to vote.
 
 Reject standalone settlement through `spend` or `spend_automation`, even
 when bundled with `roll_cycle`. Spending under a cap remains discretionary
 and initiator-paid. Other permitted standalone actions earn no rebate.
+
+### Settlement order at the end of cycle N
+
+1. **Fix the accounting basis.** Snapshot the funded members of cycle N
+   before updating funding, applying departures or admitting new members.
+   Those members bear the cost of approved withdrawals and the cranker
+   rebate actually paid. Tally each expense equally as benefit across all
+   of them, including any funded requester. Voting eligibility is irrelevant.
+   A member leaving at this boundary still shares the expense. Someone first
+   funded in N+1 does not. Preserve this basis through the final batch.
+2. **Check the entire withdrawal total before transferring anything.**
+   Count each distinct approved member or automation request due at this
+   boundary once. Compare their sum with spendable pool funds after protecting
+   surplus, escrow, refunds and existing claims. If the total exceeds those
+   funds, fail **every** due withdrawal. Pay no withdrawals, record no
+   withdrawal benefit and continue rollover. Never select winners by account order,
+   split payments or pay an earlier batch before the check is complete.
+3. **Settle and account.** If funds suffice, reserve the full total across
+   batches and recheck each payment's authorization and destination.
+   Record each success or verified failure exactly once. The optional
+   cranker rebate uses only remaining unencumbered funds and cannot cause a
+   withdrawal shortfall. Charge no benefit for a failed payment or an unpaid
+   rebate. A cranker receives USDC while the members' benefit entries are
+   accounting records used in the closure calculation.
+4. **Resolve withdrawals before closure.** Both voted and automatic closure
+   must wait for all due outcomes. A separate close call cannot bypass this
+   order. Use post-settlement balances and benefits for closure claims.
+   Preserve the timelock and cycle delay on approvals that are not yet due.
+   Before closing, record a final outcome and reason for every unpaid
+   approval, including those still under timelock. There is no N+1 vote
+   in a closed pool.
+
+### Failed payments require a fresh vote
+
+When N+1 opens, the pool automatically creates exactly one new proposal per
+failed payment, including every payment in a collective shortfall. Preserve
+the same immutable withdrawal terms, including requester, amount, recipient
+and justification. Link the attempts and retire the old approval. Use a new
+proposal ID, zero yes and no votes, fresh vote receipts and a new voting
+window **starting in N+1**. Previous voters can vote again. Require fresh
+approval and all execution checks before any later payment. Repeat this rule
+on each failed attempt. The requester need not resubmit.
+
+Only a verified payment failure triggers a new proposal. An approval waiting
+on its timelock is still pending. A missing account, interrupted batch or
+uncertain transaction requires reconciliation and resumption of the same
+attempt. Rejected proposals do not trigger a fresh vote.
+
+### Example
+
+Cycle 7 has four funded members and two due withdrawals of 60 and 50 USDC.
+With 100 USDC spendable, both fail. If the pool continues, two new proposals
+open in cycle 8 with zero votes. With 112 USDC spendable, both can instead
+settle in full and a configured 2 USDC rebate can be paid. Each cycle 7
+member records 28 USDC of benefit, including 0.50 USDC for the rebate.
+With exactly 110 USDC, both settle and the rebate goes unpaid.
 
 ## Threat Model and Attack Mitigations
 
@@ -88,7 +144,8 @@ proposer, voters or requester a rebate.
 
 ## Consequences
 
-Show approved one-time withdrawals as pending until the transfer confirms.
+Show each withdrawal as pending until its outcome is confirmed. Show the
+failure reason and link to the fresh vote when one exists.
 There is no paid option to accelerate settlement. Enrollment incentives
 and provider-funded automation rewards retain their separate budgets.
 
