@@ -17,6 +17,7 @@ One-time member and automation withdrawals (`ApproveWithdrawal`) settle **only i
 - [x] [Completed: Codex-Withdrawal-Policy] Document rollover-only settlement of all one-time withdrawals in the ADRs and backlog. The withdrawer waits for an eligible rollover and pays no settlement fee.
 - [x] [Completed: Codex-ADR10-Scope] Scope ADR 0010 alignment against the current program and clients. Break the remaining implementation into ordered tasks with dependencies, open decisions and verification criteria.
 - [x] [Completed: Codex-Rollover-Policy] Resolve ADR 0010 and backlog decisions on ending-cycle benefits, collective withdrawal failure on shortfall, fresh proposals for failed payments and settlement before closure.
+- [ ] [Claimed: Codex-Crank-Rate | Deadline: 2026-12-23T21:21:30Z] Update ADRs 0009 and 0010 and the backlog so the completing cranker's reward scales with the number of eligible operations performed during rollover.
 
 ### ADR 0010 implementation scope
 
