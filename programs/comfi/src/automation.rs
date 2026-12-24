@@ -483,7 +483,7 @@ impl AutomationGovernanceArgs {
     pub fn validate(&self) -> Result<()> {
         require!(
             (5001..=10_000).contains(&self.vote_threshold)
-                && self.timelock_seconds >= 0
+                && (0..=crate::pool::MAX_TIMELOCK_SECONDS).contains(&self.timelock_seconds)
                 && (1..=crate::pool::MAX_DEADLINE_CYCLES).contains(&self.deadline_cycles)
                 && (self.max_pending_proposals == 0
                     || self.proposal_rent_payer != Pubkey::default()),
@@ -1996,6 +1996,15 @@ mod tests {
             calls: vec![],
         };
         let mut governance = spec.governance.unwrap();
+        let max_delay = crate::pool::MAX_TIMELOCK_SECONDS;
+        for delay in [-1, max_delay + 1, i64::MAX] {
+            governance.timelock_seconds = delay;
+            assert_eq!(
+                governance.into_governance(0).unwrap_err(),
+                ComfiError::InvalidAutomationGovernance.into()
+            );
+        }
+        governance.timelock_seconds = max_delay;
         governance.deadline_cycles = crate::pool::MAX_DEADLINE_CYCLES;
         assert_eq!(governance.into_governance(1).unwrap().pending_proposals, 1);
         for bad in [0, crate::pool::MAX_DEADLINE_CYCLES + 1, u64::MAX] {

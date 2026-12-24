@@ -1,13 +1,37 @@
-use crate::pool::{ProposalAction, WithdrawalRequest, WithdrawalStatus};
+use crate::pool::{
+    ExecutionMode, ProposalAction, VotingElectorate, WithdrawalRequest, WithdrawalStatus,
+};
 use crate::{ComfiError, Pool, Proposal, ProposalState};
 use anchor_lang::prelude::*;
 use anchor_spl::token::TokenAccount;
+
+#[derive(
+    AnchorSerialize, AnchorDeserialize, Clone, Copy, Default, InitSpace, PartialEq, Eq, Debug,
+)]
+pub enum RolloverPhase {
+    #[default]
+    Idle,
+    Proposals,
+    Members,
+    Completed,
+}
 
 #[account]
 #[derive(InitSpace, Default)]
 pub struct RolloverProgress {
     pub pool: Pubkey,
     pub active: bool,
+    pub phase: RolloverPhase,
+    pub governance_voters: u32,
+    pub closure_voters: u32,
+    pub locked: bool,
+    /// Frozen input length and compacted output length during the scan.
+    pub scan_bound: u64,
+    pub retained_count: u64,
+    /// Locked or past-window items requiring a later decision.
+    pub blocked_count: u64,
+    /// Executable proposals whose delay and timelock have elapsed.
+    pub ready_count: u64,
     pub ending_cycle: u64,
     pub cutoff: i64,
     pub funded_members: u32,
@@ -90,6 +114,19 @@ impl RolloverProgress {
             self.next_unindexed == pool.next_proposal_id,
             ComfiError::IncompleteRolloverInventory
         );
+        let voters = pool.voting_electorate();
+        self.governance_voters = voters.governance_voters;
+        self.closure_voters = voters.closure_voters;
+        self.locked = pool.is_locked;
+        self.scan_bound = self.unresolved_count;
+        self.retained_count = 0;
+        self.blocked_count = 0;
+        self.ready_count = 0;
+        self.phase = if self.scan_bound == 0 {
+            RolloverPhase::Members
+        } else {
+            RolloverPhase::Proposals
+        };
         self.scan_cursor = 0;
         self.due_requests = 0;
         self.due_amount = 0;
@@ -117,17 +154,22 @@ impl RolloverProgress {
         Ok(())
     }
 
-    pub(crate) fn finish_member_batch(
-        &mut self,
-        pool: &Pool,
-        members: u64,
-        finalized: u64,
-    ) -> Result<()> {
+    pub(crate) fn require_member_phase(&self) -> Result<()> {
+        require!(
+            self.active
+                && self.phase == RolloverPhase::Members
+                && self.scan_cursor == self.scan_bound
+                && self.withdrawals_funded.is_some(),
+            ComfiError::IncompleteWithdrawalScan
+        );
+        Ok(())
+    }
+
+    pub(crate) fn finish_member_batch(&mut self, pool: &Pool, members: u64) -> Result<()> {
         require!(self.active, ComfiError::InvalidRolloverProgress);
         let operations = self
             .pending_operations
             .checked_add(members)
-            .and_then(|total| total.checked_add(finalized))
             .ok_or(ComfiError::MathOverflow)?;
         if pool.rollover_cursor.is_none() {
             // Advancing the cycle earns one unit only when the final batch commits.
@@ -135,8 +177,7 @@ impl RolloverProgress {
                 operations.checked_add(1).ok_or(ComfiError::MathOverflow)?;
             self.pending_operations = 0;
             self.active = false;
-            // Only the current member rollover is complete. Inventory coverage
-            // must gate settlement before a nonzero rebate can be enabled.
+            self.phase = RolloverPhase::Completed;
             self.last_completed_cycle = Some(self.ending_cycle);
             self.last_rebate_paid = 0;
         } else {
@@ -197,7 +238,7 @@ pub(crate) fn index_batch(ctx: Context<IndexRolloverProposals>, page: u64) -> Re
     require!(
         !ctx.remaining_accounts.is_empty()
             && page == progress.unresolved_count / capacity
-            && inventory.ids.len() as u64 == progress.unresolved_count % capacity,
+            && inventory.ids.len() as u64 >= progress.unresolved_count % capacity,
         ComfiError::InvalidRolloverProgress
     );
     if inventory.pool == Pubkey::default() {
@@ -208,6 +249,10 @@ pub(crate) fn index_batch(ctx: Context<IndexRolloverProposals>, page: u64) -> Re
         inventory.pool == pool.key() && inventory.page == page,
         ComfiError::InvalidRolloverProgress
     );
+    // Compaction leaves unused suffixes in reusable pages.
+    inventory
+        .ids
+        .truncate((progress.unresolved_count % capacity) as usize);
     for info in ctx.remaining_accounts {
         require_keys_eq!(*info.owner, crate::ID, ComfiError::InvalidRolloverProposal);
         let proposal = Proposal::try_deserialize(&mut &info.try_borrow_data()?[..])?;
@@ -266,7 +311,7 @@ pub struct ScanRolloverWithdrawals<'info> {
     pub vault: Box<Account<'info, TokenAccount>>,
     #[account(mut, has_one = pool, seeds = [RolloverProgress::SEED, pool.key().as_ref()], bump)]
     pub progress: Box<Account<'info, RolloverProgress>>,
-    #[account(has_one = pool, seeds = [b"rollover-inventory", pool.key().as_ref(), &page.to_le_bytes()], bump)]
+    #[account(mut, has_one = pool, seeds = [b"rollover-inventory", pool.key().as_ref(), &page.to_le_bytes()], bump)]
     pub inventory: Box<Account<'info, RolloverInventory>>,
     pub cranker: Signer<'info>,
 }
@@ -344,7 +389,9 @@ impl RolloverProgress {
             .scan_cursor
             .checked_add(1)
             .ok_or(ComfiError::MathOverflow)?;
-        if self.scan_cursor == self.unresolved_count {
+        if self.scan_cursor == self.scan_bound {
+            self.phase = RolloverPhase::Members;
+            self.unresolved_count = self.retained_count;
             self.withdrawals_funded = Some(self.due_amount <= u128::from(self.spendable));
         }
         Ok(())
@@ -359,7 +406,7 @@ pub(crate) fn scan_batch(
 ) -> Result<()> {
     let pool = &mut ctx.accounts.pool;
     let progress = &mut ctx.accounts.progress;
-    let inventory = &ctx.accounts.inventory;
+    let inventory = &mut ctx.accounts.inventory;
     let now = Clock::get()?.unix_timestamp;
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
     require!(
@@ -372,43 +419,209 @@ pub(crate) fn scan_batch(
     );
     progress.begin_or_resume(pool.key(), pool, ctx.accounts.vault.amount, now)?;
     require!(
-        cursor == progress.scan_cursor
+        progress.phase == RolloverPhase::Proposals
+            && cursor == progress.scan_cursor
             && inventory.page == page
-            && !ctx.remaining_accounts.is_empty(),
+            && cursor / RolloverInventory::CAPACITY == page,
         ComfiError::InvalidRolloverProgress
     );
     pool.scanning_withdrawals = true;
     let mut accounts = ctx.remaining_accounts.iter();
+    let target = progress.retained_count / RolloverInventory::CAPACITY;
+    // The write cursor never overtakes the read cursor. Only an earlier
+    // destination needs a second account. Both cursors stop at page edges.
+    let mut earlier = if target < page {
+        let info = accounts.next().ok_or(ComfiError::InvalidRolloverProgress)?;
+        let key = Pubkey::find_program_address(
+            &[
+                b"rollover-inventory",
+                pool.key().as_ref(),
+                &target.to_le_bytes(),
+            ],
+            &crate::ID,
+        )
+        .0;
+        require!(
+            info.is_writable && info.owner == &crate::ID && *info.key == key,
+            ComfiError::InvalidRolloverProgress
+        );
+        let output = RolloverInventory::try_deserialize(&mut &info.try_borrow_data()?[..])?;
+        require!(
+            output.pool == pool.key() && output.page == target,
+            ComfiError::InvalidRolloverProgress
+        );
+        Some((info, output))
+    } else {
+        None
+    };
+    require!(
+        !accounts.as_slice().is_empty(),
+        ComfiError::InvalidRolloverProgress
+    );
     while let Some(info) = accounts.next() {
         let index = progress.scan_cursor;
         require!(
-            index < progress.unresolved_count && index / RolloverInventory::CAPACITY == page,
+            index < progress.scan_bound
+                && index / RolloverInventory::CAPACITY == page
+                && progress.retained_count / RolloverInventory::CAPACITY == target,
             ComfiError::InvalidRolloverProgress
         );
-        let expected = inventory
+        let expected = *inventory
             .ids
             .get((index % RolloverInventory::CAPACITY) as usize)
             .ok_or(ComfiError::InvalidRolloverProgress)?;
-        require_keys_eq!(*info.owner, crate::ID, ComfiError::InvalidRolloverProposal);
-        let proposal = Proposal::try_deserialize(&mut &info.try_borrow_data()?[..])?;
-        require!(
-            proposal.pool == pool.key()
-                && proposal.id == *expected
-                && proposal.id < progress.upper_bound,
-            ComfiError::InvalidRolloverProposal
-        );
-        proposal.verify_address(info.key)?;
-        if proposal.state == ProposalState::Executable
-            && matches!(proposal.action, ProposalAction::ApproveWithdrawal { .. })
-        {
-            let request = accounts
-                .next()
-                .ok_or(ComfiError::InvalidWithdrawalAccount)?;
-            progress.scan_approval(&proposal, request)?;
+        let (proposal, open) = progress.scan_vote(info, expected, &mut accounts)?;
+        if let ProposalAction::ApproveWithdrawal { request } = proposal.action {
+            if open || proposal.state == ProposalState::Executable {
+                let account = accounts
+                    .next()
+                    .ok_or(ComfiError::InvalidWithdrawalAccount)?;
+                require_keys_eq!(request, *account.key, ComfiError::InvalidWithdrawalAccount);
+                if proposal.state == ProposalState::Executable {
+                    progress.scan_approval(&proposal, account)?;
+                }
+            }
+        }
+        if !matches!(
+            proposal.state,
+            ProposalState::Executed | ProposalState::Rejected
+        ) {
+            let output = match &mut earlier {
+                Some((_, output)) => output,
+                None => &mut **inventory,
+            };
+            progress.retain(output, &proposal)?;
         }
         progress.advance_scan()?;
     }
+    if let Some((info, output)) = earlier {
+        output.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
+    }
     Ok(())
+}
+
+fn read_proposal(info: &AccountInfo, pool: Pubkey) -> Result<Proposal> {
+    require!(
+        info.is_writable && info.owner == &crate::ID,
+        ComfiError::InvalidRolloverProposal
+    );
+    let proposal = Proposal::try_deserialize(&mut &info.try_borrow_data()?[..])?;
+    require_keys_eq!(proposal.pool, pool, ComfiError::InvalidRolloverProposal);
+    proposal.verify_address(info.key)?;
+    Ok(proposal)
+}
+
+impl RolloverProgress {
+    /// Return the original voting status as it determines which companion
+    /// accounts the caller had to supply before the transition.
+    pub(crate) fn scan_vote<'info>(
+        &mut self,
+        info: &AccountInfo<'info>,
+        expected: u64,
+        accounts: &mut std::slice::Iter<'_, AccountInfo<'info>>,
+    ) -> Result<(Proposal, bool)> {
+        let mut proposal = read_proposal(info, self.pool)?;
+        require!(
+            proposal.id == expected && proposal.id < self.upper_bound,
+            ComfiError::InvalidRolloverProposal
+        );
+        let open = matches!(proposal.state, ProposalState::Open | ProposalState::Queued);
+        let installation = if open {
+            if let Some(key) = proposal.action.governed_installation() {
+                let inst = accounts
+                    .next()
+                    .ok_or(ComfiError::InvalidAutomationInstallation)?;
+                require_keys_eq!(*inst.key, key, ComfiError::InvalidAutomationInstallation);
+                Some(inst)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if open && self.resolve(&mut proposal, installation)? {
+            proposal.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
+            self.pending_operations = self
+                .pending_operations
+                .checked_add(1)
+                .ok_or(ComfiError::MathOverflow)?;
+        }
+        Ok((proposal, open))
+    }
+
+    fn retain(&mut self, output: &mut RolloverInventory, proposal: &Proposal) -> Result<()> {
+        let slot = (self.retained_count % RolloverInventory::CAPACITY) as usize;
+        *output
+            .ids
+            .get_mut(slot)
+            .ok_or(ComfiError::InvalidRolloverProgress)? = proposal.id;
+        self.retained_count = self
+            .retained_count
+            .checked_add(1)
+            .ok_or(ComfiError::MathOverflow)?;
+        if self.locked && proposal.action != ProposalAction::ClosePool
+            || (proposal.state != ProposalState::Executable
+                && proposal.deadline_cycle < self.ending_cycle)
+        {
+            self.blocked_count = self
+                .blocked_count
+                .checked_add(1)
+                .ok_or(ComfiError::MathOverflow)?;
+        } else if proposal.state == ProposalState::Executable
+            && proposal.executable_cycle <= self.ending_cycle
+            && proposal.executable_after <= self.cutoff
+        {
+            self.ready_count = self
+                .ready_count
+                .checked_add(1)
+                .ok_or(ComfiError::MathOverflow)?;
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, proposal: &mut Proposal, installation: Option<&AccountInfo>) -> Result<bool> {
+        if self.ending_cycle < proposal.voting_cycle
+            || self.ending_cycle > proposal.deadline_cycle
+            || (self.locked && proposal.action != ProposalAction::ClosePool)
+        {
+            return Ok(false);
+        }
+        let passed = proposal.is_passed(Some(VotingElectorate {
+            governance_voters: self.governance_voters,
+            closure_voters: self.closure_voters,
+        }))?;
+        if self.ending_cycle != proposal.deadline_cycle
+            && !(proposal.execution_mode == ExecutionMode::ThresholdMet && passed)
+        {
+            return Ok(false);
+        }
+        let delay = if let Some(key) = proposal.action.governed_installation() {
+            crate::automation::on_finalize_installation_proposal(
+                self.pool,
+                key,
+                proposal.proposer,
+                std::slice::from_ref(
+                    installation.ok_or(ComfiError::InvalidAutomationInstallation)?,
+                ),
+            )?
+        } else {
+            self.timelock_seconds
+        };
+        if passed {
+            proposal.state = ProposalState::Executable;
+            proposal.executable_after = self
+                .cutoff
+                .checked_add(delay)
+                .ok_or(ComfiError::MathOverflow)?;
+            proposal.executable_cycle = self
+                .ending_cycle
+                .checked_add(self.execution_delay)
+                .ok_or(ComfiError::MathOverflow)?;
+        } else {
+            proposal.state = ProposalState::Rejected;
+        }
+        Ok(true)
+    }
 }
 
 #[test]
@@ -435,7 +648,7 @@ fn funding_waits_for_the_last_distinct_request_across_batches() {
             let mut progress = RolloverProgress {
                 spendable,
                 ending_cycle: 7,
-                unresolved_count: 3,
+                scan_bound: 3,
                 ..Default::default()
             };
             progress.observe_request(&mut first).unwrap();

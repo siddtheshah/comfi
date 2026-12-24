@@ -104,7 +104,7 @@ const cycleAddress = cycle => pda(text('cycle'), pool.toBuffer(), member.toBuffe
 const execute = cycle => program.methods.executeSpenderLimit().accounts({ executor: creator.publicKey, pool, proposal, spenderMember: member, spenderCycle: cycleAddress(cycle) }).rpc();
 await assert.rejects(() => execute(0), /ProposalNotExecutable/);
 assert.equal(await connection.getAccountInfo(cycleAddress(0)), null, 'Rejected execution must not leave an initialized cycle');
-async function roll({ pool, member }, proposals = []) {
+async function roll({ pool, member }) {
   const state = await program.account.pool.fetch(pool);
   const boundary = Number(state.cycleStartedAt) + Number(state.cycleDurationSeconds);
   const deadline = Date.now() + (allowDevnet ? 90_000 : 30_000);
@@ -118,7 +118,7 @@ async function roll({ pool, member }, proposals = []) {
       const available = BN.max(new BN(0), vaultBalance.sub(state.totalNonConferredCapital));
       const spendable = state.fundedMemberCount ? BN.min(available, state.totalConferredCapital) : new BN(0);
       await program.methods.rollCycle().accounts({ pool, cranker: creator.publicKey, cycleElectorate, progress, vault: state.vault })
-        .remainingAccounts([member, ...proposals].map(pubkey => ({ pubkey, isSigner: false, isWritable: true }))).rpc();
+        .remainingAccounts([member].map(pubkey => ({ pubkey, isSigner: false, isWritable: true }))).rpc();
       const recorded = await program.account.rolloverProgress.fetch(progress);
       assert(recorded.pool.equals(pool));
       assert(recorded.spendable.eq(spendable));
@@ -210,10 +210,10 @@ for (const pendingProposal of [closeProposal, manualProposal]) {
   }).rpc();
 }
 await deposit(partial, 10_000_000);
-const deadlineElectorate = await roll(partial, [closeProposal]);
+const deadlineElectorate = await roll(partial);
 const finalizeManually = () => program.methods.finalizeProposal().accounts({ pool: partial.pool, proposal: manualProposal });
-await assert.rejects(() => finalizeManually().rpc(), /InvalidCycleElectorate/);
-await finalizeManually().remainingAccounts([{ pubkey: deadlineElectorate, isSigner: false, isWritable: false }]).rpc();
+await assert.rejects(() => finalizeManually().rpc(), /ProposalNotOpen/);
+await assert.rejects(() => finalizeManually().remainingAccounts([{ pubkey: deadlineElectorate, isSigner: false, isWritable: false }]).rpc(), /ProposalNotOpen/);
 assert.deepEqual((await program.account.proposal.fetch(manualProposal)).state, { executable: {} });
 const closePartialPool = () => program.methods.executeClosePool().accounts({
   caller: creator.publicKey, global, pool: partial.pool, proposal: closeProposal, vault: partial.vault,

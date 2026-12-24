@@ -102,10 +102,6 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
     { memcmp: { offset: 8, bytes: poolKeyStr } },
   ]);
 
-  const poolProposals = options.proposals ?? await program.account.proposal.all([
-    { memcmp: { offset: 8, bytes: poolKeyStr } },
-  ]);
-
   const effectiveChunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE;
   const shouldRollAll = options.allChunks ?? false;
   const txs = [];
@@ -122,7 +118,6 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
       poolPubkey,
       currentPool,
       poolMembers,
-      poolProposals,
       { chunkSize: effectiveChunkSize, separateFeePayer: !program.provider?.publicKey?.equals(cranker.publicKey) }
     );
 
@@ -152,10 +147,6 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
       netLamports += (finalBalance - initialBalance);
     }
     txs.push(tx);
-    if (rolloverPlan.deferredProposalsCount > 0) {
-      console.log(`[Keeper] Pool ${poolKeyStr} has ${rolloverPlan.deferredProposalsCount} proposals remaining for manual finalization.`);
-    }
-
     if (!shouldRollAll || rolloverPlan.isComplete) {
       done = true;
     } else {

@@ -69,19 +69,23 @@ async function verifyRefundOrder(order, signers) {
     global, pool, vault, member: member.member, memberWallet: member.wallet, sourceUsdc: member.usdc,
   }).signers([member.signer]).rpc()
   const progress = pda(seed('rollover'), pool.toBuffer())
-  const roll = async members => {
+  const roll = async (members, resolutions = 0) => {
     const cycleElectorate = pda(seed('cycle-electorate'), pool.toBuffer(), number((await state()).currentCycle))
     const before = await state()
     await prepareRollover(program, pool, before, payer)
+    const prepared = await program.account.rolloverProgress.fetch(progress)
+    assert.deepEqual(prepared.phase, { members: {} })
+    assert(prepared.pendingOperations.eqn(resolutions))
     const submit = (batch, cranker) => program.methods.testRollCycle()
       .accounts({ pool, vault, progress, cranker: cranker.publicKey, cycleElectorate })
       .remainingAccounts(batch.map(member => meta(member.member, true)))
       .signers(cranker === payer ? [] : [cranker]).rpc()
     if (members.length > 1) {
+      await assert.rejects(submit([members[0], members[0]], payer), /IncompleteMemberList/)
       await submit(members.slice(0, 1), payer)
       const frozen = await program.account.rolloverProgress.fetch(progress)
       assert.equal(frozen.active, true)
-      assert(frozen.pendingOperations.eqn(1))
+      assert(frozen.pendingOperations.eqn(resolutions + 1))
       assert.equal(frozen.fundedMembers, before.fundedMemberCount)
       assert(frozen.endingCycle.eq(before.currentCycle))
       assert(frozen.upperBound.eq(before.nextProposalId))
@@ -94,9 +98,10 @@ async function verifyRefundOrder(order, signers) {
     }
     const completed = await program.account.rolloverProgress.fetch(progress)
     assert.equal(completed.active, false)
+    assert.deepEqual(completed.phase, { completed: {} })
     assert(completed.lastCompletedCycle.eq(before.currentCycle))
     assert(completed.pendingOperations.isZero())
-    assert(completed.lastCompletedOperations.eqn(members.length + 1))
+    assert(completed.lastCompletedOperations.eqn(members.length + 1 + resolutions))
     assert(completed.lastRebatePaid.isZero())
     assert(completed.rebateRate.eq(before.rebateRate))
     assert(completed.rebateCap.eq(before.rebateCap))
@@ -108,14 +113,14 @@ async function verifyRefundOrder(order, signers) {
     }).remainingAccounts(remaining).signers([creator.signer]).rpc()
     return proposal
   }
-  const pass = async (proposal, voters) => {
+  const pass = async (proposal, voters, finalize = true) => {
     for (const voter of voters) {
       const receipt = pda(seed('vote'), proposal.toBuffer(), voter.member.toBuffer())
       await program.methods.vote(true).accounts({
         pool, proposal, receipt, voter: voter.member, voterWallet: voter.wallet,
       }).signers([voter.signer]).rpc()
     }
-    await program.methods.testFinalizeProposal().accounts({ pool, proposal }).rpc()
+    if (finalize) await program.methods.testFinalizeProposal().accounts({ pool, proposal }).rpc()
   }
 
   const leaverAdmission = await propose({ admitMember: { candidateWallet: leaver.wallet, vouchedBy: creator.wallet } })
@@ -140,6 +145,22 @@ async function verifyRefundOrder(order, signers) {
   assert.deepEqual((await program.account.rolloverInventory.fetch(inventory)).ids.map(id => id.toNumber()), [0, 1])
   const initial = await state()
   assert(initial.rebateRate.isZero() && initial.rebateCap.isZero())
+  // Leave enough unvoted proposals to force multiple resolution batches
+  // and move the approved settings from page 1 into page 0.
+  const unvoted = []
+  if (mode === 'scan') {
+    for (let batch = 0; batch < 8; batch++) {
+      const tx = new Transaction()
+      for (let i = 0; i < 8; i++) {
+        const proposal = pda(seed('proposal'), pool.toBuffer(), number(2 + unvoted.length))
+        unvoted.push(proposal)
+        tx.add(await program.methods.createProposal({
+          setSpenderLimit: { member: creator.member, cap: units(1) },
+        }).accounts({ pool, proposal, proposer: creator.member, proposerWallet: creator.wallet }).instruction())
+      }
+      await provider.sendAndConfirm(tx, [creator.signer])
+    }
+  }
   const settings = await propose({ configurationModification: {
     voteThreshold: initial.voteThreshold, cycleDurationSeconds: initial.cycleDurationSeconds,
     memberObligationAmount: initial.memberObligationAmount,
@@ -157,7 +178,16 @@ async function verifyRefundOrder(order, signers) {
   await pass(leaverAdmission, [creator])
   await pass(smallAdmission, [creator])
   await deposit(creator)
-  await roll([creator])
+  await roll([creator], unvoted.length)
+  if (unvoted.length) {
+    const recorded = await program.account.rolloverProgress.fetch(progress)
+    assert(recorded.scanBound.eqn(67) && recorded.unresolvedCount.eqn(3))
+    const page = await program.account.rolloverInventory.fetch(inventory)
+    assert.deepEqual(page.ids.slice(0, 3).map(id => id.toNumber()), [0, 1, 66])
+    for (const proposal of await program.account.proposal.fetchMultiple(unvoted)) {
+      assert.deepEqual(proposal.state, { rejected: {} })
+    }
+  }
   await program.methods.executeConfigurationModification().accounts({
     executor: payer.publicKey, pool, proposal: settings,
   }).rpc()
@@ -185,27 +215,31 @@ async function verifyRefundOrder(order, signers) {
   const updated = await state()
   assert(updated.rebateRate.eqn(250_000) && updated.rebateCap.eq(units(3)))
   await pass(spend, [creator])
-  if (duplicate) await pass(duplicate, [creator])
+  if (duplicate) await pass(duplicate, [creator], false)
   await pass(close, [creator, leaver])
   if (eviction) await pass(eviction, [creator])
   for (const member of [creator, leaver, small]) await deposit(member)
-  await roll([small, leaver, creator])
+  await roll([small, leaver, creator], duplicate ? 1 : 0)
   const delayed = await program.account.rolloverProgress.fetch(progress)
   assert(delayed.delayedApprovals.eqn(duplicate ? 2 : 1))
   assert(delayed.dueAmount.isZero())
   if (duplicate) {
+    const approval = await program.account.proposal.fetch(duplicate)
+    assert.deepEqual(approval.state, { executable: {} })
+    assert(approval.executableAfter.eq(delayed.cutoff))
     const { currentCycle } = await state()
     const scan = (cursor, accounts) => program.methods.scanRolloverWithdrawals(new BN(0), new BN(cursor), currentCycle)
       .accounts({ pool, progress, vault, inventory, cranker: creator.wallet })
-      .remainingAccounts(accounts.map(key => meta(key, key.equals(request))))
+      .remainingAccounts(accounts.map(key => meta(key, true)))
       .signers([creator.signer]).rpc()
-    const prefix = [leaverAdmission, smallAdmission, settings, spend]
+    const prefix = [spend]
     await assert.rejects(scan(0, [smallAdmission]), /InvalidRolloverProposal/)
     await assert.rejects(scan(0, prefix), /InvalidWithdrawalAccount/)
     await assert.rejects(scan(0, [...prefix, creator.member]), /InvalidWithdrawalAccount/)
     await scan(0, [...prefix, request])
     const partial = await program.account.rolloverProgress.fetch(progress)
-    assert(partial.scanCursor.eqn(4) && partial.dueAmount.eq(units(45)))
+    assert(partial.scanCursor.eqn(1) && partial.dueAmount.eq(units(45)))
+    assert.deepEqual(partial.phase, { proposals: {} })
     assert.equal(partial.withdrawalsFunded, null)
     assert.equal((await state()).scanningWithdrawals, true)
     await assert.rejects(scan(0, [leaverAdmission]), /InvalidRolloverProgress/)
@@ -219,7 +253,7 @@ async function verifyRefundOrder(order, signers) {
     const checked = await program.account.rolloverProgress.fetch(progress)
     assert(checked.dueRequests.eqn(1) && checked.dueAmount.eq(units(45)))
     assert.equal(checked.withdrawalsFunded, true)
-    assert(checked.scanCursor.eq(checked.unresolvedCount))
+    assert(checked.scanCursor.eq(checked.scanBound))
     assert.equal(await balance(vault), before)
     return
   }
@@ -329,7 +363,7 @@ if (mode === 'verify-migration') {
     await mintTo(connection, payer, mint, address, payer, 200_000_000n)
   }
   await provider.sendAndConfirm(new Transaction().add(...signers.map(({ publicKey }) =>
-    SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: publicKey, lamports: 100_000_000 }),
+    SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: publicKey, lamports: mode === 'scan' ? 500_000_000 : 100_000_000 }),
   )))
   if (mode === 'scan') {
     await verifyRefundOrder([], signers)

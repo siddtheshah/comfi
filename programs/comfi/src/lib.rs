@@ -105,6 +105,9 @@ pub mod comfi {
         rollover::index_batch(ctx, page)
     }
 
+    /// Scan the next indexed proposal prefix before member rollover. Supply
+    /// the earlier output page when compacting across pages, then writable
+    /// proposals with their governed installations or withdrawal requests.
     pub fn scan_rollover_withdrawals(ctx: Context<ScanRolloverWithdrawals>, page: u64, cursor: u64, cycle: u64) -> Result<()> {
         rollover::scan_batch(ctx, page, cursor, cycle)
     }
@@ -404,8 +407,10 @@ pub enum ComfiError {
     InvalidRolloverProgress,
     #[msg("Index all new proposals before starting member rollover.")]
     IncompleteRolloverInventory,
-    #[msg("Finish scanning indexed withdrawals before processing members or automatic closure.")]
+    #[msg("Finish scanning indexed proposals and withdrawals before processing members or automatic closure.")]
     IncompleteWithdrawalScan,
     #[msg("Expected the exact request account referenced by the withdrawal approval.")]
     InvalidWithdrawalAccount,
+    #[msg("Timelock must be nonnegative and leave room for the rollover timestamp.")]
+    InvalidTimelock,
 }

@@ -64,11 +64,17 @@ export async function indexNewProposals(
 type ScanProgram = InventoryProgram & {
   account: {
     rolloverProgress: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<Progress & {
-      active: boolean, endingCycle: BN, scanCursor: BN
+      active: boolean, endingCycle: BN, scanCursor: BN, scanBound: BN, retainedCount: BN
     }> }
     rolloverInventory: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<{ ids: BN[] }> }
     proposal: { fetchMultiple(keys: PublicKey[], commitment: 'confirmed'): Promise<Array<{
-      state: { executable?: object }, action: { approveWithdrawal?: { request: PublicKey } }
+      state: { executable?: object, open?: object, queued?: object }
+      action: {
+        approveWithdrawal?: { request: PublicKey }
+        configureAutomation?: { installation: PublicKey }
+        invokeAutomation?: { installation: PublicKey }
+        uninstallAutomation?: { installation: PublicKey }
+      }
     } | null>> }
   }
   methods: {
@@ -92,9 +98,10 @@ export async function prepareRollover(
   let previous: BN | undefined
   for (;;) {
     const state = await program.account.rolloverProgress.fetch(progress, 'confirmed')
-    const count = checkedId(state.unresolvedCount)
+    const count = checkedId(state.active ? state.scanBound : state.unresolvedCount)
+    const retained = state.active ? checkedId(state.retainedCount) : new BN(0)
     const cursor = state.active ? checkedId(state.scanCursor) : new BN(0)
-    if (!state.nextUnindexed.eq(bound) || count.gt(bound) || cursor.gt(count)
+    if (!state.nextUnindexed.eq(bound) || count.gt(bound) || cursor.gt(count) || retained.gt(cursor)
         || (state.active && !state.endingCycle.eq(cycle))) throw new Error('Inconsistent withdrawal scan')
     if (previous && cursor.lte(previous)) throw new Error('Withdrawal scan did not advance')
     if (cursor.eq(count)) return signatures
@@ -103,17 +110,27 @@ export async function prepareRollover(
     const { ids } = await program.account.rolloverInventory.fetch(inventory, 'confirmed')
     const start = cursor.modn(64)
     // Up to two accounts per approval, plus the instruction's fixed accounts.
-    const size = Math.min(10, 64 - start, count.sub(cursor).cmpn(10) > 0 ? 10 : count.sub(cursor).toNumber())
+    const size = Math.min(10, 64 - start, 64 - retained.modn(64), count.sub(cursor).cmpn(10) > 0 ? 10 : count.sub(cursor).toNumber())
     const keys = ids.slice(start, start + size).map(id => derive('proposal', checkedId(id)))
     if (keys.length !== size) throw new Error('Incomplete withdrawal inventory page')
     const proposals = await program.account.proposal.fetchMultiple(keys, 'confirmed')
     const accounts: AccountMeta[] = []
+    const outputPage = retained.divn(64)
+    if (outputPage.lt(page)) {
+      accounts.push({ pubkey: derive('rollover-inventory', outputPage), isSigner: false, isWritable: true })
+    }
     keys.forEach((pubkey, index) => {
       const proposal = proposals[index]
       if (!proposal) throw new Error('Missing indexed rollover proposal')
-      accounts.push({ pubkey, isSigner: false, isWritable: false })
+      accounts.push({ pubkey, isSigner: false, isWritable: true })
+      const open = proposal.state.open || proposal.state.queued
+      const governed = proposal.action.configureAutomation ?? proposal.action.invokeAutomation
+        ?? proposal.action.uninstallAutomation
+      if (open && governed) {
+        accounts.push({ pubkey: governed.installation, isSigner: false, isWritable: true })
+      }
       const approval = proposal.action.approveWithdrawal
-      if (proposal.state.executable && approval) {
+      if ((open || proposal.state.executable) && approval) {
         accounts.push({ pubkey: approval.request, isSigner: false, isWritable: true })
       }
     })

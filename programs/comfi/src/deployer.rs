@@ -53,6 +53,10 @@ pub fn validate_create_pool(paused_new_pools: bool, args: &CreatePoolArgs) -> Re
         args.vote_threshold >= 5001 && args.vote_threshold <= 10_000,
         ComfiError::InvalidVoteThreshold
     );
+    require!(
+        (0..=crate::pool::MAX_TIMELOCK_SECONDS).contains(&args.timelock_seconds),
+        ComfiError::InvalidTimelock
+    );
     crate::pool::validate_cycle_duration(args.cycle_duration_seconds)?;
     crate::pool::validate_proposal_deadlines(
         args.spender_limit_deadline_cycles,
@@ -419,6 +423,20 @@ mod tests {
     fn test_validate_create_pool_success() {
         let args = valid_args();
         assert!(validate_create_pool(false, &args).is_ok());
+    }
+
+    #[test]
+    fn pool_timelock_leaves_room_for_the_rollover_cutoff() {
+        let mut args = valid_args();
+        let max = crate::pool::MAX_TIMELOCK_SECONDS;
+        for seconds in [-1, max + 1, i64::MAX] {
+            args.timelock_seconds = seconds;
+            assert_eq!(validate_create_pool(false, &args).unwrap_err(), ComfiError::InvalidTimelock.into());
+        }
+        for seconds in [0, max] {
+            args.timelock_seconds = seconds;
+            validate_create_pool(false, &args).unwrap();
+        }
     }
 
     #[test]

@@ -72,6 +72,8 @@ test('withdrawal scan resumes an old inventory at a page boundary and rejects st
   const request = Keypair.generate().publicKey
   const base = { nextUnindexed: new BN(75), unresolvedCount: new BN(75) }
   let cursor = 63
+  let retired = 0
+  const installation = Keypair.generate().publicKey
   let stale = false
   let missing = false
   let stalled = false
@@ -80,13 +82,17 @@ test('withdrawal scan resumes an old inventory at a page boundary and rejects st
     account: {
       rolloverProgress: {
         fetchNullable: async () => base,
-        fetch: async () => ({ ...base, active: true, endingCycle: new BN(stale ? 6 : 7), scanCursor: new BN(cursor) }),
+        fetch: async () => ({
+          ...base, active: true, endingCycle: new BN(stale ? 6 : 7), scanCursor: new BN(cursor),
+          scanBound: new BN(75), retainedCount: new BN(cursor - retired),
+        }),
       },
       rolloverInventory: { fetch: async () => ({
         ids: Array.from({ length: 64 }, (_, i) => new BN(cursor < 64 ? i : i + 64)),
       }) },
       proposal: { fetchMultiple: async (keys: PublicKey[]) => keys.map((key, index) => {
         assert(key.equals(derive('proposal', u64(cursor + index))))
+        if (cursor === 64 && index === 0) return { state: { queued: {} }, action: { invokeAutomation: { installation } } }
         return missing ? null : { state: { executable: {} }, action: { approveWithdrawal: { request } } }
       }) },
     },
@@ -97,11 +103,15 @@ test('withdrawal scan resumes an old inventory at a page boundary and rejects st
         assert.equal(offset.toNumber(), cursor)
         assert(cycle.eqn(7))
         return { accounts: () => ({ remainingAccounts: (accounts: AccountMeta[]) => {
-          assert(accounts.length <= 20)
-          assert(accounts[1].isWritable && accounts[1].pubkey.equals(request))
+          assert(accounts.every(account => account.isWritable && !account.isSigner))
+          const earlier = cursor >= 64 && cursor - retired < 64
+          if (earlier) assert(accounts[0].pubkey.equals(derive('rollover-inventory', u64(0))))
+          const metas = accounts.slice(earlier ? 1 : 0)
+          assert(metas.length <= 20)
+          assert(metas[1].pubkey.equals(cursor === 64 ? installation : request))
           return { signers: () => ({ rpc: async () => {
             const signature = String(cursor)
-            if (!stalled) cursor += accounts.length / 2
+            if (!stalled) cursor += metas.length / 2
             return signature
           } }) }
         } }) }
@@ -120,4 +130,9 @@ test('withdrawal scan resumes an old inventory at a page boundary and rejects st
   stalled = false
   assert.deepEqual(await run(), ['63', '64', '74'])
   assert.deepEqual(await run(), [])
+  cursor = 64
+  retired = -1
+  await assert.rejects(run(), /Inconsistent withdrawal scan/)
+  retired = 2
+  assert.deepEqual(await run(), ['64', '66'])
 })

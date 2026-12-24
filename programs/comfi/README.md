@@ -77,33 +77,42 @@ page number. The submitting cranker funds rent on first use. The
 [shared planner](../../apps/shared/rollover-inventory.ts) reads confirmed
 progress after each batch and limits submissions to the free page space.
 
-Pass the progress PDA writable and the pool's USDC vault read-only to
-`roll_cycle`. The first member batch requires all new IDs to be indexed.
-It fixes the cutoff, timelock, execution delay, funded count and spendable
-USDC before applying new funding. Another cranker can resume the same
-boundary. The existing Pool and closure account layouts are unchanged.
+Call `scan_rollover_withdrawals` with the current cycle, page and confirmed
+cursor until `scan_cursor == scan_bound` for the active boundary. Supply
+writable proposals in ID order. Include the installation after each open
+or queued governed action and the request after each open, queued or
+executable withdrawal. When the compacted output page precedes the input
+page, supply that writable output page before the proposals. Stop at either
+page boundary. Only the first `unresolved_count` entries remain live after
+the scan. Pages are reused.
 
-The inventory records candidates. Rechecking previously indexed proposals,
-retiring resolved entries and enforcing settlement before completion remain
-[open work](../../TASKLIST.md). The completion record currently covers member
-rollover and always records zero rebate. No USDC moves through this path.
+The first scan batch freezes the cutoff, electorates, lock, timing, funded
+count and spendable USDC. With no unresolved IDs the first member batch
+captures these values directly. The scan resolves eligible votes, checks
+new and existing approvals together and retires rejected or executed IDs.
+`ready_count` tracks executable proposals past both delays. `blocked_count`
+tracks locked or expired unresolved votes and locked executable actions.
+Other retained items are pending.
+
+Pass the writable progress PDA and read-only vault to `roll_cycle`. Supply
+only the next linked members, preceded by the retained predecessor when
+resuming. A different cranker can resume either phase. Completion records
+the cycle, member updates and finalized votes. Approved transfers and
+rebates remain [open work](../../TASKLIST.md). Regenerate the IDL and use
+fresh pools for this progress layout.
 
 ### Proposal electorate at rollover
 
-Before updating membership or applying the incoming cycle's configuration, the
-first `roll_cycle` transaction records the ending cycle's electorate in the PDA
-derived from `"cycle-electorate"`, the pool address, and the ending cycle as a
-little-endian `u64`. The cranker pays the rent-exempt balance on creation, and
-every subsequent chunk uses that same account.
+The first member batch copies the frozen electorate into the PDA derived
+from `"cycle-electorate"`, the pool address and the little-endian ending
+cycle as a `u64`. The cranker pays rent on creation.
 
 While voting is open, manual threshold finalization uses the current electorate.
 After the deadline cycle, pass its electorate PDA as a read-only remaining
-account. For governed automation proposals, the installation stays first among the
-remaining accounts. If a rollover transaction runs out of room for proposals,
-the keeper prioritizes those due at that boundary and leaves the rest pending
-for manual finalization. If the deadline passed before the electorate was recorded,
-the program accepts only the canonical address and resolves the proposal as
-rejected. Existing Pool and Proposal data layouts are compatible with this change.
+account. For governed automation proposals, the installation stays first among
+the remaining accounts. A vote already resolved by the scan cannot be
+finalized again. Pool and installation timelocks must be between zero and
+`i64::MAX / 2` seconds to leave room for the cutoff timestamp.
 
 ### Creator principal accounting
 

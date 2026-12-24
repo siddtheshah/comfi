@@ -437,7 +437,7 @@ test('buildRolloverRemainingAccounts implements bounded chunking and handles SEC
     rolloverPrevMember: null,
   }
 
-  const plan1 = buildRolloverRemainingAccounts(poolPk, poolChunk1, allMembers, [], { chunkSize: 2 })
+  const plan1 = buildRolloverRemainingAccounts(poolPk, poolChunk1, allMembers, { chunkSize: 2 })
   assert.equal(plan1.isComplete, false)
   assert.equal(plan1.remainingMembersCount, 3)
   assert.equal(plan1.remainingAccounts.length, 2)
@@ -455,7 +455,7 @@ test('buildRolloverRemainingAccounts implements bounded chunking and handles SEC
     rolloverPrevMember: pk2,
   }
 
-  const plan2 = buildRolloverRemainingAccounts(poolPk, poolChunk2, allMembers, [], { chunkSize: 2 })
+  const plan2 = buildRolloverRemainingAccounts(poolPk, poolChunk2, allMembers, { chunkSize: 2 })
   assert.equal(plan2.isComplete, false)
   assert.equal(plan2.remainingMembersCount, 1)
   assert.equal(plan2.hasPredecessor, true)
@@ -474,7 +474,7 @@ test('buildRolloverRemainingAccounts implements bounded chunking and handles SEC
     rolloverPrevMember: pk4,
   }
 
-  const plan3 = buildRolloverRemainingAccounts(poolPk, poolChunk3, allMembers, [], { chunkSize: 2 })
+  const plan3 = buildRolloverRemainingAccounts(poolPk, poolChunk3, allMembers, { chunkSize: 2 })
   assert.equal(plan3.isComplete, true)
   assert.equal(plan3.remainingMembersCount, 0)
   assert.equal(plan3.hasPredecessor, true)
@@ -483,7 +483,7 @@ test('buildRolloverRemainingAccounts implements bounded chunking and handles SEC
   assert.equal(plan3.remainingAccounts[1].pubkey.toBase58(), pk5.toBase58())
 })
 
-test('rollover includes possible threshold decisions and deadlines from the ending cycle', () => {
+test('resumed member plans preserve the ending cycle and exclude proposal work', () => {
   const poolPk = Keypair.generate().publicKey
   const predecessor = Keypair.generate().publicKey
   const lastMember = Keypair.generate().publicKey
@@ -507,65 +507,31 @@ test('rollover includes possible threshold decisions and deadlines from the endi
     yesVotes: 2,
     noVotes: 1,
   }
-  const proposals = [
-    thresholdProposal,
-    { ...thresholdProposal, executionMode: { onDeadline: {} }, deadlineCycle: new BN(6) },
-    { ...thresholdProposal, executionMode: { onDeadline: {} } },
-    { ...thresholdProposal, votingCycle: new BN(7) },
-    { ...thresholdProposal, yesVotes: 1 },
-  ].map(account => ({ publicKey: Keypair.generate().publicKey, account }))
-
   assert.equal(shouldResolveProposal(pool, thresholdProposal, new BN(6)), false)
   const updatedPool = { ...pool, isLocked: false, votingMemberCount: 1 }
   assert.equal(shouldResolveProposal(updatedPool, thresholdProposal, new BN(6)), true)
 
   const members = [{ publicKey: lastMember, account: { nextMember: null } }]
-  const plan = buildRolloverRemainingAccounts(poolPk, pool, members, proposals)
+  const plan = buildRolloverRemainingAccounts(poolPk, pool, members)
   assert.equal(plan.isComplete, true)
   assert.deepEqual(plan.remainingAccounts.map(account => account.pubkey), [
-    predecessor, lastMember, proposals[0].publicKey, proposals[1].publicKey,
+    predecessor, lastMember,
   ])
 })
 
-test('rollover splits members to fit proposal accounts in a legacy transaction', () => {
+test('member chunks stay inside a legacy transaction with a separate payer', () => {
   const poolPk = Keypair.generate().publicKey
-  const memberKeys = Array.from({ length: 3 }, () => Keypair.generate().publicKey)
+  const memberKeys = Array.from({ length: 25 }, () => Keypair.generate().publicKey)
   const members = memberKeys.map((publicKey, index) => ({
-    publicKey,
-    account: { nextMember: memberKeys[index + 1] ?? null },
+    publicKey, account: { nextMember: memberKeys[index + 1] ?? null },
   }))
   const pool = {
-    currentCycle: new BN(5),
-    cycleDurationSeconds: new BN(3600),
-    cycleStartedAt: new BN(1000),
-    headMember: memberKeys[0],
+    currentCycle: new BN(5), cycleDurationSeconds: new BN(3600),
+    cycleStartedAt: new BN(1000), headMember: memberKeys[0],
   }
-  const proposals = Array.from({ length: 23 }, () => ({
-    publicKey: Keypair.generate().publicKey,
-    account: {
-      state: { open: {} },
-      votingCycle: new BN(5),
-      deadlineCycle: new BN(5),
-    },
-  }))
-  const fittingProposals = proposals.slice(0, 22)
-  const first = buildRolloverRemainingAccounts(poolPk, pool, members, fittingProposals)
-  assert.equal(first.isComplete, false)
-  assert.deepEqual(first.remainingAccounts.map(account => account.pubkey), memberKeys.slice(0, 2))
-
-  const resumedPool = {
-    ...pool,
-    currentCycle: new BN(6),
-    rolloverPrevMember: memberKeys[1],
-    rolloverCursor: memberKeys[2],
-  }
-  const last = buildRolloverRemainingAccounts(poolPk, resumedPool, members, fittingProposals)
-  assert.equal(last.isComplete, true)
-  assert.equal(last.endingCycle.toString(), first.endingCycle.toString())
-  assert.deepEqual(last.remainingAccounts.map(account => account.pubkey), [
-    ...memberKeys.slice(1), ...fittingProposals.map(proposal => proposal.publicKey),
-  ])
-
+  const last = buildRolloverRemainingAccounts(poolPk, pool, members, { chunkSize: 25 })
+  assert.equal(last.isComplete, false)
+  assert.deepEqual(last.remainingAccounts.map(account => account.pubkey), memberKeys.slice(0, 24))
   const transaction = new Transaction({
     feePayer: Keypair.generate().publicKey,
     recentBlockhash: Keypair.generate().publicKey.toBase58(),
@@ -583,18 +549,9 @@ test('rollover splits members to fit proposal accounts in a legacy transaction',
     data: Buffer.alloc(8),
   }))
   assert.equal(transaction.serialize({ requireAllSignatures: false }).length, PACKET_DATA_SIZE - 1)
-  const thresholdCandidate = {
-    ...proposals[22],
-    account: { ...proposals[22].account, deadlineCycle: new BN(6), executionMode: { thresholdMet: {} }, yesVotes: 1 },
-  }
-  const crowded = buildRolloverRemainingAccounts(poolPk, resumedPool, members, [thresholdCandidate, ...fittingProposals])
-  assert.equal(crowded.isComplete, true)
-  assert.equal(crowded.deferredProposalsCount, 1)
-  assert.deepEqual(crowded.remainingAccounts.map(account => account.pubkey), last.remainingAccounts.map(account => account.pubkey))
-
-  const singleSigner = buildRolloverRemainingAccounts(poolPk, pool, members, proposals, { separateFeePayer: false })
+  const singleSigner = buildRolloverRemainingAccounts(poolPk, pool, members, { chunkSize: 25, separateFeePayer: false })
   assert.equal(singleSigner.isComplete, true)
-  assert.equal(singleSigner.remainingAccounts.length, 26)
+  assert.equal(singleSigner.remainingAccounts.length, 25)
 })
 
 test('cycle electorate address rejects cycle seeds outside u64', () => {
@@ -617,27 +574,19 @@ test('test cycle advance plans a single transaction against the starting cycle',
     cycleStartedAt: new BN(1000),
     headMember: memberKeys[0],
   }
-  const due = {
-    publicKey: Keypair.generate().publicKey,
-    account: { state: { open: {} }, votingCycle: new BN(5), deadlineCycle: new BN(5) },
-  }
-  const future = {
-    publicKey: Keypair.generate().publicKey,
-    account: { ...due.account, votingCycle: new BN(6), deadlineCycle: new BN(6) },
-  }
   const options = { separateFeePayer: false, atomic: true }
 
-  const plan = buildRolloverRemainingAccounts(poolPk, pool, members, [due, future], options)
+  const plan = buildRolloverRemainingAccounts(poolPk, pool, members, options)
   assert.equal(plan.isComplete, true)
-  assert.deepEqual(plan.remainingAccounts.map(account => account.pubkey), [...memberKeys, due.publicKey])
+  assert.deepEqual(plan.remainingAccounts.map(account => account.pubkey), memberKeys)
 
-  const overflow = Array.from({ length: 28 }, () => ({ ...due, publicKey: Keypair.generate().publicKey }))
+  const overflow = { ...options, chunkSize: 2 }
   assert.throws(
-    () => buildRolloverRemainingAccounts(poolPk, pool, members, overflow, options),
-    { message: 'Test cycle advance must fit all members and proposal candidates in one transaction' },
+    () => buildRolloverRemainingAccounts(poolPk, pool, members, overflow),
+    { message: 'Test cycle advance must fit all members in one transaction' },
   )
   assert.throws(
-    () => buildRolloverRemainingAccounts(poolPk, { ...pool, rolloverCursor: memberKeys[1] }, members, [due], options),
+    () => buildRolloverRemainingAccounts(poolPk, { ...pool, rolloverCursor: memberKeys[1] }, members, options),
     { message: 'Cannot advance test cycles during a chunked rollover' },
   )
 })
@@ -834,8 +783,8 @@ test('Negative & Escalation Tests: rejects and escalates on invalid parameters w
     cycleStartedAt: new BN(1000),
     headMember: null,
   }
-  assert.throws(() => buildRolloverRemainingAccounts(pkA, validPool, [], [], { chunkSize: 0 }), /Invalid chunkSize/)
-  assert.throws(() => buildRolloverRemainingAccounts(pkA, validPool, [], [], { chunkSize: -10 }), /Invalid chunkSize/)
+  assert.throws(() => buildRolloverRemainingAccounts(pkA, validPool, [], { chunkSize: 0 }), /Invalid chunkSize/)
+  assert.throws(() => buildRolloverRemainingAccounts(pkA, validPool, [], { chunkSize: -10 }), /Invalid chunkSize/)
 
   // processPoolCycleRoll escalation on null program when elapsed
   const elapsedPoolItem = {
