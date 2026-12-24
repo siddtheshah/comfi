@@ -53,6 +53,7 @@ export interface DecodedPoolMetrics {
   rebateCapAtomic: string
   pendingRebateRateAtomic: string
   pendingRebateCapAtomic: string
+  scanningWithdrawals: boolean
 }
 
 export interface DecodedPoolSummary {
@@ -340,6 +341,7 @@ function decodePoolMetrics(bytes: Uint8Array): DecodedPoolMetrics | null {
     rebateCapAtomic: u64().toString(),
     pendingRebateRateAtomic: u64().toString(),
     pendingRebateCapAtomic: u64().toString(),
+    scanningWithdrawals: bool(),
   }
 }
 
@@ -349,8 +351,8 @@ export function decodePoolSummary(
   vaultBalanceAtomic: bigint,
   nowSeconds = Math.floor(Date.now() / 1000)
 ): DecodedPoolSummary {
-  if (dataBytes.length !== 648) {
-    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 648).`)
+  if (dataBytes.length !== 649) {
+    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 649).`)
   }
   assertValidPublicKey(address, 'poolAddress')
   if (toBase58(dataBytes.subarray(0, 8)) !== POOL_DISCRIMINATOR_BS58) {

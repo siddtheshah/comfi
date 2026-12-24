@@ -1,4 +1,4 @@
-import { indexNewProposals } from '../apps/shared/rollover-inventory.ts'
+import { prepareRollover } from '../apps/shared/rollover-inventory.ts'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -251,7 +251,7 @@ const creatorUsdc = deriveAta(creator.publicKey, mint)
 const rollCycle = async () => {
   const poolSolBefore = await solBalance(pool)
   const poolState = await comfi.account.pool.fetch(pool)
-  await indexNewProposals(comfi, pool, poolState.nextProposalId, creator)
+  await prepareRollover(comfi, pool, poolState, creator)
   const cycleElectorate = deriveCycleElectoratePda(comfiKey, pool, BigInt(poolState.currentCycle.toString()))
   const sig = await comfi.methods
     .testRollCycle()

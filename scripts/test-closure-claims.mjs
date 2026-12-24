@@ -1,4 +1,4 @@
-import { indexNewProposals } from '../apps/shared/rollover-inventory.ts'
+import { prepareRollover } from '../apps/shared/rollover-inventory.ts'
 // Run on an isolated localnet with the testing build and an initialized GlobalConfig.
 import assert from 'node:assert/strict'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -14,7 +14,7 @@ const connection = new Connection(requireTestRpc(process.argv[2]), 'confirmed')
 const fixture = process.env.COMFI_LOCALNET_STATE_DIR
 assert(fixture, 'Set COMFI_LOCALNET_STATE_DIR to an isolated fixture directory')
 const mode = process.argv[3]
-assert([undefined, 'prepare-legacy', 'verify-migration', 'escrow'].includes(mode), 'Unknown closure test mode')
+assert([undefined, 'prepare-legacy', 'verify-migration', 'escrow', 'scan'].includes(mode), 'Unknown closure test mode')
 const legacyFixturePath = resolve(fixture, 'closure-upgrade.json')
 const load = async path => JSON.parse(await readFile(path, 'utf8'))
 const payer = Keypair.fromSecretKey(Uint8Array.from(await load(resolve(fixture, 'administrator.json'))))
@@ -72,7 +72,7 @@ async function verifyRefundOrder(order, signers) {
   const roll = async members => {
     const cycleElectorate = pda(seed('cycle-electorate'), pool.toBuffer(), number((await state()).currentCycle))
     const before = await state()
-    await indexNewProposals(program, pool, before.nextProposalId, payer)
+    await prepareRollover(program, pool, before, payer)
     const submit = (batch, cranker) => program.methods.testRollCycle()
       .accounts({ pool, vault, progress, cranker: cranker.publicKey, cycleElectorate })
       .remainingAccounts(batch.map(member => meta(member.member, true)))
@@ -174,6 +174,7 @@ async function verifyRefundOrder(order, signers) {
     recipient: creator.usdc, amount: units(45), justificationHash: zeros, requiresProposal: true,
   }).accounts({ pool, request, member: creator.member, memberWallet: creator.wallet }).signers([creator.signer]).rpc()
   const spend = await propose({ approveWithdrawal: { request } })
+  const duplicate = mode === 'scan' ? await propose({ approveWithdrawal: { request } }) : null
   const close = await propose({ closePool: {} })
   const eviction = mode === 'escrow'
     ? await propose({ evictMember: { member: small.member } }, [meta(small.member)])
@@ -184,10 +185,44 @@ async function verifyRefundOrder(order, signers) {
   const updated = await state()
   assert(updated.rebateRate.eqn(250_000) && updated.rebateCap.eq(units(3)))
   await pass(spend, [creator])
+  if (duplicate) await pass(duplicate, [creator])
   await pass(close, [creator, leaver])
   if (eviction) await pass(eviction, [creator])
   for (const member of [creator, leaver, small]) await deposit(member)
   await roll([small, leaver, creator])
+  const delayed = await program.account.rolloverProgress.fetch(progress)
+  assert(delayed.delayedApprovals.eqn(duplicate ? 2 : 1))
+  assert(delayed.dueAmount.isZero())
+  if (duplicate) {
+    const { currentCycle } = await state()
+    const scan = (cursor, accounts) => program.methods.scanRolloverWithdrawals(new BN(0), new BN(cursor), currentCycle)
+      .accounts({ pool, progress, vault, inventory, cranker: creator.wallet })
+      .remainingAccounts(accounts.map(key => meta(key, key.equals(request))))
+      .signers([creator.signer]).rpc()
+    const prefix = [leaverAdmission, smallAdmission, settings, spend]
+    await assert.rejects(scan(0, [smallAdmission]), /InvalidRolloverProposal/)
+    await assert.rejects(scan(0, prefix), /InvalidWithdrawalAccount/)
+    await assert.rejects(scan(0, [...prefix, creator.member]), /InvalidWithdrawalAccount/)
+    await scan(0, [...prefix, request])
+    const partial = await program.account.rolloverProgress.fetch(progress)
+    assert(partial.scanCursor.eqn(4) && partial.dueAmount.eq(units(45)))
+    assert.equal(partial.withdrawalsFunded, null)
+    assert.equal((await state()).scanningWithdrawals, true)
+    await assert.rejects(scan(0, [leaverAdmission]), /InvalidRolloverProgress/)
+    await assert.rejects(program.methods.executeClosePool()
+      .accounts({ caller: payer.publicKey, global, pool, proposal: close, vault }).rpc(), /CycleRollRequired/)
+    const cycleElectorate = pda(seed('cycle-electorate'), pool.toBuffer(), number(currentCycle))
+    await assert.rejects(program.methods.testRollCycle()
+      .accounts({ pool, vault, progress, cranker: payer.publicKey, cycleElectorate }).rpc(), /IncompleteWithdrawalScan/)
+    const before = await balance(vault)
+    await roll([small, leaver, creator])
+    const checked = await program.account.rolloverProgress.fetch(progress)
+    assert(checked.dueRequests.eqn(1) && checked.dueAmount.eq(units(45)))
+    assert.equal(checked.withdrawalsFunded, true)
+    assert(checked.scanCursor.eq(checked.unresolvedCount))
+    assert.equal(await balance(vault), before)
+    return
+  }
   await program.methods.spend().accounts({
     global, pool, vault, request, executor: creator.wallet, executorMember: creator.member,
     requesterMember: creator.member, recipientUsdc: creator.usdc, proposal: spend, spenderCycle: null,
@@ -296,7 +331,10 @@ if (mode === 'verify-migration') {
   await provider.sendAndConfirm(new Transaction().add(...signers.map(({ publicKey }) =>
     SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: publicKey, lamports: 100_000_000 }),
   )))
-  if (mode === 'escrow') {
+  if (mode === 'scan') {
+    await verifyRefundOrder([], signers)
+    console.log('Withdrawal scan resumed with another cranker and counted duplicate approvals once.')
+  } else if (mode === 'escrow') {
     await verifyRefundOrder([0, 1, 2], signers)
     await verifyRefundOrder([2, 1, 0], signers)
     console.log('Eviction escrow and both junior claims paid in full in either order.')

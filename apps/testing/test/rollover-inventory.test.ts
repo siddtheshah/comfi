@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import BN from 'bn.js'
 import { Keypair, PublicKey, type AccountMeta } from '@solana/web3.js'
-import { indexNewProposals, rolloverProgressAddress } from '../../shared/rollover-inventory.ts'
+import { indexNewProposals, prepareRollover, rolloverProgressAddress } from '../../shared/rollover-inventory.ts'
 
 const pool = Keypair.generate().publicKey
 const programId = Keypair.generate().publicKey
@@ -65,4 +65,59 @@ test('inventory rejects invalid counters, stale plans and stalled confirmations'
   await assert.rejects(fixture(2, 3).run(new BN(4)), /Inconsistent rollover inventory/)
   await assert.rejects(fixture(3, 2).run(new BN(2)), /Inconsistent rollover inventory/)
   await assert.rejects(fixture(0, 0, true).run(new BN(1)), /Rollover inventory did not advance/)
+})
+
+test('withdrawal scan resumes an old inventory at a page boundary and rejects stale or incomplete input', async () => {
+  const snapshot = { currentCycle: new BN(7), nextProposalId: new BN(75), vault: Keypair.generate().publicKey }
+  const request = Keypair.generate().publicKey
+  const base = { nextUnindexed: new BN(75), unresolvedCount: new BN(75) }
+  let cursor = 63
+  let stale = false
+  let missing = false
+  let stalled = false
+  const program = {
+    programId,
+    account: {
+      rolloverProgress: {
+        fetchNullable: async () => base,
+        fetch: async () => ({ ...base, active: true, endingCycle: new BN(stale ? 6 : 7), scanCursor: new BN(cursor) }),
+      },
+      rolloverInventory: { fetch: async () => ({
+        ids: Array.from({ length: 64 }, (_, i) => new BN(cursor < 64 ? i : i + 64)),
+      }) },
+      proposal: { fetchMultiple: async (keys: PublicKey[]) => keys.map((key, index) => {
+        assert(key.equals(derive('proposal', u64(cursor + index))))
+        return missing ? null : { state: { executable: {} }, action: { approveWithdrawal: { request } } }
+      }) },
+    },
+    methods: {
+      indexRolloverProposals() { throw new Error('Unexpected discovery') },
+      scanRolloverWithdrawals(page: BN, offset: BN, cycle: BN) {
+        assert.equal(page.toNumber(), Math.floor(cursor / 64))
+        assert.equal(offset.toNumber(), cursor)
+        assert(cycle.eqn(7))
+        return { accounts: () => ({ remainingAccounts: (accounts: AccountMeta[]) => {
+          assert(accounts.length <= 20)
+          assert(accounts[1].isWritable && accounts[1].pubkey.equals(request))
+          return { signers: () => ({ rpc: async () => {
+            const signature = String(cursor)
+            if (!stalled) cursor += accounts.length / 2
+            return signature
+          } }) }
+        } }) }
+      },
+    },
+  }
+  const run = () => prepareRollover(program, pool, snapshot, cranker)
+  stale = true
+  await assert.rejects(run(), /Inconsistent withdrawal scan/)
+  stale = false
+  missing = true
+  await assert.rejects(run(), /Missing indexed rollover proposal/)
+  missing = false
+  stalled = true
+  await assert.rejects(run(), /Withdrawal scan did not advance/)
+  stalled = false
+  assert.deepEqual(await run(), ['63', '64', '74'])
+  assert.deepEqual(await run(), [])
 })

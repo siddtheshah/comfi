@@ -60,3 +60,66 @@ export async function indexNewProposals(
     previous = next
   }
 }
+
+type ScanProgram = InventoryProgram & {
+  account: {
+    rolloverProgress: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<Progress & {
+      active: boolean, endingCycle: BN, scanCursor: BN
+    }> }
+    rolloverInventory: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<{ ids: BN[] }> }
+    proposal: { fetchMultiple(keys: PublicKey[], commitment: 'confirmed'): Promise<Array<{
+      state: { executable?: object }, action: { approveWithdrawal?: { request: PublicKey } }
+    } | null>> }
+  }
+  methods: {
+    scanRolloverWithdrawals(page: BN, cursor: BN, cycle: BN): ReturnType<InventoryProgram['methods']['indexRolloverProposals']>
+  }
+}
+
+// Read live proposals even when no new IDs were allocated. Each transaction
+// names its expected cycle and cursor so an outdated plan cannot advance twice.
+export async function prepareRollover(
+  program: ScanProgram, pool: PublicKey, snapshot: { nextProposalId: BN, currentCycle: BN, vault: PublicKey }, cranker: Keypair,
+): Promise<string[]> {
+  const bound = checkedId(snapshot.nextProposalId)
+  if (bound.isZero()) return []
+  const cycle = checkedId(snapshot.currentCycle)
+  const signatures = await indexNewProposals(program, pool, bound, cranker)
+  const progress = rolloverProgressAddress(program.programId, pool)
+  const derive = (seed: string, id: BN) => PublicKey.findProgramAddressSync(
+    [Buffer.from(seed), pool.toBuffer(), id.toArrayLike(Buffer, 'le', 8)], program.programId,
+  )[0]
+  let previous: BN | undefined
+  for (;;) {
+    const state = await program.account.rolloverProgress.fetch(progress, 'confirmed')
+    const count = checkedId(state.unresolvedCount)
+    const cursor = state.active ? checkedId(state.scanCursor) : new BN(0)
+    if (!state.nextUnindexed.eq(bound) || count.gt(bound) || cursor.gt(count)
+        || (state.active && !state.endingCycle.eq(cycle))) throw new Error('Inconsistent withdrawal scan')
+    if (previous && cursor.lte(previous)) throw new Error('Withdrawal scan did not advance')
+    if (cursor.eq(count)) return signatures
+    const page = cursor.divn(64)
+    const inventory = derive('rollover-inventory', page)
+    const { ids } = await program.account.rolloverInventory.fetch(inventory, 'confirmed')
+    const start = cursor.modn(64)
+    // Up to two accounts per approval, plus the instruction's fixed accounts.
+    const size = Math.min(10, 64 - start, count.sub(cursor).cmpn(10) > 0 ? 10 : count.sub(cursor).toNumber())
+    const keys = ids.slice(start, start + size).map(id => derive('proposal', checkedId(id)))
+    if (keys.length !== size) throw new Error('Incomplete withdrawal inventory page')
+    const proposals = await program.account.proposal.fetchMultiple(keys, 'confirmed')
+    const accounts: AccountMeta[] = []
+    keys.forEach((pubkey, index) => {
+      const proposal = proposals[index]
+      if (!proposal) throw new Error('Missing indexed rollover proposal')
+      accounts.push({ pubkey, isSigner: false, isWritable: false })
+      const approval = proposal.action.approveWithdrawal
+      if (proposal.state.executable && approval) {
+        accounts.push({ pubkey: approval.request, isSigner: false, isWritable: true })
+      }
+    })
+    signatures.push(await program.methods.scanRolloverWithdrawals(page, cursor, cycle)
+      .accounts({ pool, vault: snapshot.vault, progress, inventory, cranker: cranker.publicKey })
+      .remainingAccounts(accounts).signers([cranker]).rpc({ commitment: 'confirmed' }))
+    previous = cursor
+  }
+}

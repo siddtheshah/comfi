@@ -1,4 +1,4 @@
-import { indexNewProposals } from '../../apps/shared/rollover-inventory.ts'
+import { prepareRollover } from '../../apps/shared/rollover-inventory.ts'
 // Exercise the ordinary ComFi binary on an isolated localnet, including the
 // ExecuteSpenderLimit account validator whose stack usage is checked at build.
 import assert from 'node:assert/strict';
@@ -112,7 +112,7 @@ async function roll({ pool, member }, proposals = []) {
     const time = await connection.getBlockTime(await connection.getSlot('confirmed'));
     if (time !== null && time >= boundary) {
       const cycleElectorate = pda(text('cycle-electorate'), pool.toBuffer(), number(state.currentCycle));
-      await indexNewProposals(program, pool, state.nextProposalId, creator);
+      await prepareRollover(program, pool, state, creator);
       const progress = pda(text('rollover'), pool.toBuffer());
       const vaultBalance = new BN((await connection.getTokenAccountBalance(state.vault)).value.amount);
       const available = BN.max(new BN(0), vaultBalance.sub(state.totalNonConferredCapital));

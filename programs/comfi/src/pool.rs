@@ -771,6 +771,7 @@ pub struct Pool {
     pub rebate_cap: u64,
     pub pending_rebate_rate: u64,
     pub pending_rebate_cap: u64,
+    pub scanning_withdrawals: bool,
 }
 
 #[event]
@@ -867,13 +868,13 @@ impl Pool {
         Ok((first, last, deadline))
     }
 
-    fn next_cycle_start(&self) -> Result<i64> {
+    pub(crate) fn next_cycle_start(&self) -> Result<i64> {
         self.cycle_started_at
             .checked_add(self.effective_cycle_duration())
             .ok_or_else(|| error!(ComfiError::MathOverflow))
     }
 
-    pub const BASE_SPACE: usize = 8 + 583;
+    pub const BASE_SPACE: usize = 8 + 584;
     pub const SPACE: usize = Self::BASE_SPACE + ClosureClaims::SPACE;
 
     pub fn space(_member_cap: u32) -> usize {
@@ -1002,6 +1003,7 @@ impl Pool {
     }
 
     pub fn ensure_cycle_current(&self) -> Result<()> {
+        require!(!self.scanning_withdrawals, ComfiError::CycleRollRequired);
         if !self.is_closing && !self.testing_enabled {
             let now = Clock::get()?.unix_timestamp;
             self.ensure_cycle_current_at(now)?;
@@ -1401,10 +1403,11 @@ pub struct WithdrawalRequest {
     pub requires_proposal: bool,
     pub status: WithdrawalStatus,
     pub bump: u8,
+    pub last_due_cycle: Option<u64>,
 }
 
 impl WithdrawalRequest {
-    pub const SPACE: usize = 8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1;
+    pub const SPACE: usize = 8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9;
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
@@ -2255,6 +2258,8 @@ fn roll_batch(ctx: Context<RollCycle>, atomic_advance: Option<u64>, testing: boo
     let now = Clock::get()?.unix_timestamp;
     let progress = &mut ctx.accounts.progress;
     progress.begin_or_resume(pool_key, pool, ctx.accounts.vault.amount, now)?;
+    require!(progress.scan_cursor == progress.unresolved_count, ComfiError::IncompleteWithdrawalScan);
+    pool.scanning_withdrawals = false;
     if pool.rollover_cursor.is_none() {
         let next_start = if testing { now } else { pool.next_cycle_start()? };
         require!(pool.testing_enabled || now >= next_start, ComfiError::CycleNotReady);
@@ -2328,6 +2333,7 @@ pub fn test_set_cycle(ctx: Context<TestPoolOnly>, cycle: u64) -> Result<()> {
     let pool = &mut ctx.accounts.pool;
     pool.ensure_testing_enabled()?;
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
+    require!(!pool.scanning_withdrawals, ComfiError::CycleRollRequired);
     pool.current_cycle = cycle;
     pool.cycle_started_at = Clock::get()?.unix_timestamp;
     pool.apply_pending_config();
@@ -2337,6 +2343,7 @@ pub fn test_set_cycle(ctx: Context<TestPoolOnly>, cycle: u64) -> Result<()> {
 #[cfg(any(test, feature = "testing"))]
 pub fn test_finalize_proposal(ctx: Context<TestFinalizeProposal>) -> Result<()> {
     ctx.accounts.pool.ensure_testing_enabled()?;
+    ctx.accounts.pool.ensure_cycle_current()?;
     let clock = Clock::get()?;
     let proposal = &mut ctx.accounts.proposal;
     require!(
@@ -2423,6 +2430,7 @@ fn create_withdrawal(
     request.justification_hash = args.justification_hash;
     request.requires_proposal = args.requires_proposal;
     request.status = WithdrawalStatus::Pending;
+    request.last_due_cycle = None;
     request.bump = bump;
     pool.next_request_id = pool.next_request_id
         .checked_add(1)
@@ -3323,6 +3331,7 @@ pub fn execute_evict_member(ctx: Context<ExecuteEvictMember>) -> Result<()> {
 }
 
 pub fn claim_eviction_refund(ctx: Context<ClaimEvictionRefund>) -> Result<()> {
+    require!(!ctx.accounts.pool.scanning_withdrawals, ComfiError::CycleRollRequired);
     let amount = ctx.accounts.pool.settle_eviction_escrow(
         &mut ctx.accounts.member,
         ctx.accounts.vault.amount,
@@ -3652,6 +3661,7 @@ mod tests {
             rebate_cap: 0,
             pending_rebate_rate: 0,
             pending_rebate_cap: 0,
+            scanning_withdrawals: false,
         }
     }
 
@@ -3855,7 +3865,7 @@ mod tests {
 
     #[test]
     fn test_account_space_constants() {
-        assert_eq!(Pool::BASE_SPACE, 8 + 583);
+        assert_eq!(Pool::BASE_SPACE, 8 + 584);
         assert_eq!(Pool::SPACE, Pool::BASE_SPACE + ClosureClaims::SPACE);
         assert_eq!(
             Member::SPACE,
@@ -3864,7 +3874,7 @@ mod tests {
         assert_eq!(SpenderCycle::SPACE, 8 + 32 + 32 + 8 + 8 + 8 + 1);
         assert_eq!(
             WithdrawalRequest::SPACE,
-            8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1
+            8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9
         );
         assert_eq!(
             Proposal::SPACE,

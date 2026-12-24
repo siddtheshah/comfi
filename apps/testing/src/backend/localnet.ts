@@ -1,4 +1,4 @@
-import { indexNewProposals, rolloverProgressAddress } from '../../../shared/rollover-inventory.ts'
+import { prepareRollover, rolloverProgressAddress } from '../../../shared/rollover-inventory.ts'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -804,7 +804,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
 
       let currentPool = await program.account.pool.fetch(poolPubkey)
       const inventoryTxs = currentPool.rolloverCursor ? []
-        : await indexNewProposals(program, poolPubkey, currentPool.nextProposalId, crankerKp)
+        : await prepareRollover(program, poolPubkey, currentPool, crankerKp)
       let done = false
 
       while (!done) {
@@ -871,7 +871,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
 
       let currentPool = await program.account.pool.fetch(poolPubkey)
       const inventoryTxs = currentPool.rolloverCursor ? []
-        : await indexNewProposals(program, poolPubkey, currentPool.nextProposalId, wallets.administrator)
+        : await prepareRollover(program, poolPubkey, currentPool, wallets.administrator)
       let done = false
 
       while (!done) {
@@ -940,7 +940,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         { separateFeePayer: false, atomic: true },
       )
 
-      const inventoryTxs = await indexNewProposals(program, poolPubkey, poolAccount.nextProposalId, wallets.administrator)
+      const inventoryTxs = await prepareRollover(program, poolPubkey, poolAccount, wallets.administrator)
       const tx = await program.methods
         .testAdvanceCycles(new BN(count))
         .accounts({

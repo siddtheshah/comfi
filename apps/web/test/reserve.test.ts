@@ -172,7 +172,7 @@ test('estimateAction prices fees, account creation, required floor, and shortfal
   const createEst = await estimateAction(rpc, await createPoolTransaction(25_000_000n, 1_000_000n))
   assert.equal(createEst.contribution, 25_000_000n)
   assert.equal(createEst.enrollment, 1_000_000n)
-  assert.equal(createEst.rent, BigInt((128 + 648 + 128 + 165 + 128 + 317) * 6960))
+  assert.equal(createEst.rent, BigInt((128 + 649 + 128 + 165 + 128 + 317) * 6960))
 })
 
 test('estimateAction and formatSol escalate on invalid inputs and malformed RPC estimates', async () => {

@@ -214,21 +214,23 @@ test('Local HTTP bridge serves /health, /tools, /mcp, and /tools/:name', async (
 })
 
 test('pool metrics include active and staged rebates and reject the previous layout', () => {
-  const data = Buffer.alloc(648)
+  const data = Buffer.alloc(649)
   createHash('sha256').update('account:Pool').digest().copy(data, 0, 0, 8)
   // All six optional fields are absent, omitting three keys, one enum and two u64s.
-  const offset = 591 - 32 - (3 * 32 + 1 + 2 * 8)
+  const offset = 592 - 33 - (3 * 32 + 1 + 2 * 8)
   data.writeBigUInt64LE(250_000n, offset)
   data.writeBigUInt64LE(3_000_000n, offset + 8)
   data.writeBigUInt64LE(500_000n, offset + 16)
   data.writeBigUInt64LE(4_000_000n, offset + 24)
+  data[offset + 32] = 1
   const { metrics } = decodePoolSummary(SAMPLE_POOL_ADDRESS, data, 0n)
   assert.equal(metrics?.rebateRateAtomic, '250000')
   assert.equal(metrics?.rebateCapAtomic, '3000000')
   assert.equal(metrics?.pendingRebateRateAtomic, '500000')
   assert.equal(metrics?.pendingRebateCapAtomic, '4000000')
-  assert.throws(() => decodePoolSummary(SAMPLE_POOL_ADDRESS, data.subarray(0, 616), 0n),
-    { message: 'Invalid pool account data length: 616 bytes (expected 648).' })
+  assert.equal(metrics?.scanningWithdrawals, true)
+  assert.throws(() => decodePoolSummary(SAMPLE_POOL_ADDRESS, data.subarray(0, 648), 0n),
+    { message: 'Invalid pool account data length: 648 bytes (expected 649).' })
 })
 
 test('configuration rebates precede vote counts and require both complete amounts', () => {

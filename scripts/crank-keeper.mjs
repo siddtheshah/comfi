@@ -1,4 +1,4 @@
-import { indexNewProposals, rolloverProgressAddress } from '../apps/shared/rollover-inventory.ts';
+import { prepareRollover, rolloverProgressAddress } from '../apps/shared/rollover-inventory.ts';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -132,7 +132,7 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
     }
 
     if (txs.length === 0 && !timing.isResuming) {
-      inventoryTxs.push(...await indexNewProposals(program, poolPubkey, currentPool.nextProposalId, cranker));
+      inventoryTxs.push(...await prepareRollover(program, poolPubkey, currentPool, cranker));
     }
     const tx = await program.methods
       .rollCycle()
