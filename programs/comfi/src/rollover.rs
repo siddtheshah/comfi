@@ -19,6 +19,10 @@ pub struct RolloverProgress {
     pub last_rebate_paid: u64,
     pub rebate_rate: u64,
     pub rebate_cap: u64,
+    /// Committed work in the active rollover. Cleared on completion.
+    pub pending_operations: u64,
+    /// Paired with last_completed_cycle, preserved while the next cycle rolls.
+    pub last_completed_operations: u64,
 }
 
 impl RolloverProgress {
@@ -88,14 +92,32 @@ impl RolloverProgress {
         Ok(())
     }
 
-    pub(crate) fn finish_member_batch(&mut self, pool: &Pool) {
+    pub(crate) fn finish_member_batch(
+        &mut self,
+        pool: &Pool,
+        members: u64,
+        finalized: u64,
+    ) -> Result<()> {
+        require!(self.active, ComfiError::InvalidRolloverProgress);
+        let operations = self.pending_operations
+            .checked_add(members)
+            .and_then(|total| total.checked_add(finalized))
+            .ok_or(ComfiError::MathOverflow)?;
         if pool.rollover_cursor.is_none() {
+            // Advancing the cycle earns one unit only when the final batch commits.
+            self.last_completed_operations = operations
+                .checked_add(1)
+                .ok_or(ComfiError::MathOverflow)?;
+            self.pending_operations = 0;
             self.active = false;
             // Only the current member rollover is complete. Inventory coverage
             // must gate settlement before a nonzero rebate can be enabled.
             self.last_completed_cycle = Some(self.ending_cycle);
             self.last_rebate_paid = 0;
+        } else {
+            self.pending_operations = operations;
         }
+        Ok(())
     }
 }
 
