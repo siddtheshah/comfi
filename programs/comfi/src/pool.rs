@@ -209,7 +209,7 @@ pub struct RequestWithdrawal<'info> {
     #[account(mut)]
     pub member_wallet: Signer<'info>,
     #[account(mut)]
-    pub pool: Account<'info, Pool>,
+    pub pool: Box<Account<'info, Pool>>,
     #[account(
         seeds = [b"member", pool.key().as_ref(), member_wallet.key().as_ref()],
         bump = member.bump,
@@ -772,6 +772,7 @@ pub struct Pool {
     pub pending_rebate_rate: u64,
     pub pending_rebate_cap: u64,
     pub scanning_withdrawals: bool,
+    pub withdrawal_reserve: u64,
 }
 
 #[event]
@@ -877,7 +878,7 @@ impl Pool {
             .ok_or_else(|| error!(ComfiError::MathOverflow))
     }
 
-    pub const BASE_SPACE: usize = 8 + 584;
+    pub const BASE_SPACE: usize = 8 + 592;
     pub const SPACE: usize = Self::BASE_SPACE + ClosureClaims::SPACE;
 
     pub fn space(_member_cap: u32) -> usize {
@@ -932,6 +933,16 @@ impl Pool {
         }
     }
 
+    fn reserve_after_spend(&self, request: &WithdrawalRequest) -> Result<u64> {
+        if !request.requires_proposal {
+            return Ok(self.withdrawal_reserve);
+        }
+        require!(request.last_due_cycle.is_some_and(|cycle| cycle < self.current_cycle),
+            ComfiError::WithdrawalNotReserved);
+        self.withdrawal_reserve.checked_sub(request.amount)
+            .ok_or_else(|| error!(ComfiError::WithdrawalNotReserved))
+    }
+
     pub fn ensure_not_locked(&self) -> Result<()> {
         require!(!self.is_locked, ComfiError::PoolLocked);
         Ok(())
@@ -943,7 +954,7 @@ impl Pool {
             return;
         }
 
-        if self.member_count == 0 {
+        if self.member_count == 0 && self.withdrawal_reserve == 0 {
             self.enter_closure();
             self.is_locked = false;
             return;
@@ -970,7 +981,7 @@ impl Pool {
             });
 
             // Evaluate Auto-Closure trigger:
-            if self.auto_close_cycles_threshold > 0
+            if self.withdrawal_reserve == 0 && self.auto_close_cycles_threshold > 0
                 && self.locked_consecutive_cycles >= self.auto_close_cycles_threshold
             {
                 self.enter_closure();
@@ -1576,6 +1587,7 @@ pub enum WithdrawalStatus {
     Pending,
     Spent,
     Cancelled,
+    FundingFailed,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -1585,6 +1597,7 @@ pub enum ProposalState {
     Executable,
     Executed,
     Rejected,
+    FundingFailed,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq)]
@@ -2674,6 +2687,7 @@ pub(super) fn execute_close_proposal(
         ProposalAction::ClosePool => {}
         _ => return err!(ComfiError::WrongProposalAction),
     }
+    require!(pool.withdrawal_reserve == 0, ComfiError::WithdrawalReserveProtected);
     pool.enter_closure();
     if let Some(balance) = vault_balance {
         pool.snapshot_closure_vault(balance);
@@ -2944,6 +2958,7 @@ fn settle_withdrawal<'info>(
         );
     }
 
+    let remaining_reserve = pool.reserve_after_spend(request)?;
     let vault_balance = vault.amount;
     let remaining_after_spend = vault_balance
         .checked_sub(request.amount)
@@ -2957,7 +2972,13 @@ fn settle_withdrawal<'info>(
         ComfiError::MathOverflow
     );
 
+    require!(
+        remaining_after_spend - pool.total_non_conferred_capital >= remaining_reserve
+            && pool.total_conferred_capital - request.amount >= remaining_reserve,
+        ComfiError::WithdrawalReserveProtected
+    );
     transfer_from_pool_vault(token_program, vault, recipient, pool, request.amount)?;
+    pool.withdrawal_reserve = remaining_reserve;
     record_spend_benefit(pool, requester_member, request.amount, request.requires_proposal)?;
     request.status = WithdrawalStatus::Spent;
     Ok(())
@@ -3598,6 +3619,7 @@ mod tests {
             pending_rebate_rate: 0,
             pending_rebate_cap: 0,
             scanning_withdrawals: false,
+            withdrawal_reserve: 0,
         }
     }
 
@@ -3801,7 +3823,7 @@ mod tests {
 
     #[test]
     fn test_account_space_constants() {
-        assert_eq!(Pool::BASE_SPACE, 8 + 584);
+        assert_eq!(Pool::BASE_SPACE, 8 + 592);
         assert_eq!(Pool::SPACE, Pool::BASE_SPACE + ClosureClaims::SPACE);
         assert_eq!(
             Member::SPACE,
@@ -7614,6 +7636,26 @@ mod tests {
         assert!(!pool.is_locked);
         assert_eq!(pool.locked_consecutive_cycles, 0);
         assert!(!pool.is_closing);
+    }
+
+    #[test]
+    fn automatic_closure_waits_for_the_live_withdrawal_reserve() {
+        for members in [0, 3] {
+            let mut pool = create_test_pool();
+            pool.member_count = members;
+            pool.funded_member_count = 0;
+            pool.min_quorum_members = 1;
+            pool.auto_close_cycles_threshold = 1;
+            pool.withdrawal_reserve = 110;
+            let key = Pubkey::new_unique();
+            pool.evaluate_lock_and_auto_close(key);
+            assert!(!pool.is_closing);
+            assert!(pool.is_locked);
+            assert_eq!(pool.withdrawal_reserve, 110);
+            pool.withdrawal_reserve = 0;
+            pool.evaluate_lock_and_auto_close(key);
+            assert!(pool.is_closing);
+        }
     }
 
     #[test]

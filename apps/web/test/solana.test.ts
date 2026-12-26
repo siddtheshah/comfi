@@ -15,6 +15,7 @@ for (const head of [false, true]) for (const cursor of [false, true]) for (const
     assert.equal(pool.nextProposalId, 5n)
     const m = pool.metrics!
     assert.equal(m.scanningWithdrawals, false)
+    assert.equal(m.withdrawalReserve, 2_500_000n)
     assert.equal(m.headMember, head ? creator : null)
     assert.equal(m.rolloverCursor, cursor ? creator : null)
     assert.equal(m.rolloverPrevMember, null)
@@ -35,7 +36,7 @@ for (const head of [false, true]) for (const cursor of [false, true]) for (const
 }
 
 test('rejects obsolete and malformed pool accounts', () => {
-  for (const length of [206, 235, 283, 289, 575, 616, 632, 648]) {
+  for (const length of [206, 235, 283, 289, 575, 616, 632, 648, 649, 656]) {
     assert.throws(() => decodePoolAccountData(poolAddress, Buffer.concat([poolBytes()], length)), /Invalid pool account data length/)
   }
   assert.throws(() => decodePoolAccountData(poolAddress, new Uint8Array(205)), /Invalid pool account data length/)

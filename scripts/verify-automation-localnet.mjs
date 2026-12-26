@@ -517,9 +517,16 @@ for (const p of state.proposals.filter(p => p.state !== 'Executed')) {
 await topUpCreator(10_000_000)
 await rollCycle()
 state = await snapshot()
+const merchantApproval = state.proposals.find(p => p.action.kind === 'ApproveWithdrawal')
+await assert.rejects(send(build(state, { kind: 'execute', proposal: merchantApproval })), /WithdrawalNotReserved/)
+await topUpCreator(10_000_000)
+await rollCycle()
+state = await snapshot()
+assert.equal(state.pool.metrics.withdrawalReserve, 500_000n)
 for (const p of state.proposals.filter(p => p.state === 'Executable').reverse()) {
   await send(build(state, { kind: 'execute', proposal: p }))
 }
+assert.equal((await snapshot()).pool.metrics.withdrawalReserve, 0n)
 
 // Direct merchant payment settled cleanly to venueUsdc without funding bookingInstanceUsdc
 assert.equal(await usdcBalance(venueUsdc), 500_000n)

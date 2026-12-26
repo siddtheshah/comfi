@@ -83,7 +83,7 @@ test('withdrawal scan resumes an old inventory at a page boundary and rejects st
       rolloverProgress: {
         fetchNullable: async () => base,
         fetch: async () => ({
-          ...base, active: true, endingCycle: new BN(stale ? 6 : 7), scanCursor: new BN(cursor),
+          ...base, active: true, withdrawalsFunded: null, endingCycle: new BN(stale ? 6 : 7), scanCursor: new BN(cursor),
           scanBound: new BN(75), retainedCount: new BN(cursor - retired),
         }),
       },
@@ -98,6 +98,7 @@ test('withdrawal scan resumes an old inventory at a page boundary and rejects st
     },
     methods: {
       indexRolloverProposals() { throw new Error('Unexpected discovery') },
+      failRolloverWithdrawals() { throw new Error('Unexpected shortfall') },
       scanRolloverWithdrawals(page: BN, offset: BN, cycle: BN) {
         assert.equal(page.toNumber(), Math.floor(cursor / 64))
         assert.equal(offset.toNumber(), cursor)
@@ -135,4 +136,55 @@ test('withdrawal scan resumes an old inventory at a page boundary and rejects st
   await assert.rejects(run(), /Inconsistent withdrawal scan/)
   retired = 2
   assert.deepEqual(await run(), ['64', '66'])
+})
+
+test('a collective shortfall restarts at zero, supplies only executable requests and rejects a stalled failure pass', async () => {
+  const request = Keypair.generate().publicKey
+  const snapshot = { currentCycle: new BN(7), nextProposalId: new BN(2), vault: Keypair.generate().publicKey }
+  const base = { nextUnindexed: new BN(2), unresolvedCount: new BN(2) }
+  let failed = false
+  let stalled = true
+  let cursor = 0
+  function batch(shortfall: boolean, offset: BN) {
+    assert.equal(shortfall, failed)
+    assert(offset.isZero())
+    return { accounts: () => ({ remainingAccounts: (accounts: AccountMeta[]) => {
+      assert.deepEqual(accounts.map(a => a.pubkey), [
+        derive('proposal', u64(0)), request, derive('proposal', u64(1)), ...(failed ? [] : [request]),
+      ])
+      return { signers: () => ({ rpc: async () => {
+        if (!failed) {
+          failed = true
+          return 'scan'
+        }
+        if (!stalled) cursor = 2
+        return 'failure'
+      } }) }
+    } }) }
+  }
+  const program = {
+    programId,
+    account: {
+      rolloverProgress: {
+        fetchNullable: async () => base,
+        fetch: async () => ({
+          ...base, active: true, endingCycle: snapshot.currentCycle, scanBound: new BN(2),
+          scanCursor: new BN(cursor), retainedCount: new BN(0), withdrawalsFunded: failed ? false : null,
+        }),
+      },
+      rolloverInventory: { fetch: async () => ({ ids: [new BN(0), new BN(1)] }) },
+      proposal: { fetchMultiple: async () => [{ executable: {} }, { queued: {} }].map(state =>
+        ({ state, action: { approveWithdrawal: { request } } })) },
+    },
+    methods: {
+      indexRolloverProposals() { throw new Error('Unexpected discovery') },
+      scanRolloverWithdrawals: (_page: BN, offset: BN) => batch(false, offset),
+      failRolloverWithdrawals: (_page: BN, offset: BN) => batch(true, offset),
+    },
+  }
+  const run = () => prepareRollover(program, pool, snapshot, cranker)
+  await assert.rejects(run(), /Withdrawal scan did not advance/)
+  stalled = false
+  assert.deepEqual(await run(), ['failure'])
+  assert.deepEqual(await run(), [])
 })

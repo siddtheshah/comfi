@@ -25,7 +25,7 @@ const PROPOSAL_KINDS = [
 
 export type ExecutionMode = 'on_deadline' | 'threshold_met'
 export type ProposalKind = (typeof PROPOSAL_KINDS)[number]
-export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected'
+export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed'
 
 export interface ComfiClientConfig {
   rpcUrl: string
@@ -54,6 +54,7 @@ export interface DecodedPoolMetrics {
   pendingRebateRateAtomic: string
   pendingRebateCapAtomic: string
   scanningWithdrawals: boolean
+  withdrawalReserveAtomic: string
 }
 
 export interface DecodedPoolSummary {
@@ -342,6 +343,7 @@ function decodePoolMetrics(bytes: Uint8Array): DecodedPoolMetrics | null {
     pendingRebateRateAtomic: u64().toString(),
     pendingRebateCapAtomic: u64().toString(),
     scanningWithdrawals: bool(),
+    withdrawalReserveAtomic: u64().toString(),
   }
 }
 
@@ -351,8 +353,8 @@ export function decodePoolSummary(
   vaultBalanceAtomic: bigint,
   nowSeconds = Math.floor(Date.now() / 1000)
 ): DecodedPoolSummary {
-  if (dataBytes.length !== 649) {
-    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 649).`)
+  if (dataBytes.length !== 657) {
+    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 657).`)
   }
   assertValidPublicKey(address, 'poolAddress')
   if (toBase58(dataBytes.subarray(0, 8)) !== POOL_DISCRIMINATOR_BS58) {
@@ -529,7 +531,7 @@ export function decodeProposal(address: string, bytes: Uint8Array): DecodedPropo
   const executableCycle = r.u64()
   const deadline = r.i64()
   const executableAfter = r.i64()
-  const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected'] as const)
+  const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected', 'FundingFailed'] as const)
   r.u8() // bump
   const executionMode = r.mode()
   const voteThresholdBps = r.u32()

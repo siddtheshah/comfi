@@ -109,7 +109,12 @@ pub mod comfi {
     /// the earlier output page when compacting across pages, then writable
     /// proposals with their governed installations or withdrawal requests.
     pub fn scan_rollover_withdrawals(ctx: Context<ScanRolloverWithdrawals>, page: u64, cursor: u64, cycle: u64) -> Result<()> {
-        rollover::scan_batch(ctx, page, cursor, cycle)
+        rollover::scan_batch(ctx, page, cursor, cycle, RolloverPhase::Proposals)
+    }
+
+    /// Retire the complete due set after a verified collective shortfall.
+    pub fn fail_rollover_withdrawals(ctx: Context<ScanRolloverWithdrawals>, page: u64, cursor: u64, cycle: u64) -> Result<()> {
+        rollover::scan_batch(ctx, page, cursor, cycle, RolloverPhase::Shortfall)
     }
 
     pub fn roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
@@ -413,4 +418,8 @@ pub enum ComfiError {
     InvalidWithdrawalAccount,
     #[msg("Timelock must be nonnegative and leave room for the rollover timestamp.")]
     InvalidTimelock,
+    #[msg("An approved withdrawal must pass the collective rollover funding check first.")]
+    WithdrawalNotReserved,
+    #[msg("This operation would consume funds reserved for approved withdrawals.")]
+    WithdrawalReserveProtected,
 }

@@ -297,6 +297,7 @@ pub mod deployer_handlers {
         pool.pending_rebate_rate = 0;
         pool.pending_rebate_cap = 0;
         pool.scanning_withdrawals = false;
+        pool.withdrawal_reserve = 0;
         pool.pending_vote_threshold = args.vote_threshold;
         pool.pending_cycle_duration_seconds = args.cycle_duration_seconds;
         pool.pending_member_obligation_amount = args.member_obligation_amount;

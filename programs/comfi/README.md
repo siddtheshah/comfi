@@ -78,7 +78,7 @@ page number. The submitting cranker funds rent on first use. The
 progress after each batch and limits submissions to the free page space.
 
 Call `scan_rollover_withdrawals` with the current cycle, page and confirmed
-cursor until `scan_cursor == scan_bound` for the active boundary. Supply
+cursor while the active phase is `Proposals`. Supply
 writable proposals in ID order. Include the installation after each open
 or queued governed action and the request after each open, queued or
 executable withdrawal. When the compacted output page precedes the input
@@ -94,12 +94,36 @@ new and existing approvals together and retires rejected or executed IDs.
 tracks locked or expired unresolved votes and locked executable actions.
 Other retained items are pending.
 
+Each distinct pending request due at the frozen cutoff contributes once
+to the widened `due_amount`. An affordable set reserves the entire sum.
+The progress PDA keeps the original decision. The Pool's
+`withdrawal_reserve` tracks the balance still owed. Capped spends must
+leave both the reserve and non-conferred capital intact. Neither a rebate
+estimate nor a later deposit changes the funding decision.
+
+A shortfall resets the cursors for a second pass over the retained IDs.
+While the phase is `Shortfall`, call `fail_rollover_withdrawals` with the
+same page rules and supply a request only after an executable withdrawal
+proposal. The program marks every due approval and its request
+`FundingFailed`. Duplicates count once. Member processing waits until
+the failed count and amount match the original due set. Failure adds no
+benefit or rebate units. A shortfall cannot be retried as a standalone spend.
+
 Pass the writable progress PDA and read-only vault to `roll_cycle`. Supply
 only the next linked members, preceded by the retained predecessor when
-resuming. A different cranker can resume either phase. Completion records
-the cycle, member updates and finalized votes. Approved transfers and
-rebates remain [open work](../../TASKLIST.md). Regenerate the IDL and use
-fresh pools for this progress layout.
+resuming. A different cranker can resume any phase. Completion records
+the cycle, member updates and finalized votes. Until rollover transfers are implemented,
+a funded executor settles reserved requests after rollover. Each successful
+transfer reduces the live reserve. Outstanding reserves defer closure.
+A pool lock, inactive requester or unavailable automation can prevent
+standalone settlement and leave closure waiting across multiple cycles.
+Automatic settlement, fresh votes on failure and rebate payments remain
+[open work](../../TASKLIST.md). Regenerate the IDL and use fresh pools
+with the 657-byte Pool layout and the updated progress account.
+
+Run `node scripts/test-closure-claims.mjs "$COMFI_LOCALNET_RPC" funding`
+with `COMFI_LOCALNET_STATE_DIR` set to an isolated testing deployment to
+exercise the 100, 110 and 112 USDC cases with competing crankers.
 
 ### Proposal electorate at rollover
 

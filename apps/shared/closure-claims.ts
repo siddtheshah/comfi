@@ -2,7 +2,7 @@ import { Buffer } from 'buffer'
 import { PublicKey, Transaction, TransactionInstruction, type Connection } from '@solana/web3.js'
 
 // Pool's fixed closure tally extension follows the maximum serialized Pool size.
-const TALLY_OFFSET = 592
+const TALLY_OFFSET = 600
 const TALLY_SIZE = 57
 const TALLY_DISCRIMINATOR = Buffer.from([103, 240, 219, 167, 221, 24, 183, 153])
 const CHUNK_SIZE = 20

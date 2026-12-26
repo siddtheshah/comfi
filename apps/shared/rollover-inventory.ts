@@ -64,7 +64,7 @@ export async function indexNewProposals(
 type ScanProgram = InventoryProgram & {
   account: {
     rolloverProgress: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<Progress & {
-      active: boolean, endingCycle: BN, scanCursor: BN, scanBound: BN, retainedCount: BN
+      active: boolean, withdrawalsFunded: boolean | null, endingCycle: BN, scanCursor: BN, scanBound: BN, retainedCount: BN
     }> }
     rolloverInventory: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<{ ids: BN[] }> }
     proposal: { fetchMultiple(keys: PublicKey[], commitment: 'confirmed'): Promise<Array<{
@@ -78,6 +78,7 @@ type ScanProgram = InventoryProgram & {
     } | null>> }
   }
   methods: {
+    failRolloverWithdrawals(page: BN, cursor: BN, cycle: BN): ReturnType<InventoryProgram['methods']['indexRolloverProposals']>
     scanRolloverWithdrawals(page: BN, cursor: BN, cycle: BN): ReturnType<InventoryProgram['methods']['indexRolloverProposals']>
   }
 }
@@ -95,7 +96,7 @@ export async function prepareRollover(
   const derive = (seed: string, id: BN) => PublicKey.findProgramAddressSync(
     [Buffer.from(seed), pool.toBuffer(), id.toArrayLike(Buffer, 'le', 8)], program.programId,
   )[0]
-  let previous: BN | undefined
+  let previous: { cursor: BN, shortfall: boolean } | undefined
   for (;;) {
     const state = await program.account.rolloverProgress.fetch(progress, 'confirmed')
     const count = checkedId(state.active ? state.scanBound : state.unresolvedCount)
@@ -103,7 +104,11 @@ export async function prepareRollover(
     const cursor = state.active ? checkedId(state.scanCursor) : new BN(0)
     if (!state.nextUnindexed.eq(bound) || count.gt(bound) || cursor.gt(count) || retained.gt(cursor)
         || (state.active && !state.endingCycle.eq(cycle))) throw new Error('Inconsistent withdrawal scan')
-    if (previous && cursor.lte(previous)) throw new Error('Withdrawal scan did not advance')
+    // A shortfall starts a second, separately guarded pass at cursor zero.
+    const shortfall = state.active && state.withdrawalsFunded === false
+    if (previous && (previous.shortfall || !shortfall) && cursor.lte(previous.cursor)) {
+      throw new Error('Withdrawal scan did not advance')
+    }
     if (cursor.eq(count)) return signatures
     const page = cursor.divn(64)
     const inventory = derive('rollover-inventory', page)
@@ -123,7 +128,7 @@ export async function prepareRollover(
       const proposal = proposals[index]
       if (!proposal) throw new Error('Missing indexed rollover proposal')
       accounts.push({ pubkey, isSigner: false, isWritable: true })
-      const open = proposal.state.open || proposal.state.queued
+      const open = !shortfall && (proposal.state.open || proposal.state.queued)
       const governed = proposal.action.configureAutomation ?? proposal.action.invokeAutomation
         ?? proposal.action.uninstallAutomation
       if (open && governed) {
@@ -134,9 +139,12 @@ export async function prepareRollover(
         accounts.push({ pubkey: approval.request, isSigner: false, isWritable: true })
       }
     })
-    signatures.push(await program.methods.scanRolloverWithdrawals(page, cursor, cycle)
+    const batch = shortfall
+      ? program.methods.failRolloverWithdrawals(page, cursor, cycle)
+      : program.methods.scanRolloverWithdrawals(page, cursor, cycle)
+    signatures.push(await batch
       .accounts({ pool, vault: snapshot.vault, progress, inventory, cranker: cranker.publicKey })
       .remainingAccounts(accounts).signers([cranker]).rpc({ commitment: 'confirmed' }))
-    previous = cursor
+    previous = { cursor, shortfall }
   }
 }

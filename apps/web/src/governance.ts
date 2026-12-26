@@ -34,7 +34,7 @@ export type ProposalAction =
   | { kind: 'ConfigureAutomation'; installation: string; specHashHex: string }
   | { kind: 'InvokeAutomation'; installation: string; specHashHex: string }
   | { kind: 'UninstallAutomation'; installation: string }
-export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected'
+export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed'
 export type ProposalOrigin = 'member' | 'automation'
 export type Proposal = { address: string; pool: string; id: bigint; proposer: string; origin: ProposalOrigin; action: ProposalAction; yesVotes: number; noVotes: number; votingCycle: bigint; deadlineCycle: bigint; executableCycle: bigint; deadline: bigint; executableAfter: bigint; state: ProposalState; executionMode: ExecutionMode; voteThreshold: number; targetIsVoter?: boolean }
 export type VotingMember = {
@@ -65,7 +65,7 @@ export type VotingMember = {
 }
 export type Withdrawal = {
   address: string; pool: string; id: bigint; requester: string; recipient: string; amount: bigint
-  justificationHash: string; requiresProposal: boolean; status: 'Pending' | 'Spent' | 'Cancelled'
+  justificationHash: string; requiresProposal: boolean; status: 'Pending' | 'Spent' | 'Cancelled' | 'FundingFailed'
 }
 export type SpenderCycle = { address: string; pool: string; member: string; cycle: bigint; cap: bigint; spent: bigint }
 type VotingElectorate = { governanceVoters: number; closureVoters: number }
@@ -141,7 +141,7 @@ export function decodeProposal(address: string, bytes: Uint8Array, automationPro
     case 'ConfigurationModification': action = { kind, voteThreshold: r.u32(), cycleDurationSeconds: r.i64(), memberObligationAmount: r.u64(), spenderLimitDeadlineCycles: r.u64(), withdrawalDeadlineCycles: r.u64(), configModificationDeadlineCycles: r.u64(), spenderLimitExecutionMode: r.mode(), withdrawalExecutionMode: r.mode(), configModificationExecutionMode: r.mode(), rebateRate: r.u64(), rebateCap: r.u64() }; break
   }
   const yesVotes = r.u32(), noVotes = r.u32(), votingCycle = r.u64(), deadlineCycle = r.u64(), executableCycle = r.u64(), deadline = r.i64(), executableAfter = r.i64()
-  const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected'] as const)
+  const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected', 'FundingFailed'] as const)
   r.u8() // bump
   const executionMode = r.mode(), voteThreshold = r.u32()
   if (voteThreshold < 100 || voteThreshold > 10_000) throw new Error('Invalid proposal vote threshold')
@@ -180,7 +180,7 @@ export function decodeWithdrawal(address: string, bytes: Uint8Array): Withdrawal
   const requester = r.key(), recipient = r.key(), amount = r.u64()
   const justificationHash = Buffer.from(r.bytes32()).toString('hex')
   const requiresProposal = r.bool()
-  const status = r.enum(['Pending', 'Spent', 'Cancelled'] as const)
+  const status = r.enum(['Pending', 'Spent', 'Cancelled', 'FundingFailed'] as const)
   r.u8() // bump
   return { address, pool, id, requester, recipient, amount, justificationHash, requiresProposal, status }
 }

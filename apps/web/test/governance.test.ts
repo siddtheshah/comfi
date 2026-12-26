@@ -17,7 +17,7 @@ test('closure preparation rejects an incomplete member chain before sending a tr
   const owner = new PublicKey(programId)
   const pool = new PublicKey(poolAddress)
   const vault = new PublicKey(snapshot().pool.vault)
-  const data = Buffer.alloc(649)
+  const data = Buffer.alloc(657)
   const connection = {
     getAccountInfo: async () => ({ owner, data, executable: false, lamports: 1, rentEpoch: 0 }),
   }
@@ -59,7 +59,10 @@ test('withdrawal and discriminators reject malformed data',()=>{
  assert.equal(withdrawal.justificationHash, 'ab'.repeat(32))
  assert.equal(withdrawal.recipient, creator)
  assert.throws(()=>decodeWithdrawal(proposalAddress,withdrawalBytes().subarray(0,50)),/Truncated/)
- assert.throws(() => decodeWithdrawal(proposalAddress, withdrawalBytes({ status: 3 })), /Invalid governance enum/)
+ assert.equal(decodeWithdrawal(proposalAddress, withdrawalBytes({ status: 3 })).status, 'FundingFailed')
+ assert.equal(decodeProposal(proposalAddress, proposalBytes(1, 5)).state, 'FundingFailed')
+ assert.throws(() => decodeWithdrawal(proposalAddress, withdrawalBytes({ status: 4 })), /Invalid governance enum/)
+ assert.throws(() => decodeProposal(proposalAddress, proposalBytes(1, 6)), /Invalid governance enum/)
  assert.throws(()=>decodeProposal(proposalAddress,memberBytes()),/Invalid Proposal discriminator/)
  assert.throws(()=>decodeVotingMember('invalid',memberBytes()),/Non-base58 character/)
  const b=memberBytes();b[72]=9;assert.throws(()=>decodeVotingMember(memberAddress,b),/Invalid governance enum/)

@@ -111,6 +111,7 @@ export type PoolMetrics = {
   pendingRebateRate: bigint
   pendingRebateCap: bigint
   scanningWithdrawals: boolean
+  withdrawalReserve: bigint
 }
 
 export type ExecutionMode = 'on_deadline' | 'threshold_met'
@@ -158,12 +159,13 @@ function decodeMetrics(bytes: Uint8Array): PoolMetrics {
     pendingAdmissionMode: option(admission), pendingVotingMaturationCycles: option(u64),
     pendingProposalExecutionDelayCycles: option(u64),
     rebateRate: u64(), rebateCap: u64(), pendingRebateRate: u64(), pendingRebateCap: u64(), scanningWithdrawals: bool(),
+    withdrawalReserve: u64(),
   }
 }
 
 export function decodePoolAccountData(address: string, dataBytes: Uint8Array): Omit<OnChainPool, 'balanceUsdc' | 'vaultBalanceAtomic'> {
-  if (dataBytes.length !== 649) {
-    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 649 bytes)`)
+  if (dataBytes.length !== 657) {
+    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 657 bytes)`)
   }
 
   new PublicKey(address)
