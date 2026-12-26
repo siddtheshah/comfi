@@ -1356,7 +1356,8 @@ impl Member {
                     .cumulative_benefit_per_member
                     .checked_sub(self.last_benefit_index)
                     .ok_or(ComfiError::MathOverflow)?;
-                let accrued = (diff / BENEFIT_SCALE) as u64;
+                let accrued = u64::try_from(diff / BENEFIT_SCALE)
+                    .map_err(|_| ComfiError::MathOverflow)?;
                 if accrued > 0 {
                     self.cumulative_benefit_received = self
                         .cumulative_benefit_received
@@ -10432,6 +10433,14 @@ mod tests {
         let res = member.sync_benefit_settle(&pool_with_benefit, true);
         assert!(res.is_err());
         assert_eq!(res.unwrap_err(), ComfiError::MathOverflow.into());
+
+        member.cumulative_benefit_received = 0;
+        pool_with_benefit.cumulative_benefit_per_member =
+            (u128::from(u64::MAX) + 1) * BENEFIT_SCALE;
+        let res = member.sync_benefit_settle(&pool_with_benefit, true);
+        assert_eq!(res.unwrap_err(), ComfiError::MathOverflow.into());
+        assert_eq!(member.cumulative_benefit_received, 0);
+        assert_eq!(member.last_benefit_index, 0);
     }
 
     // -------------------------------------------------------------------------
