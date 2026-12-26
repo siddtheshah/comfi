@@ -518,11 +518,20 @@ await topUpCreator(10_000_000)
 await rollCycle()
 state = await snapshot()
 const merchantApproval = state.proposals.find(p => p.action.kind === 'ApproveWithdrawal')
-await assert.rejects(send(build(state, { kind: 'execute', proposal: merchantApproval })), /WithdrawalNotReserved/)
+assert.throws(() => build(state, { kind: 'execute', proposal: merchantApproval }), /only at rollover/)
+await assert.rejects(comfi.methods.spendAutomation().accounts({
+  executor: creator.publicKey, global: globalPda, pool, executorMember: member,
+  request: new PublicKey(directMerchantRequest), installation: bookingPrep.installation,
+  implementationProgram: providerKey, implementationProgramData: deployment.programData,
+  spenderCycle: null, vault: new PublicKey(state.pool.vault), recipientUsdc: venueUsdc,
+  proposal: new PublicKey(merchantApproval.address),
+}).rpc(), /RolloverPaymentRequired/)
 await topUpCreator(10_000_000)
 await rollCycle()
 state = await snapshot()
-assert.equal(state.pool.metrics.withdrawalReserve, 500_000n)
+assert.equal(state.pool.metrics.withdrawalReserve, 0n)
+assert.equal(state.proposals.find(p => p.address === merchantApproval.address).state, 'Executed')
+assert.equal(state.withdrawals.find(r => r.address === directMerchantRequest).status, 'Spent')
 for (const p of state.proposals.filter(p => p.state === 'Executable').reverse()) {
   await send(build(state, { kind: 'execute', proposal: p }))
 }

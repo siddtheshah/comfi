@@ -117,17 +117,17 @@ pub mod comfi {
         rollover::scan_batch(ctx, page, cursor, cycle, RolloverPhase::Shortfall)
     }
 
-    pub fn roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
+    pub fn roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>) -> Result<()> {
         pool::pool_handlers::roll_cycle(ctx)
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn test_roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
+    pub fn test_roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>) -> Result<()> {
         pool::pool_handlers::test_roll_cycle(ctx)
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn test_advance_cycles(ctx: Context<RollCycle>, count: u64) -> Result<()> {
+    pub fn test_advance_cycles<'info>(ctx: Context<'info, RollCycle<'info>>, count: u64) -> Result<()> {
         pool::pool_handlers::test_advance_cycles(ctx, count)
     }
 
@@ -422,4 +422,6 @@ pub enum ComfiError {
     WithdrawalNotReserved,
     #[msg("This operation would consume funds reserved for approved withdrawals.")]
     WithdrawalReserveProtected,
+    #[msg("Only rollover may settle an approved withdrawal.")]
+    RolloverPaymentRequired,
 }

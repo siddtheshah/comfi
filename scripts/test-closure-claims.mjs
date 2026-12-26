@@ -5,7 +5,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import anchor from '@coral-xyz/anchor'
 import BN from 'bn.js'
-import { getAssociatedTokenAddressSync, getOrCreateAssociatedTokenAccount, mintTo } from '@solana/spl-token'
+import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync, getOrCreateAssociatedTokenAccount, mintTo } from '@solana/spl-token'
 import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
 import { prepareClosureClaims } from '../apps/shared/closure-claims.ts'
 import { requireTestRpc } from './user-account/client.mjs'
@@ -131,10 +131,13 @@ async function verifyRefundOrder(order, signers, budget = 0) {
     await deposit(creator, obligation)
     await roll([creator])
     await pass(limit, [creator])
-    const requestPayment = async (id, amount, requiresProposal = true) => {
+    // A wallet at the exact recorded address is a verified non-token destination.
+    const invalidDestination = budget === 111
+    const secondRecipient = invalidDestination ? small.wallet : creator.usdc
+    const requestPayment = async (id, amount) => {
       const request = pda(seed('request'), pool.toBuffer(), number(id))
       await program.methods.requestWithdrawal({
-        recipient: creator.usdc, amount: units(amount), justificationHash: zeros, requiresProposal,
+        recipient: id === 1 ? secondRecipient : creator.usdc, amount: units(amount), justificationHash: zeros, requiresProposal: true,
       }).accounts({ pool, request, member: creator.member, memberWallet: creator.wallet }).signers([creator.signer]).rpc()
       return request
     }
@@ -153,7 +156,7 @@ async function verifyRefundOrder(order, signers, budget = 0) {
       global, pool, vault, request, executor: creator.wallet, executorMember: creator.member,
       requesterMember: creator.member, recipientUsdc: creator.usdc, proposal, spenderCycle,
     }).signers([creator.signer]).rpc()
-    await assert.rejects(spend(requests[0], approvals[0]), /WithdrawalNotReserved/)
+    await assert.rejects(spend(requests[0], approvals[0]), /RolloverPaymentRequired/)
     await deposit(creator, obligation)
     const before = await state()
     const balanceBefore = await balance(vault)
@@ -203,32 +206,55 @@ async function verifyRefundOrder(order, signers, budget = 0) {
       await assert.rejects(program.methods.testRollCycle()
         .accounts({ pool, vault, progress, cranker: payer.publicKey, cycleElectorate })
         .remainingAccounts([meta(creator.member, true)]).rpc(), /IncompleteWithdrawalScan/)
+    } else {
+      assert.deepEqual(decision.phase, { payments: {} })
+      const cycleElectorate = pda(seed('cycle-electorate'), pool.toBuffer(), number(before.currentCycle))
+      const payment = (recipient, index = 1) => program.methods.rollCycle()
+        .accounts({ pool, vault, progress, cranker: creator.wallet, cycleElectorate })
+        .remainingAccounts([meta(approvals[index], true), meta(requests[index], true),
+          meta(creator.member, true), meta(recipient, true), meta(TOKEN_PROGRAM_ID)])
+        .signers([creator.signer])
+      await assert.rejects(payment(small.usdc).rpc(), /RecipientMismatch/)
+      await assert.rejects(payment(creator.usdc, 0).rpc(), /InvalidRolloverProposal/)
+      // A bundled standalone attempt must roll back the preceding payment.
+      const standalone = await program.methods.spend().accounts({
+        global, pool, vault, request: requests[0], executor: creator.wallet, executorMember: creator.member,
+        requesterMember: creator.member, recipientUsdc: creator.usdc, proposal: approvals[0], spenderCycle: null,
+      }).instruction()
+      await assert.rejects(payment(secondRecipient).postInstructions([standalone]).rpc(), /CycleRollRequired/)
+      assert.equal(await balance(vault), balanceBefore)
+      assert((await read()).nextPayment.eq(decision.nextPayment))
+      const recipientBefore = await balance(creator.usdc)
+      await payment(secondRecipient).rpc()
+      assert.equal(await balance(creator.usdc) - recipientBefore, invalidDestination ? 0n : BigInt(amounts[1]) * 1_000_000n)
+      assert((await state()).withdrawalReserve.eq(units(amounts[0])))
+      await assert.rejects(payment(secondRecipient).preInstructions([
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 200_000 }),
+      ]).rpc(), /InvalidRolloverProposal/)
     }
-    await roll([creator])
+    await roll([creator], budget < 110 ? 0 : invalidDestination ? 1 : 2)
     const completed = await read()
     const after = await state()
-    assert.equal(await balance(vault), balanceBefore)
-    assert(after.cumulativeBenefitPerMember.eq(before.cumulativeBenefitPerMember))
-    assert(after.withdrawalReserve.eq(reserve))
+    assert(after.withdrawalReserve.isZero())
+    assert.deepEqual((await program.account.proposal.fetch(approvals[2])).state, { superseded: {} })
+    const paid = invalidDestination ? units(amounts[0]) : reserve
+    assert(after.cumulativeBenefitPerMember.sub(before.cumulativeBenefitPerMember).eq(paid.mul(new BN('1000000000000'))))
+    assert.equal(balanceBefore - await balance(vault), BigInt(paid.toString()))
     if (budget < 110) {
       assert(completed.failedRequests.eqn(2) && completed.failedAmount.eq(units(110)))
       assert(completed.unresolvedCount.eqn(1))
-      for (const item of await program.account.proposal.fetchMultiple(approvals)) assert.deepEqual(item.state, { fundingFailed: {} })
+      for (const item of await program.account.proposal.fetchMultiple(approvals.slice(0, 2))) assert.deepEqual(item.state, { fundingFailed: {} })
       for (const item of await program.account.withdrawalRequest.fetchMultiple(requests)) assert.deepEqual(item.status, { fundingFailed: {} })
       await assert.rejects(spend(requests[0], approvals[0]), /RequestNotPending/)
+    } else if (invalidDestination) {
+      assert(completed.failedRequests.eqn(1) && completed.failedAmount.eq(units(amounts[1])))
+      assert.deepEqual((await program.account.proposal.fetch(approvals[1])).state, { paymentFailed: {} })
+      assert.deepEqual((await program.account.withdrawalRequest.fetch(requests[1])).status, { paymentFailed: {} })
+      assert.deepEqual((await program.account.withdrawalRequest.fetch(requests[0])).status, { spent: {} })
     } else {
-      const spenderCycle = pda(seed('cycle'), pool.toBuffer(), creator.member.toBuffer(), number(after.currentCycle))
-      await program.methods.executeSpenderLimit().accounts({
-        executor: creator.wallet, pool, proposal: limit, spenderMember: creator.member, spenderCycle,
-      }).signers([creator.signer]).rpc()
-      const capped = await requestPayment(2, 35, false)
-      await assert.rejects(spend(capped, null, spenderCycle), /WithdrawalReserveProtected/)
-      await spend(requests[0], approvals[0])
-      assert((await state()).withdrawalReserve.eq(units(amounts[1])))
-      await assert.rejects(spend(requests[0], approvals[2]), /RequestNotPending/)
-      await spend(requests[1], approvals[1])
-      assert((await state()).withdrawalReserve.isZero())
-      assert.equal(balanceBefore - await balance(vault), 110_000_000n)
+      for (const item of await program.account.proposal.fetchMultiple(approvals.slice(0, 2))) assert.deepEqual(item.state, { executed: {} })
+      for (const item of await program.account.withdrawalRequest.fetchMultiple(requests)) assert.deepEqual(item.status, { spent: {} })
+      await assert.rejects(spend(requests[0], approvals[0]), /RequestNotPending/)
     }
     console.log('Verified collective funding with', budget, 'USDC.')
     return
@@ -323,23 +349,22 @@ async function verifyRefundOrder(order, signers, budget = 0) {
     : null
   await deposit(creator)
   await deposit(leaver)
+  await deposit(small)
   await roll([small, leaver, creator])
   const updated = await state()
   assert(updated.rebateRate.eqn(250_000) && updated.rebateCap.eq(units(3)))
   if (duplicate) await pass(duplicate, [creator], false)
   await pass(close, [creator, leaver])
   if (eviction) await pass(eviction, [creator])
-  for (const member of [creator, leaver, small]) await deposit(member)
-  await roll([small, leaver, creator], duplicate ? 1 : 0)
+  for (const member of [creator, leaver]) await deposit(member)
+  await roll([small, leaver, creator], duplicate ? 2 : 1)
   const delayed = await program.account.rolloverProgress.fetch(progress)
   assert(delayed.delayedApprovals.eqn(duplicate ? 1 : 0))
   assert(delayed.dueAmount.eq(units(45)))
   assert(delayed.withdrawalReserve.eq(units(45)))
-  assert((await state()).withdrawalReserve.eq(units(45)))
-  await assert.rejects(program.methods.executeClosePool()
-    .accounts({ caller: payer.publicKey, global, pool, proposal: close, vault }).rpc(), /WithdrawalReserveProtected/)
-  assert.equal((await state()).isClosing, false)
-  assert.deepEqual((await program.account.proposal.fetch(close)).state, { executable: {} })
+  assert((await state()).withdrawalReserve.isZero())
+  assert.deepEqual((await program.account.withdrawalRequest.fetch(request)).status, { spent: {} })
+  assert.deepEqual((await program.account.proposal.fetch(spend)).state, { executed: {} })
   if (duplicate) {
     const approval = await program.account.proposal.fetch(duplicate)
     assert.deepEqual(approval.state, { executable: {} })
@@ -351,11 +376,9 @@ async function verifyRefundOrder(order, signers, budget = 0) {
       .signers([creator.signer]).rpc()
     const prefix = [spend]
     await assert.rejects(scan(0, [smallAdmission]), /InvalidRolloverProposal/)
-    await assert.rejects(scan(0, prefix), /InvalidWithdrawalAccount/)
-    await assert.rejects(scan(0, [...prefix, creator.member]), /InvalidWithdrawalAccount/)
-    await scan(0, [...prefix, request])
+    await scan(0, prefix)
     const partial = await program.account.rolloverProgress.fetch(progress)
-    assert(partial.scanCursor.eqn(1) && partial.dueAmount.eq(units(45)))
+    assert(partial.scanCursor.eqn(1) && partial.dueAmount.isZero())
     assert.deepEqual(partial.phase, { proposals: {} })
     assert.equal(partial.withdrawalsFunded, null)
     assert.equal((await state()).scanningWithdrawals, true)
@@ -368,16 +391,12 @@ async function verifyRefundOrder(order, signers, budget = 0) {
     const before = await balance(vault)
     await roll([small, leaver, creator])
     const checked = await program.account.rolloverProgress.fetch(progress)
-    assert(checked.dueRequests.eqn(1) && checked.dueAmount.eq(units(45)))
+    assert(checked.dueRequests.isZero() && checked.dueAmount.isZero())
     assert.equal(checked.withdrawalsFunded, true)
     assert(checked.scanCursor.eq(checked.scanBound))
     assert.equal(await balance(vault), before)
     return
   }
-  await program.methods.spend().accounts({
-    global, pool, vault, request, executor: creator.wallet, executorMember: creator.member,
-    requesterMember: creator.member, recipientUsdc: creator.usdc, proposal: spend, spenderCycle: null,
-  }).signers([creator.signer]).rpc()
   await deposit(small, 2)
   if (eviction) {
     // Omit the destination to force escrow through the actual eviction handler.
@@ -477,13 +496,13 @@ if (mode === 'verify-migration') {
   const signers = [Keypair.generate(), Keypair.generate(), Keypair.generate()]
   for (const signer of signers) {
     const { address } = await getOrCreateAssociatedTokenAccount(connection, payer, mint, signer.publicKey)
-    await mintTo(connection, payer, mint, address, payer, mode === 'funding' ? 600_000_000n : 200_000_000n)
+    await mintTo(connection, payer, mint, address, payer, mode === 'funding' ? 800_000_000n : 200_000_000n)
   }
   await provider.sendAndConfirm(new Transaction().add(...signers.map(({ publicKey }) =>
-    SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: publicKey, lamports: mode === 'scan' ? 500_000_000 : 100_000_000 }),
+    SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: publicKey, lamports: mode === 'scan' || mode === 'funding' ? 500_000_000 : 100_000_000 }),
   )))
   if (mode === 'funding') {
-    for (const budget of [100, 110, 112]) await verifyRefundOrder([], signers, budget)
+    for (const budget of [100, 110, 111, 112]) await verifyRefundOrder([], signers, budget)
   } else if (mode === 'scan') {
     await verifyRefundOrder([], signers)
     console.log('Withdrawal scan resumed with another cranker and counted duplicate approvals once.')

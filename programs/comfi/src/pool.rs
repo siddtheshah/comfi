@@ -199,7 +199,7 @@ pub struct RollCycle<'info> {
         seeds = [RolloverProgress::SEED, pool.key().as_ref()], bump
     )]
     pub progress: Box<Account<'info, RolloverProgress>>,
-    #[account(address = pool.vault @ ComfiError::InvalidVault)]
+    #[account(mut, address = pool.vault @ ComfiError::InvalidVault)]
     pub vault: Box<Account<'info, TokenAccount>>,
     pub system_program: Program<'info, System>,
 }
@@ -933,16 +933,6 @@ impl Pool {
         }
     }
 
-    fn reserve_after_spend(&self, request: &WithdrawalRequest) -> Result<u64> {
-        if !request.requires_proposal {
-            return Ok(self.withdrawal_reserve);
-        }
-        require!(request.last_due_cycle.is_some_and(|cycle| cycle < self.current_cycle),
-            ComfiError::WithdrawalNotReserved);
-        self.withdrawal_reserve.checked_sub(request.amount)
-            .ok_or_else(|| error!(ComfiError::WithdrawalNotReserved))
-    }
-
     pub fn ensure_not_locked(&self) -> Result<()> {
         require!(!self.is_locked, ComfiError::PoolLocked);
         Ok(())
@@ -1419,10 +1409,13 @@ pub struct WithdrawalRequest {
     pub status: WithdrawalStatus,
     pub bump: u8,
     pub last_due_cycle: Option<u64>,
+    pub installation: Option<Pubkey>,
+    /// Previous distinct approval in the frozen scan, consumed in reverse order.
+    pub next_payment: Option<u64>,
 }
 
 impl WithdrawalRequest {
-    pub const SPACE: usize = 8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9;
+    pub const SPACE: usize = 8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9 + 33 + 9;
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
@@ -1589,6 +1582,7 @@ pub enum WithdrawalStatus {
     Spent,
     Cancelled,
     FundingFailed,
+    PaymentFailed,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -1599,6 +1593,8 @@ pub enum ProposalState {
     Executed,
     Rejected,
     FundingFailed,
+    PaymentFailed,
+    Superseded,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq)]
@@ -2182,11 +2178,11 @@ pub(super) fn process_cycle_members<'info>(
     Ok((exited_claims, processed_members))
 }
 
-pub fn roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
+pub fn roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>) -> Result<()> {
     roll_batch(ctx, None, false)
 }
 
-fn roll_batch(ctx: Context<RollCycle>, atomic_advance: Option<u64>, testing: bool) -> Result<()> {
+fn roll_batch<'info>(ctx: Context<'info, RollCycle<'info>>, atomic_advance: Option<u64>, testing: bool) -> Result<()> {
     let pool_info = ctx.accounts.pool.to_account_info();
     let pool_key = ctx.accounts.pool.key();
     let pool = &mut ctx.accounts.pool;
@@ -2194,7 +2190,12 @@ fn roll_batch(ctx: Context<RollCycle>, atomic_advance: Option<u64>, testing: boo
     let now = Clock::get()?.unix_timestamp;
     let progress = &mut ctx.accounts.progress;
     progress.begin_or_resume(pool_key, pool, ctx.accounts.vault.amount, now)?;
+    if progress.phase == crate::RolloverPhase::Payments {
+        require!(atomic_advance.is_none(), ComfiError::IncompleteWithdrawalScan);
+        return progress.pay_next(pool, &ctx.accounts.vault, ctx.remaining_accounts);
+    }
     progress.require_member_phase()?;
+    require!(pool.withdrawal_reserve == 0, ComfiError::IncompleteWithdrawalScan);
     pool.scanning_withdrawals = false;
     if pool.rollover_cursor.is_none() {
         let next_start = if testing { now } else { pool.next_cycle_start()? };
@@ -2265,13 +2266,13 @@ pub(super) fn finish_cycle_rollover<'info>(
 }
 
 #[cfg(any(test, feature = "testing"))]
-pub fn test_roll_cycle(ctx: Context<RollCycle>) -> Result<()> {
+pub fn test_roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>) -> Result<()> {
     ctx.accounts.pool.ensure_testing_enabled()?;
     roll_batch(ctx, None, true)
 }
 
 #[cfg(any(test, feature = "testing"))]
-pub fn test_advance_cycles(ctx: Context<RollCycle>, count: u64) -> Result<()> {
+pub fn test_advance_cycles<'info>(ctx: Context<'info, RollCycle<'info>>, count: u64) -> Result<()> {
     require!(count > 0, ComfiError::InvalidAmount);
     ctx.accounts.pool.ensure_testing_enabled()?;
     require!(ctx.accounts.pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
@@ -2340,6 +2341,7 @@ pub fn request_withdrawal(ctx: Context<RequestWithdrawal>, args: WithdrawalArgs)
         &mut ctx.accounts.pool,
         &mut ctx.accounts.request,
         ctx.accounts.member.key(),
+        None,
         ctx.bumps.request,
         args,
     )
@@ -2359,6 +2361,7 @@ pub fn request_automation_withdrawal(
         &mut ctx.accounts.pool,
         &mut ctx.accounts.request,
         installation.usdc_spender(installation.key()),
+        Some(installation.key()),
         ctx.bumps.request,
         args,
     )
@@ -2368,6 +2371,7 @@ fn create_withdrawal(
     pool: &mut Account<Pool>,
     request: &mut WithdrawalRequest,
     requester: Pubkey,
+    installation: Option<Pubkey>,
     bump: u8,
     args: WithdrawalArgs,
 ) -> Result<()> {
@@ -2381,6 +2385,8 @@ fn create_withdrawal(
     request.requires_proposal = args.requires_proposal;
     request.status = WithdrawalStatus::Pending;
     request.last_due_cycle = None;
+    request.installation = installation;
+    request.next_payment = None;
     request.bump = bump;
     pool.next_request_id = pool.next_request_id
         .checked_add(1)
@@ -2819,7 +2825,7 @@ pub fn execute_configuration_modification(
 }
 
 
-pub(super) fn record_spend_benefit(
+pub(crate) fn record_spend_benefit(
     pool: &mut Pool,
     requester: Option<&mut Member>,
     amount: u64,
@@ -2874,7 +2880,6 @@ pub fn spend(ctx: Context<Spend>) -> Result<()> {
         &ctx.accounts.vault,
         &ctx.accounts.recipient_usdc,
         &ctx.accounts.token_program,
-        ctx.accounts.proposal.as_deref_mut(),
         member.wallet,
         Some(member),
     )
@@ -2899,7 +2904,6 @@ pub fn spend_automation(ctx: Context<SpendAutomation>) -> Result<()> {
         &ctx.accounts.vault,
         &ctx.accounts.recipient_usdc,
         &ctx.accounts.token_program,
-        ctx.accounts.proposal.as_deref_mut(),
         installation.instance_authority,
         None,
     )
@@ -2914,7 +2918,6 @@ fn settle_withdrawal<'info>(
     vault: &Account<'info, TokenAccount>,
     recipient: &Account<'info, TokenAccount>,
     token_program: &Program<'info, Token>,
-    proposal: Option<&mut Account<'info, Proposal>>,
     requester_wallet: Pubkey,
     requester_member: Option<&mut Member>,
 ) -> Result<()> {
@@ -2922,44 +2925,35 @@ fn settle_withdrawal<'info>(
     require!(request.status == WithdrawalStatus::Pending, ComfiError::RequestNotPending);
     require!(executor.is_funded_for_pool(pool), ComfiError::MemberNotFunded);
     require_keys_neq!(recipient.key(), vault.key(), ComfiError::InvalidVault);
-    if request.requires_proposal {
-        let proposal = proposal.ok_or(ComfiError::ProposalRequired)?;
-        assert_executable(proposal, pool)?;
-        match proposal.action {
-            ProposalAction::ApproveWithdrawal { request: key } if key == request.key() => {}
-            _ => return err!(ComfiError::WrongProposalAction),
-        }
-        proposal.state = ProposalState::Executed;
-    } else {
-        let cycle = spender_cycle.ok_or(ComfiError::InvalidSpendCycle)?;
-        let (expected_sc_pda, _bump) = Pubkey::find_program_address(
-            &[
-                b"cycle",
-                pool.key().as_ref(),
-                request.requester.as_ref(),
-                &pool.current_cycle.to_le_bytes(),
-            ],
-            &crate::ID,
-        );
-        require_keys_eq!(cycle.key(), expected_sc_pda, ComfiError::InvalidSpendCycle);
-        require!(
-            cycle.cycle == pool.current_cycle,
-            ComfiError::WrongCycle
-        );
-        require!(
-            cycle.member == request.requester,
-            ComfiError::InvalidSpendCycle
-        );
-        cycle.spent = SpenderCycle::checked_spend(cycle.spent, cycle.cap, request.amount)?;
+    require!(!request.requires_proposal, ComfiError::RolloverPaymentRequired);
+    let cycle = spender_cycle.ok_or(ComfiError::InvalidSpendCycle)?;
+    let (expected_sc_pda, _bump) = Pubkey::find_program_address(
+        &[
+            b"cycle",
+            pool.key().as_ref(),
+            request.requester.as_ref(),
+            &pool.current_cycle.to_le_bytes(),
+        ],
+        &crate::ID,
+    );
+    require_keys_eq!(cycle.key(), expected_sc_pda, ComfiError::InvalidSpendCycle);
+    require!(
+        cycle.cycle == pool.current_cycle,
+        ComfiError::WrongCycle
+    );
+    require!(
+        cycle.member == request.requester,
+        ComfiError::InvalidSpendCycle
+    );
+    cycle.spent = SpenderCycle::checked_spend(cycle.spent, cycle.cap, request.amount)?;
 
-        // A capped spend can only pay an account owned by the requester.
-        require!(
-            recipient.owner == requester_wallet,
-            ComfiError::Unauthorized
-        );
-    }
+    // A capped spend can only pay an account owned by the requester.
+    require!(
+        recipient.owner == requester_wallet,
+        ComfiError::Unauthorized
+    );
 
-    let remaining_reserve = pool.reserve_after_spend(request)?;
+    let remaining_reserve = pool.withdrawal_reserve;
     let vault_balance = vault.amount;
     let remaining_after_spend = vault_balance
         .checked_sub(request.amount)
@@ -2979,7 +2973,6 @@ fn settle_withdrawal<'info>(
         ComfiError::WithdrawalReserveProtected
     );
     transfer_from_pool_vault(token_program, vault, recipient, pool, request.amount)?;
-    pool.withdrawal_reserve = remaining_reserve;
     record_spend_benefit(pool, requester_member, request.amount, request.requires_proposal)?;
     request.status = WithdrawalStatus::Spent;
     Ok(())
@@ -3833,7 +3826,7 @@ mod tests {
         assert_eq!(SpenderCycle::SPACE, 8 + 32 + 32 + 8 + 8 + 8 + 1);
         assert_eq!(
             WithdrawalRequest::SPACE,
-            8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9
+            8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9 + 33 + 9
         );
         assert_eq!(
             Proposal::SPACE,

@@ -814,3 +814,13 @@ test('fixture RPC accepts only the local validator and pins localhost to IPv4', 
     assert.throws(() => fixtureRpcUrl(url), { message: 'Localnet fixtures require the validator at http://127.0.0.1:8899' })
   }
 })
+
+test('spend rejects manual withdrawal approvals before submitting a transaction', async () => {
+  await assert.rejects(
+    executeAction('spend', {
+      requestAddress: Keypair.generate().publicKey.toBase58(),
+      proposalAddress: Keypair.generate().publicKey.toBase58(),
+    }),
+    { message: 'Approved withdrawals settle only at rollover' },
+  )
+})

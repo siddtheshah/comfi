@@ -1471,12 +1471,14 @@ export async function executeAction(action: string, payload: any): Promise<any> 
     case 'spend': {
       const { requestAddress, executorWalletName = 'creator', proposalAddress = null } = payload
       if (!requestAddress) throw new Error('Missing requestAddress for spend')
+      if (proposalAddress !== null) throw new Error('Approved withdrawals settle only at rollover')
       const executor = wallets[executorWalletName as keyof typeof wallets]
       if (!executor) throw new Error(`Invalid executorWalletName: ${executorWalletName}`)
 
       const requestPubkey = new PublicKey(requestAddress)
       const program = await getProgram()
       const requestAccount = await program.account.withdrawalRequest.fetch(requestPubkey)
+      if (requestAccount.requiresProposal) throw new Error('Approved withdrawals settle only at rollover')
       const poolAccount = await program.account.pool.fetch(requestAccount.pool)
 
       const [executorMemberPda] = PublicKey.findProgramAddressSync([Buffer.from('member'), requestAccount.pool.toBuffer(), executor.publicKey.toBuffer()], programId)
@@ -1496,7 +1498,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         request: requestPubkey,
         vault: poolAccount.vault,
         recipientUsdc: requestAccount.recipient,
-        proposal: proposalAddress ? new PublicKey(proposalAddress) : null,
+        proposal: null,
       }
 
       const tx = await program.methods

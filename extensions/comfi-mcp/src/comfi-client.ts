@@ -25,7 +25,7 @@ const PROPOSAL_KINDS = [
 
 export type ExecutionMode = 'on_deadline' | 'threshold_met'
 export type ProposalKind = (typeof PROPOSAL_KINDS)[number]
-export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed'
+export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed' | 'PaymentFailed' | 'Superseded'
 
 export interface ComfiClientConfig {
   rpcUrl: string
@@ -531,7 +531,7 @@ export function decodeProposal(address: string, bytes: Uint8Array): DecodedPropo
   const executableCycle = r.u64()
   const deadline = r.i64()
   const executableAfter = r.i64()
-  const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected', 'FundingFailed'] as const)
+  const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected', 'FundingFailed', 'PaymentFailed', 'Superseded'] as const)
   r.u8() // bump
   const executionMode = r.mode()
   const voteThresholdBps = r.u32()

@@ -77,7 +77,7 @@ export interface CopilotProposalSnapshot {
   id: number
   actionType: string
   actionDetails?: string
-  state: 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed'
+  state: 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed' | 'PaymentFailed' | 'Superseded'
   yesVotes: number
   noVotes: number
   voteThreshold: number

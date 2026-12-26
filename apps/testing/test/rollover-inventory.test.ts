@@ -188,3 +188,58 @@ test('a collective shortfall restarts at zero, supplies only executable requests
   assert.deepEqual(await run(), ['failure'])
   assert.deepEqual(await run(), [])
 })
+
+test('payment planning resumes at the confirmed approval and rejects missing or repeated work', async () => {
+  const snapshot = { currentCycle: new BN(7), nextProposalId: new BN(4), vault: Keypair.generate().publicKey }
+  const request = Keypair.generate().publicKey
+  const requester = Keypair.generate().publicKey
+  const recipient = Keypair.generate().publicKey
+  const base = { nextUnindexed: new BN(4), unresolvedCount: new BN(2) }
+  let head: BN | null = new BN(3)
+  let stalled = true
+  let missing = true
+  const program = {
+    programId,
+    account: {
+      rolloverProgress: {
+        fetchNullable: async () => base,
+        fetch: async () => ({
+          ...base, active: true, endingCycle: snapshot.currentCycle, scanCursor: new BN(4),
+          scanBound: new BN(4), retainedCount: new BN(2), withdrawalsFunded: true,
+          phase: head ? { payments: {} } : {}, nextPayment: head,
+        }),
+      },
+      rolloverInventory: { fetch: async () => { throw new Error('Unexpected inventory read') } },
+      proposal: { fetchMultiple: async () => [
+        missing ? null : { state: { executable: {} }, action: { approveWithdrawal: { request } } },
+      ] },
+      withdrawalRequest: { fetch: async () => ({ requester, recipient, installation: null }) },
+    },
+    methods: {
+      indexRolloverProposals() { throw new Error('Unexpected indexing') },
+      scanRolloverWithdrawals() { throw new Error('Unexpected scan') },
+      failRolloverWithdrawals() { throw new Error('Unexpected shortfall') },
+      rollCycle: () => ({ accounts: (keys: Record<string, PublicKey>) => ({
+        remainingAccounts: (accounts: AccountMeta[]) => {
+          assert(keys.cycleElectorate.equals(derive('cycle-electorate', u64(7))))
+          assert.deepEqual(accounts.slice(0, 4).map(a => a.pubkey), [
+            derive('proposal', u64(head!.toNumber())), request, requester, recipient,
+          ])
+          assert(accounts.slice(0, 4).every(a => a.isWritable && !a.isSigner))
+          return { signers: () => ({ rpc: async () => {
+            const signature = head!.toString()
+            if (!stalled) head = head!.isZero() ? null : new BN(0)
+            return signature
+          } }) }
+        },
+      }) }),
+    },
+  }
+  const run = () => prepareRollover(program, pool, snapshot, cranker)
+  await assert.rejects(run(), /Missing executable withdrawal approval/)
+  missing = false
+  await assert.rejects(run(), /Invalid rollover payment cursor/)
+  stalled = false
+  assert.deepEqual(await run(), ['3', '0'])
+  assert.deepEqual(await run(), [])
+})

@@ -61,8 +61,8 @@ test('withdrawal and discriminators reject malformed data',()=>{
  assert.throws(()=>decodeWithdrawal(proposalAddress,withdrawalBytes().subarray(0,50)),/Truncated/)
  assert.equal(decodeWithdrawal(proposalAddress, withdrawalBytes({ status: 3 })).status, 'FundingFailed')
  assert.equal(decodeProposal(proposalAddress, proposalBytes(1, 5)).state, 'FundingFailed')
- assert.throws(() => decodeWithdrawal(proposalAddress, withdrawalBytes({ status: 4 })), /Invalid governance enum/)
- assert.throws(() => decodeProposal(proposalAddress, proposalBytes(1, 6)), /Invalid governance enum/)
+ assert.throws(() => decodeWithdrawal(proposalAddress, withdrawalBytes({ status: 5 })), /Invalid governance enum/)
+ assert.throws(() => decodeProposal(proposalAddress, proposalBytes(1, 8)), /Invalid governance enum/)
  assert.throws(()=>decodeProposal(proposalAddress,memberBytes()),/Invalid Proposal discriminator/)
  assert.throws(()=>decodeVotingMember('invalid',memberBytes()),/Non-base58 character/)
  const b=memberBytes();b[72]=9;assert.throws(()=>decodeVotingMember(memberAddress,b),/Invalid governance enum/)
@@ -258,10 +258,16 @@ test('transaction create and vote use correct PDAs, instructions and privileges'
  assert.equal(vote.keys[4].pubkey.toBase58(),receipt.toBase58());assert.equal(vote.data[8],1)
  s.receipts.push({proposal:p.address,voter:memberAddress});assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'vote',proposal:p,approve:true}),/already voted/)
 })
-test('all six execution builders match contract account order and optional sentinels',()=>{
+test('standalone execution builders match contract accounts and reject approved withdrawals',()=>{
  for(let tag=0;tag<6;tag++){
   const s=snapshot(),p=decodeProposal(proposalAddress,proposalBytes(tag,2));s.pool.currentCycle=11n;s.members[0].fundedCycle=11n;s.pool.metrics!.headMember=memberAddress
-  if(tag===1){s.withdrawals=[decodeWithdrawal(proposalAddress,withdrawalBytes())]}
+  if(tag===1){
+    s.withdrawals=[decodeWithdrawal(proposalAddress,withdrawalBytes())]
+    assert.equal(proposalEligibility(s.pool,p,s.now).canExecute,false)
+    assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'execute',proposal:p}),/only at rollover/)
+    assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'spend',request:proposalAddress}),/not pending a capped spend/)
+    continue
+  }
   const ix=buildGovernanceTransaction(programId,creator,s,{kind:'execute',proposal:p}).instructions[0]
   const names=['execute_spender_limit','spend','execute_configuration_modification','execute_close_pool','execute_evict_member','execute_admit_member']
   assert.deepEqual(ix.data,createHash('sha256').update(`global:${names[tag]}`).digest().subarray(0,8))
@@ -269,7 +275,6 @@ test('all six execution builders match contract account order and optional senti
   assert.equal(ix.keys[tag===0||tag===2?1:2].pubkey.toBase58(),poolAddress)
   if(tag===4){assert.equal(ix.keys[5].pubkey.toBase58(),programId);assert.equal(ix.keys[7].pubkey.toBase58(),programId);assert.equal(ix.keys[5].isWritable,false)}
   if(tag===5){assert.equal(ix.keys[4].pubkey.toBase58(),memberAddress)}
-  if(tag===1){assert.equal(ix.keys[6].pubkey.toBase58(),programId);assert.equal(ix.keys[8].pubkey.toBase58(),creator);assert.equal(ix.keys[10].pubkey.toBase58(),proposalAddress)}
  }
 })
 test('transaction builders reject ineligible actions before signing',()=>{
@@ -278,7 +283,7 @@ test('transaction builders reject ineligible actions before signing',()=>{
  assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'finalize',proposal:p}),/cannot be finalized/)
  assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'vote',proposal:p,approve:'yes' as unknown as boolean}),/boolean/)
  s.members=[];assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'create',action:{kind:'ClosePool'}}),/active pool membership/)
- s.pool.currentCycle=11n;p.state='Executable';p.action={kind:'ApproveWithdrawal',request:proposalAddress};assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'execute',proposal:p}),/not pending/)
+ s.pool.currentCycle=11n;p.state='Executable';p.action={kind:'ApproveWithdrawal',request:proposalAddress};assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'execute',proposal:p}),/only at rollover/)
  p.action={kind:'EvictMember',member:memberAddress};assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'execute',proposal:p}),/not an active member/)
 })
 test('governance fetch escalates RPC/missing account and owner failures',async()=>{

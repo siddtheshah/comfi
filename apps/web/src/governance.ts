@@ -34,7 +34,7 @@ export type ProposalAction =
   | { kind: 'ConfigureAutomation'; installation: string; specHashHex: string }
   | { kind: 'InvokeAutomation'; installation: string; specHashHex: string }
   | { kind: 'UninstallAutomation'; installation: string }
-export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed'
+export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed' | 'PaymentFailed' | 'Superseded'
 export type ProposalOrigin = 'member' | 'automation'
 export type Proposal = { address: string; pool: string; id: bigint; proposer: string; origin: ProposalOrigin; action: ProposalAction; yesVotes: number; noVotes: number; votingCycle: bigint; deadlineCycle: bigint; executableCycle: bigint; deadline: bigint; executableAfter: bigint; state: ProposalState; executionMode: ExecutionMode; voteThreshold: number; targetIsVoter?: boolean }
 export type VotingMember = {
@@ -65,7 +65,7 @@ export type VotingMember = {
 }
 export type Withdrawal = {
   address: string; pool: string; id: bigint; requester: string; recipient: string; amount: bigint
-  justificationHash: string; requiresProposal: boolean; status: 'Pending' | 'Spent' | 'Cancelled' | 'FundingFailed'
+  justificationHash: string; requiresProposal: boolean; status: 'Pending' | 'Spent' | 'Cancelled' | 'FundingFailed' | 'PaymentFailed'
 }
 export type SpenderCycle = { address: string; pool: string; member: string; cycle: bigint; cap: bigint; spent: bigint }
 type VotingElectorate = { governanceVoters: number; closureVoters: number }
@@ -141,7 +141,7 @@ export function decodeProposal(address: string, bytes: Uint8Array, automationPro
     case 'ConfigurationModification': action = { kind, voteThreshold: r.u32(), cycleDurationSeconds: r.i64(), memberObligationAmount: r.u64(), spenderLimitDeadlineCycles: r.u64(), withdrawalDeadlineCycles: r.u64(), configModificationDeadlineCycles: r.u64(), spenderLimitExecutionMode: r.mode(), withdrawalExecutionMode: r.mode(), configModificationExecutionMode: r.mode(), rebateRate: r.u64(), rebateCap: r.u64() }; break
   }
   const yesVotes = r.u32(), noVotes = r.u32(), votingCycle = r.u64(), deadlineCycle = r.u64(), executableCycle = r.u64(), deadline = r.i64(), executableAfter = r.i64()
-  const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected', 'FundingFailed'] as const)
+  const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected', 'FundingFailed', 'PaymentFailed', 'Superseded'] as const)
   r.u8() // bump
   const executionMode = r.mode(), voteThreshold = r.u32()
   if (voteThreshold < 100 || voteThreshold > 10_000) throw new Error('Invalid proposal vote threshold')
@@ -180,7 +180,7 @@ export function decodeWithdrawal(address: string, bytes: Uint8Array): Withdrawal
   const requester = r.key(), recipient = r.key(), amount = r.u64()
   const justificationHash = Buffer.from(r.bytes32()).toString('hex')
   const requiresProposal = r.bool()
-  const status = r.enum(['Pending', 'Spent', 'Cancelled', 'FundingFailed'] as const)
+  const status = r.enum(['Pending', 'Spent', 'Cancelled', 'FundingFailed', 'PaymentFailed'] as const)
   r.u8() // bump
   return { address, pool, id, requester, recipient, amount, justificationHash, requiresProposal, status }
 }
@@ -353,7 +353,7 @@ export function proposalEligibility(pool: OnChainPool, p: Proposal, now: bigint,
   const allowed = cycleCurrent && (!m.isLocked || p.action.kind === 'ClosePool')
   const pending = p.state === 'Queued' || p.state === 'Open'
   const canFinalize = allowed && !m.rolloverCursor && pending && (deadlineReached || (p.executionMode === 'threshold_met' && passed))
-  const canExecute = allowed && p.state === 'Executable' && pool.currentCycle >= p.executableCycle && now >= p.executableAfter && (!m.isClosing || p.action.kind === 'ClosePool' || p.action.kind === 'EvictMember')
+  const canExecute = p.action.kind !== 'ApproveWithdrawal' && allowed && p.state === 'Executable' && pool.currentCycle >= p.executableCycle && now >= p.executableAfter && (!m.isClosing || p.action.kind === 'ClosePool' || p.action.kind === 'EvictMember')
   const canVote = allowed && !m.isClosing && hasElectorate && pending && pool.currentCycle >= p.votingCycle && pool.currentCycle <= p.deadlineCycle
   const status = pending && pool.currentCycle >= p.votingCycle ? 'Open' : p.state
   return { required, passed, cycleCurrent, canFinalize, canExecute, canVote, status }
@@ -468,10 +468,10 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
     return [account(inst.address), account(impl), optional(implProgramData(impl))]
   }
   const cycleFor = (spender: string) => account(pda('cycle', keyBytes(pool.address), keyBytes(spender), u64(pool.currentCycle)), true)
-  const withdrawal = (address: string, approval?: string) => {
+  const withdrawal = (address: string) => {
     const request = snapshot.withdrawals.find(r => r.address === address)
-    if (!request || request.status !== 'Pending' || request.requiresProposal !== Boolean(approval)) {
-      throw new Error(approval ? 'Withdrawal request is not pending governance approval' : 'Withdrawal is not pending a capped spend')
+    if (!request || request.status !== 'Pending' || request.requiresProposal) {
+      throw new Error('Withdrawal is not pending a capped spend')
     }
     if (!own || own.status !== 'Active' || !own.isFunded || own.fundedCycle !== pool.currentCycle || own.depositedTotal < pool.memberObligationAmountAtomic) throw new Error('A funded active pool member must execute withdrawals')
     const automation = automationAccounts(request.requester)
@@ -479,8 +479,8 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
       name: automation ? 'spend_automation' as const : 'spend' as const,
       keys: [
         account(wallet, false, true), account(global), account(pool.address, true), account(request.address, true), account(member),
-        ...(automation ?? [account(request.requester, true)]), approval ? optional(null) : cycleFor(request.requester),
-        account(pool.vault, true), account(request.recipient, true), account(tokenProgram), optional(approval ?? null, true),
+        ...(automation ?? [account(request.requester, true)]), cycleFor(request.requester),
+        account(pool.vault, true), account(request.recipient, true), account(tokenProgram), optional(null, true),
       ],
     }
   }
@@ -563,6 +563,7 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
         keys.push(account(deriveCycleElectoratePda(program, new PublicKey(pool.address), p.deadlineCycle).toBase58()))
       }
     } else {
+      if (p.action.kind === 'ApproveWithdrawal') throw new Error('Approved withdrawals settle only at rollover')
       if (!eligibility.canExecute) throw new Error('Proposal is not executable or its timelock/cycle delay has not elapsed')
       const a = p.action
       const findInst = (addr: string) => {
@@ -661,12 +662,6 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
           const prev = snapshot.members.find(m => m.nextMember === a.member)
           if (metrics(pool).headMember !== a.member && !prev) throw new Error('Eviction predecessor missing; refresh pool state')
           name = 'execute_evict_member'; keys = [account(wallet,false,true),account(global),account(pool.address,true),account(p.address,true),account(a.member,true),optional(prev?.address ?? null, true),account(pool.vault,true),optional(null),account(tokenProgram)]; break
-        }
-        case 'ApproveWithdrawal': {
-          const spend = withdrawal(a.request, p.address)
-          name = spend.name
-          keys = spend.keys
-          break
         }
       }
     }

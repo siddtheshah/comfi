@@ -3,7 +3,7 @@
 This is the on-chain enforcement layer for one ComFi pooled-USDC product. It
 is deliberately a small, auditable starting point: pool funds sit only in a
 PDA-owned native-USDC vault, and every outgoing transfer passes through a typed
-withdrawal request and a per-cycle spend limit.
+withdrawal request authorized by a per-cycle cap or a specific approval.
 
 ## Prerequisites
 
@@ -33,9 +33,8 @@ deployment check. Do not deploy to Devnet or Mainnet without explicit approval.
 - `GlobalConfig` pins the sole accepted USDC mint and treasury token account.
 - `Pool` is the authority of its associated-token vault; neither the global
   administrator nor a creator receives a vault token allowance.
-- A `WithdrawalRequest` is immutable after creation. `spend` rechecks its
-  amount, recipient, requester role, current `SpenderCycle`, and (when needed)
-  a passed governance proposal before signing the token transfer.
+- Withdrawal terms are immutable. Standalone spends require a current
+  `SpenderCycle` cap. Only `roll_cycle` can transfer a one-time approval.
 - One `VoteReceipt` PDA prevents double voting. Proposal approval is delayed by
   an explicit timelock.
 
@@ -52,11 +51,11 @@ This scaffold is **not audited** and must not manage production funds.
 | `deposit` | member, source USDC ATA, amount | Transfers native USDC into that pool vault. |
 | `request_automation_withdrawal` | active installation, instance PDA signer, rent payer, `WithdrawalArgs` | Creates the same immutable USDC request as a member. |
 | `execute_automation_spender_limit` | executor, active installation, approved `SetSpenderLimit` | Sets the current `SpenderCycle` cap without adding a member. |
-| `spend_automation` | funded member, active installation, request, cap or approval | Uses the shared vault transfer and allocates accounting benefit across all funded members. |
+| `spend_automation` | funded member, active installation, capped request | Uses the shared vault transfer and allocates accounting benefit across all funded members. |
 | `request_withdrawal` | spender/admin member, recipient, amount, hash, proposal flag | Records an immutable request; no funds move. |
 | `create_proposal`, `vote`, `finalize_proposal` | eligible member | Creates, votes on, then resolves an action after deadline/timelock. |
 | `execute_spender_limit` | any executor + passed `SetSpenderLimit` proposal | Creates/updates the spender's current-cycle cap. |
-| `spend` | eligible executor, requester's member/cycle, optional passed proposal | Performs the guarded vault transfer. |
+| `spend` | funded executor, requester's member/cycle, capped request | Performs the guarded vault transfer. |
 | `set_alias`, `roll_cycle` | member / any cranker signer | Member-funded alias update / advances a monotonic accounting cycle. |
 | `sponsored_join_pool` | joining member (`user`) | Fronts own SOL setup fees, creates a one-time member-to-pool association, and receives a fixed USDC reward from the pool's USDC enrollment budget. |
 
@@ -109,21 +108,29 @@ proposal. The program marks every due approval and its request
 the failed count and amount match the original due set. Failure adds no
 benefit or rebate units. A shortfall cannot be retried as a standalone spend.
 
-Pass the writable progress PDA and read-only vault to `roll_cycle`. Supply
-only the next linked members, preceded by the retained predecessor when
-resuming. A different cranker can resume any phase. Completion records
-the cycle, member updates and finalized votes. Until rollover transfers are implemented,
-a funded executor settles reserved requests after rollover. Each successful
-transfer reduces the live reserve. Outstanding reserves defer closure.
-A pool lock, inactive requester or unavailable automation can prevent
-standalone settlement and leave closure waiting across multiple cycles.
-Automatic settlement, fresh votes on failure and rebate payments remain
+Pass writable progress and vault accounts to `roll_cycle`. The scan links
+distinct due requests in reverse proposal ID order. A duplicate due approval
+becomes `Superseded`. In `Payments`, supply the approval at `next_payment`,
+its request, requester member or installation, exact recipient token account
+and SPL Token program. For an automation append its implementation program
+and derived upgradeable ProgramData address. The approval, request, member
+and destination must be writable. The cranker needs no membership.
+
+Each call transfers one full payment, records the ending members' benefit,
+reduces the live reserve and commits both statuses together. A verified
+invalid recipient or ineligible requester yields `PaymentFailed` without
+a transfer or benefit. Missing or substituted accounts and transaction errors
+leave the same payment for retry. Pool locks defer approvals. The next scan
+drops terminal entries. In `Members`, supply only the next linked members
+and the retained predecessor on resume. Any cranker can resume either phase.
+
+Fresh votes for failed payments and rebate payouts remain
 [open work](../../TASKLIST.md). Regenerate the IDL and use fresh pools
-with the 657-byte Pool layout and the updated progress account.
+with the updated progress and request layouts.
 
 Run `node scripts/test-closure-claims.mjs "$COMFI_LOCALNET_RPC" funding`
 with `COMFI_LOCALNET_STATE_DIR` set to an isolated testing deployment to
-exercise the 100, 110 and 112 USDC cases with competing crankers.
+exercise the 100, 110, 111 and 112 USDC cases with competing crankers.
 
 ### Proposal electorate at rollover
 

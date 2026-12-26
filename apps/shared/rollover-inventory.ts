@@ -64,8 +64,13 @@ export async function indexNewProposals(
 type ScanProgram = InventoryProgram & {
   account: {
     rolloverProgress: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<Progress & {
+      phase?: { payments?: object }, nextPayment?: BN | null,
       active: boolean, withdrawalsFunded: boolean | null, endingCycle: BN, scanCursor: BN, scanBound: BN, retainedCount: BN
     }> }
+    withdrawalRequest?: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<{
+      requester: PublicKey, recipient: PublicKey, installation: PublicKey | null
+    }> }
+    automationInstallation?: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<{ implementationProgram: PublicKey }> }
     rolloverInventory: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<{ ids: BN[] }> }
     proposal: { fetchMultiple(keys: PublicKey[], commitment: 'confirmed'): Promise<Array<{
       state: { executable?: object, open?: object, queued?: object }
@@ -78,6 +83,7 @@ type ScanProgram = InventoryProgram & {
     } | null>> }
   }
   methods: {
+    rollCycle?(): ReturnType<InventoryProgram['methods']['indexRolloverProposals']>
     failRolloverWithdrawals(page: BN, cursor: BN, cycle: BN): ReturnType<InventoryProgram['methods']['indexRolloverProposals']>
     scanRolloverWithdrawals(page: BN, cursor: BN, cycle: BN): ReturnType<InventoryProgram['methods']['indexRolloverProposals']>
   }
@@ -96,6 +102,7 @@ export async function prepareRollover(
   const derive = (seed: string, id: BN) => PublicKey.findProgramAddressSync(
     [Buffer.from(seed), pool.toBuffer(), id.toArrayLike(Buffer, 'le', 8)], program.programId,
   )[0]
+  let lastPayment: BN | undefined
   let previous: { cursor: BN, shortfall: boolean } | undefined
   for (;;) {
     const state = await program.account.rolloverProgress.fetch(progress, 'confirmed')
@@ -104,6 +111,37 @@ export async function prepareRollover(
     const cursor = state.active ? checkedId(state.scanCursor) : new BN(0)
     if (!state.nextUnindexed.eq(bound) || count.gt(bound) || cursor.gt(count) || retained.gt(cursor)
         || (state.active && !state.endingCycle.eq(cycle))) throw new Error('Inconsistent withdrawal scan')
+    // The scan links distinct due approvals in reverse ID order. Re-read
+    // the committed head after every payment, including across crankers.
+    if (state.phase?.payments) {
+      if (!state.active || !state.withdrawalsFunded || !cursor.eq(count) || !state.nextPayment
+          || checkedId(state.nextPayment).gte(bound) || (lastPayment && state.nextPayment.gte(lastPayment))) {
+        throw new Error('Invalid rollover payment cursor')
+      }
+      if (!program.account.withdrawalRequest || !program.methods.rollCycle) throw new Error('Missing rollover payment IDL')
+      const proposal = derive('proposal', state.nextPayment)
+      const [item] = await program.account.proposal.fetchMultiple([proposal], 'confirmed')
+      const request = item?.action.approveWithdrawal?.request
+      if (!item?.state.executable || !request) throw new Error('Missing executable withdrawal approval')
+      const payment = await program.account.withdrawalRequest.fetch(request, 'confirmed')
+      const meta = (pubkey: PublicKey, isWritable = false) => ({ pubkey, isWritable, isSigner: false })
+      const accounts = [
+        meta(proposal, true), meta(request, true), meta(payment.installation ?? payment.requester, !payment.installation),
+        meta(payment.recipient, true), meta(new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA')),
+      ]
+      if (payment.installation) {
+        if (!program.account.automationInstallation) throw new Error('Missing automation installation IDL')
+        const { implementationProgram } = await program.account.automationInstallation.fetch(payment.installation, 'confirmed')
+        const loader = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111')
+        accounts.push(meta(implementationProgram), meta(PublicKey.findProgramAddressSync([implementationProgram.toBuffer()], loader)[0]))
+      }
+      signatures.push(await program.methods.rollCycle()
+        .accounts({ pool, vault: snapshot.vault, progress, cycleElectorate: derive('cycle-electorate', cycle), cranker: cranker.publicKey })
+        .remainingAccounts(accounts).signers([cranker]).rpc({ commitment: 'confirmed' }))
+      lastPayment = state.nextPayment
+      previous = undefined
+      continue
+    }
     // A shortfall starts a second, separately guarded pass at cursor zero.
     const shortfall = state.active && state.withdrawalsFunded === false
     if (previous && (previous.shortfall || !shortfall) && cursor.lte(previous.cursor)) {
