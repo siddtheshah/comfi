@@ -10902,6 +10902,90 @@ mod tests {
     }
 
     #[test]
+    fn approved_expenses_share_the_ending_basis_across_member_batches() -> Result<()> {
+        for split in [false, true] {
+            let [pool_key, payer, departing, incoming] = std::array::from_fn(|_| Pubkey::new_unique());
+            let mut pool = create_test_pool();
+            pool.current_cycle = 7;
+            pool.head_member = Some(payer);
+            pool.member_count = 3;
+            pool.funded_member_count = 2;
+            pool.voting_member_count = 1;
+            pool.member_obligation_amount = 50;
+            pool.total_conferred_capital = 100;
+            pool.total_non_conferred_capital = 100;
+
+            let mut requester_data = create_test_member_data(
+                pool_key, payer, Some(departing), MemberStatus::Active, 50, true,
+            );
+            let mut leaving_data = create_test_member_data(
+                pool_key, departing, Some(incoming), MemberStatus::Leaving, 0, true,
+            );
+            let mut incoming_data = create_test_member_data(
+                pool_key, incoming, None, MemberStatus::Active, 50, false,
+            );
+            let mut requester = Member::try_deserialize(&mut &requester_data[..])?;
+            let mut leaving = Member::try_deserialize(&mut &leaving_data[..])?;
+            for member in [&mut requester, &mut leaving] {
+                member.funded_cycle = pool.current_cycle;
+                member.surplus_cycle = pool.current_cycle;
+                member.deposited_total += 50;
+                member.total_contributions += 50;
+            }
+            leaving.is_matured_voter = false;
+
+            // The requester's half unit must survive synchronization until the
+            // automation payment adds another half, even across a batch boundary.
+            record_spend_benefit(&mut pool, Some(&mut requester), 5, true)?;
+            assert_eq!(requester.cumulative_benefit_received, 2);
+            assert_eq!(requester.total_withdrawn, 5);
+            assert_eq!(pool.cumulative_benefit_per_member - requester.last_benefit_index, BENEFIT_SCALE / 2);
+            record_spend_benefit(&mut pool, None, 3, true)?;
+            assert_eq!(pool.cumulative_benefit_per_member, 4 * BENEFIT_SCALE);
+            assert_eq!(pool.total_conferred_capital, 92);
+            requester.try_serialize(&mut &mut requester_data[..])?;
+            leaving.try_serialize(&mut &mut leaving_data[..])?;
+
+            let (mut a, mut b, mut c) = (0, 0, 0);
+            let owner = crate::ID;
+            let accounts = [
+                AccountInfo::new(&payer, false, true, &mut a, &mut requester_data, &owner, false),
+                AccountInfo::new(&departing, false, true, &mut b, &mut leaving_data, &owner, false),
+                AccountInfo::new(&incoming, false, true, &mut c, &mut incoming_data, &owner, false),
+            ];
+            let mut snapshot = CycleElectorate { electorate: None };
+            let mut progress = RolloverProgress {
+                active: true, ending_cycle: 7, funded_members: 2, governance_voters: 1,
+                ..Default::default()
+            };
+            pool_handlers::start_cycle_rollover(&mut pool, &mut snapshot, &progress, 1, 1000)?;
+            if split {
+                assert_eq!(pool_handlers::finish_cycle_rollover(
+                    pool_key, &mut pool, &mut progress, &accounts[..1],
+                )?, 0);
+                assert_eq!(pool.rollover_cursor, Some(departing));
+                assert_eq!(pool.funded_member_count, 1);
+                assert_eq!(progress.funded_members, 2);
+            }
+            // On resume the requester is the retained predecessor.
+            let claims = pool_handlers::finish_cycle_rollover(
+                pool_key, &mut pool, &mut progress, &accounts,
+            )?;
+            assert_eq!(claims, 46);
+            let requester = Member::try_deserialize(&mut &requester_data[..])?;
+            let leaving = Member::try_deserialize(&mut &leaving_data[..])?;
+            let incoming = Member::try_deserialize(&mut &incoming_data[..])?;
+            assert_eq!(requester.cumulative_benefit_received, 4);
+            assert_eq!(leaving.cumulative_benefit_received, 4);
+            assert_eq!(leaving.status, MemberStatus::Exited);
+            assert_eq!(incoming.funded_cycle, 8);
+            assert_eq!(incoming.cumulative_benefit_received, 0);
+            assert_eq!(incoming.last_benefit_index, 4 * BENEFIT_SCALE);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rollover_accounts_for_benefits_using_the_ending_cycle() {
         for cycles in [1, 3] {
             let mut pool = create_test_pool();
