@@ -25,6 +25,8 @@ One-time member and automation withdrawals (`ApproveWithdrawal`) settle **only i
 
 **Pre-mainnet rollout.** No pools have been deployed on mainnet. Initialize fresh pools with the new layout and regenerate development fixtures. ADR 0010 requires no account migration, legacy rollover recovery or backward-compatible decoders.
 
+- [ ] [Claimed: Codex-ADR10-Team | Deadline: 2026-12-27T22:30:00Z] Integrate the remaining ADR 0010 rollover work across the program, planner, callers and verification. Track each requirement below and leave unverified items open.
+
 **Status on 2026-12-27.** Rollover settles approved withdrawals before member updates (`bb2ddb3`). Verified failures receive fresh votes when the pool continues (`923a707`). The program counts some operations and pays no rebate yet.
 
 | Remaining work | Current coverage | Next dependency |
