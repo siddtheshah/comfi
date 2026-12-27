@@ -860,10 +860,13 @@ impl Pool {
     // Only stored pool or installation settings reach this path. Bound legacy
     // values on read so even a corrective proposal can open before a repair.
     pub(crate) fn proposal_window(&self, stored_cycles: u64, now: i64) -> Result<(u64, u64, i64)> {
+        self.voting_window(self.current_cycle.checked_add(1).ok_or(ComfiError::MathOverflow)?, stored_cycles, now)
+    }
+
+    pub(crate) fn voting_window(&self, first: u64, stored_cycles: u64, now: i64) -> Result<(u64, u64, i64)> {
         require!(stored_cycles > 0, ComfiError::InvalidProposalDeadline);
         let cycles = stored_cycles.min(MAX_DEADLINE_CYCLES);
-        let first = self.current_cycle.checked_add(1).ok_or(ComfiError::MathOverflow)?;
-        let last = self.current_cycle.checked_add(cycles).ok_or(ComfiError::MathOverflow)?;
+        let last = first.checked_add(cycles - 1).ok_or(ComfiError::MathOverflow)?;
         let duration = i64::try_from(cycles)
             .map_err(|_| ComfiError::MathOverflow)?
             .checked_mul(self.effective_cycle_duration())
@@ -1412,10 +1415,13 @@ pub struct WithdrawalRequest {
     pub installation: Option<Pubkey>,
     /// Previous distinct approval in the frozen scan, consumed in reverse order.
     pub next_payment: Option<u64>,
+    /// After a failure only this fresh vote can authorize payment.
+    pub retry_proposal: Option<u64>,
+    pub failure: Option<crate::WithdrawalFailure>,
 }
 
 impl WithdrawalRequest {
-    pub const SPACE: usize = 8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9 + 33 + 9;
+    pub const SPACE: usize = 8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9 + 33 + 9 + 9 + 2;
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
@@ -2195,6 +2201,7 @@ fn roll_batch<'info>(ctx: Context<'info, RollCycle<'info>>, atomic_advance: Opti
         return progress.pay_next(pool, &ctx.accounts.vault, ctx.remaining_accounts);
     }
     progress.require_member_phase()?;
+    require!(progress.next_failure.is_none() || atomic_advance.unwrap_or(1) == 1, ComfiError::IncompleteWithdrawalScan);
     require!(pool.withdrawal_reserve == 0, ComfiError::IncompleteWithdrawalScan);
     pool.scanning_withdrawals = false;
     if pool.rollover_cursor.is_none() {
@@ -2262,6 +2269,9 @@ pub(super) fn finish_cycle_rollover<'info>(
         pool.evaluate_lock_and_auto_close(pool_key);
     }
     progress.finish_member_batch(pool, members)?;
+    if progress.phase == crate::RolloverPhase::Outcomes {
+        pool.scanning_withdrawals = true;
+    }
     Ok(exited_claims)
 }
 
@@ -2387,6 +2397,8 @@ fn create_withdrawal(
     request.last_due_cycle = None;
     request.installation = installation;
     request.next_payment = None;
+    request.retry_proposal = None;
+    request.failure = None;
     request.bump = bump;
     pool.next_request_id = pool.next_request_id
         .checked_add(1)
@@ -3006,6 +3018,7 @@ pub fn migrate_closure_claims(ctx: Context<MigrateClosureClaims>, exited_claims:
 pub fn tally_closure_claims(ctx: Context<TallyClosureClaims>) -> Result<()> {
     let pool_info = ctx.accounts.pool.to_account_info();
     let pool = &mut ctx.accounts.pool;
+    require!(!pool.scanning_withdrawals, ComfiError::CycleRollRequired);
     require!(pool.is_closing, ComfiError::PoolNotClosing);
     require!(pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
     let (mut positive_claims, mut next_member, junior_balance) = match ClosureClaims::load(&pool_info)? {
@@ -3069,6 +3082,7 @@ pub(super) fn closure_conferred_refund(
 
 pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
     let pool = &mut ctx.accounts.pool;
+    require!(!pool.scanning_withdrawals, ComfiError::CycleRollRequired);
     require!(pool.is_closing, ComfiError::PoolNotClosing);
     let member = &mut ctx.accounts.member;
     require!(!member.closure_claimed, ComfiError::ClosureRefundAlreadyClaimed);
@@ -3826,7 +3840,7 @@ mod tests {
         assert_eq!(SpenderCycle::SPACE, 8 + 32 + 32 + 8 + 8 + 8 + 1);
         assert_eq!(
             WithdrawalRequest::SPACE,
-            8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9 + 33 + 9
+            8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9 + 33 + 9 + 9 + 2
         );
         assert_eq!(
             Proposal::SPACE,

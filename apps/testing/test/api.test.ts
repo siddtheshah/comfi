@@ -360,7 +360,9 @@ test('processPoolCycleRoll continues immediately when rolloverCursor is present 
   let rollCycleCalled = false
   let passedRemainingAccounts: any[] = []
   const mockProgram = {
+    programId: Keypair.generate().publicKey,
     account: {
+      rolloverProgress: { fetch: async () => ({ phase: { completed: {} } }) },
       member: { all: async () => [{ publicKey: cursorPk, account: { nextMember: null } }] },
       proposal: { all: async () => [] },
     },

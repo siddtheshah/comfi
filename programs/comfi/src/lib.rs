@@ -117,6 +117,10 @@ pub mod comfi {
         rollover::scan_batch(ctx, page, cursor, cycle, RolloverPhase::Shortfall)
     }
 
+    pub fn record_withdrawal_failure(ctx: Context<RecordWithdrawalFailure>) -> Result<()> {
+        rollover::record_failure(ctx)
+    }
+
     pub fn roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>) -> Result<()> {
         pool::pool_handlers::roll_cycle(ctx)
     }

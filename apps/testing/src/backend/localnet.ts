@@ -1,4 +1,4 @@
-import { prepareRollover, rolloverProgressAddress } from '../../../shared/rollover-inventory.ts'
+import { finishWithdrawalOutcomes, prepareRollover, rolloverProgressAddress } from '../../../shared/rollover-inventory.ts'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -746,6 +746,10 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         : wallets.administrator
 
       let currentPool = await program.account.pool.fetch(poolPubkey)
+      if (currentPool.scanningWithdrawals) {
+        const outcomes = await finishWithdrawalOutcomes(program, poolPubkey, crankerKp)
+        if (outcomes.length) return { tx: outcomes.at(-1), txs: outcomes, pool: poolAddress, inventoryTxs: [], chunksRolled: 0 }
+      }
       const inventoryTxs = currentPool.rolloverCursor ? []
         : await prepareRollover(program, poolPubkey, currentPool, crankerKp)
       let done = false
@@ -776,6 +780,9 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           .rpc()
 
         txs.push(tx)
+        if (rolloverPlan.isComplete) {
+          inventoryTxs.push(...await finishWithdrawalOutcomes(program, poolPubkey, crankerKp))
+        }
 
         if (!shouldRollAll || rolloverPlan.isComplete) {
           done = true
@@ -809,6 +816,10 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       const txs: string[] = []
 
       let currentPool = await program.account.pool.fetch(poolPubkey)
+      if (currentPool.scanningWithdrawals) {
+        const outcomes = await finishWithdrawalOutcomes(program, poolPubkey, wallets.administrator)
+        if (outcomes.length) return { tx: outcomes.at(-1), txs: outcomes, pool: poolAddress, inventoryTxs: [], chunksRolled: 0 }
+      }
       const inventoryTxs = currentPool.rolloverCursor ? []
         : await prepareRollover(program, poolPubkey, currentPool, wallets.administrator)
       let done = false
@@ -838,6 +849,9 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           .rpc()
 
         txs.push(tx)
+        if (rolloverPlan.isComplete) {
+          inventoryTxs.push(...await finishWithdrawalOutcomes(program, poolPubkey, wallets.administrator))
+        }
 
         if (!shouldRollAll || rolloverPlan.isComplete) {
           done = true
@@ -865,6 +879,10 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       const poolPubkey = new PublicKey(poolAddress)
       const program = await getProgram()
       const poolAccount = await program.account.pool.fetch(poolPubkey)
+      if (poolAccount.scanningWithdrawals) {
+        const outcomes = await finishWithdrawalOutcomes(program, poolPubkey, wallets.administrator)
+        if (outcomes.length) return { tx: outcomes.at(-1), pool: poolAddress, count: 0, inventoryTxs: outcomes }
+      }
       const filters = [{ memcmp: { offset: 8, bytes: poolPubkey.toBase58() } }]
       const poolMembers = await program.account.member.all(filters)
       const rolloverPlan = buildRolloverRemainingAccounts(
@@ -885,6 +903,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         .remainingAccounts(rolloverPlan.remainingAccounts)
         .rpc()
 
+      inventoryTxs.push(...await finishWithdrawalOutcomes(program, poolPubkey, wallets.administrator))
       return { tx, pool: poolAddress, count, inventoryTxs }
     }
 

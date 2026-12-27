@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import BN from 'bn.js'
 import { Keypair, PublicKey, type AccountMeta } from '@solana/web3.js'
-import { indexNewProposals, prepareRollover, rolloverProgressAddress } from '../../shared/rollover-inventory.ts'
+import { finishWithdrawalOutcomes, indexNewProposals, prepareRollover, rolloverProgressAddress } from '../../shared/rollover-inventory.ts'
 
 const pool = Keypair.generate().publicKey
 const programId = Keypair.generate().publicKey
@@ -242,4 +242,60 @@ test('payment planning resumes at the confirmed approval and rejects missing or 
   stalled = false
   assert.deepEqual(await run(), ['3', '0'])
   assert.deepEqual(await run(), [])
+})
+
+test('outcomes resume after a lost confirmation without allocating a duplicate vote', async () => {
+  const request = Keypair.generate().publicKey
+  let head: BN | null = new BN(3)
+  let closing = false
+  let missing = false
+  let stalled = false
+  const submitted: Array<Record<string, PublicKey | null>> = []
+  const program = {
+    programId,
+    account: {
+      rolloverProgress: { fetch: async () => ({
+        phase: head ? { outcomes: {} } : {}, active: !!head, endingCycle: new BN(7),
+        nextFailure: head, upperBound: new BN(4),
+      }) },
+      proposal: { fetch: async () => ({ action: missing ? {} : { approveWithdrawal: { request } } }) },
+      pool: { fetch: async () => ({
+        currentCycle: new BN(8), nextProposalId: new BN(4 + submitted.length), isClosing: closing,
+      }) },
+    },
+    methods: {
+      recordWithdrawalFailure: () => ({
+        accounts: (keys: Record<string, PublicKey | null>) => ({
+          signers: () => ({
+            rpc: async () => {
+              submitted.push(keys)
+              if (!stalled) head = head?.eqn(3) ? new BN(0) : null
+              if (submitted.length === 1) throw new Error('Confirmation lost')
+              return 'confirmed'
+            },
+          }),
+        }),
+      }),
+    },
+  }
+  const run = () => finishWithdrawalOutcomes(program, pool, cranker)
+  await assert.rejects(run, { message: 'Confirmation lost' })
+  assert.deepEqual(await run(), ['confirmed'])
+  assert.deepEqual(await run(), [])
+  assert.equal(submitted.length, 2)
+  for (const [index, keys] of submitted.entries()) {
+    assert(keys.approval?.equals(derive('proposal', u64(index ? 0 : 3))))
+    assert(keys.successor?.equals(derive('proposal', u64(4 + index))))
+    assert(keys.request?.equals(request))
+  }
+  head = new BN(4)
+  await assert.rejects(run, { message: 'Invalid withdrawal failure cursor' })
+  head = new BN(1)
+  missing = true
+  await assert.rejects(run, { message: 'Missing failed withdrawal request' })
+  assert.equal(submitted.length, 2)
+  missing = false
+  closing = stalled = true
+  await assert.rejects(run, { message: 'Invalid withdrawal failure cursor' })
+  assert.equal(submitted[2].successor, null)
 })

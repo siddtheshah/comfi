@@ -1,4 +1,4 @@
-import { prepareRollover, rolloverProgressAddress } from '../apps/shared/rollover-inventory.ts';
+import { finishWithdrawalOutcomes, prepareRollover, rolloverProgressAddress } from '../apps/shared/rollover-inventory.ts';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -80,7 +80,7 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
   const timing = getPoolTiming(pool);
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
 
-  if (!timing.isResuming && nowSec < timing.nextStart.toNumber()) {
+  if (!pool.scanningWithdrawals && !timing.isResuming && nowSec < timing.nextStart.toNumber()) {
     return { rolled: false, reason: 'cycle_not_elapsed', nextStart: timing.nextStart.toNumber() };
   }
 
@@ -98,6 +98,12 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
     throw new Error('Cranker signer is required to execute cycle roll');
   }
 
+  if (pool.scanningWithdrawals) {
+    const outcomes = await finishWithdrawalOutcomes(program, poolPubkey, cranker);
+    if (outcomes.length) {
+      return { rolled: true, pool: poolKeyStr, tx: outcomes.at(-1), txs: outcomes, inventoryTxs: [], chunksRolled: 0 };
+    }
+  }
   const poolMembers = options.members ?? await program.account.member.all([
     { memcmp: { offset: 8, bytes: poolKeyStr } },
   ]);
@@ -142,6 +148,9 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
       .signers([cranker])
       .rpc();
 
+    if (rolloverPlan.isComplete && currentPool.nextProposalId?.gtn(0)) {
+      inventoryTxs.push(...await finishWithdrawalOutcomes(program, poolPubkey, cranker));
+    }
     if (conn && cranker?.publicKey && !options.skipBalanceCheck) {
       const finalBalance = await conn.getBalance(cranker.publicKey);
       netLamports += (finalBalance - initialBalance);

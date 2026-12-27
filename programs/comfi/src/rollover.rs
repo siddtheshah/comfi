@@ -16,6 +16,7 @@ pub enum RolloverPhase {
     Members,
     Completed,
     Payments,
+    Outcomes,
 }
 
 #[account]
@@ -63,6 +64,7 @@ pub struct RolloverProgress {
     /// None until coverage is complete. This is a funding check, not a payment.
     pub withdrawals_funded: Option<bool>,
     pub next_payment: Option<u64>,
+    pub next_failure: Option<u64>,
 }
 
 impl RolloverProgress {
@@ -158,6 +160,7 @@ impl RolloverProgress {
         self.failed_amount = 0;
         self.due_requests = 0;
         self.next_payment = None;
+        self.next_failure = None;
         self.due_amount = 0;
         self.delayed_approvals = 0;
         self.invalid_approvals = 0;
@@ -201,6 +204,11 @@ impl RolloverProgress {
             .checked_add(members)
             .ok_or(ComfiError::MathOverflow)?;
         if pool.rollover_cursor.is_none() {
+            if self.next_failure.is_some() {
+                self.pending_operations = operations;
+                self.phase = RolloverPhase::Outcomes;
+                return Ok(());
+            }
             // Advancing the cycle earns one unit only when the final batch commits.
             self.last_completed_operations =
                 operations.checked_add(1).ok_or(ComfiError::MathOverflow)?;
@@ -420,6 +428,10 @@ impl RolloverProgress {
         )
         .map_err(|_| error!(ComfiError::InvalidWithdrawalAccount))?;
         require_keys_eq!(key, expected, ComfiError::InvalidWithdrawalAccount);
+        if request.retry_proposal.is_some_and(|id| id != proposal.id) {
+            proposal.state = ProposalState::Superseded;
+            return Ok(());
+        }
         if proposal.executable_cycle > self.ending_cycle || proposal.executable_after > self.cutoff
         {
             if failing {
@@ -440,6 +452,8 @@ impl RolloverProgress {
             // Retire every due approval but charge the failure once per request.
             if request.status == WithdrawalStatus::Pending {
                 request.status = WithdrawalStatus::FundingFailed;
+                request.failure = Some(WithdrawalFailure::Shortfall);
+                request.next_payment = self.next_failure.replace(proposal.id);
                 self.failed_requests = self
                     .failed_requests
                     .checked_add(1)
@@ -770,6 +784,8 @@ fn funding_waits_for_the_last_distinct_request_across_batches() {
             last_due_cycle: None,
             installation: None,
             next_payment: None,
+            retry_proposal: None,
+            failure: None,
         }
     }
 
@@ -1032,6 +1048,7 @@ impl RolloverProgress {
             } else {
                 false
             };
+        self.next_payment = request.next_payment.take();
         if eligible && valid_destination {
             require!(
                 destination.is_writable,
@@ -1063,13 +1080,20 @@ impl RolloverProgress {
                 .checked_sub(amount)
                 .ok_or(ComfiError::WithdrawalNotReserved)?;
             request.status = WithdrawalStatus::PaymentFailed;
+            request.failure = Some(if eligible {
+                WithdrawalFailure::InvalidDestination
+            } else if request.installation.is_some() {
+                WithdrawalFailure::AutomationUnauthorized
+            } else {
+                WithdrawalFailure::MemberIneligible
+            });
+            request.next_payment = self.next_failure.replace(proposal.id);
             proposal.state = ProposalState::PaymentFailed;
         }
         self.ready_count = self
             .ready_count
             .checked_sub(1)
             .ok_or(ComfiError::InvalidRolloverProgress)?;
-        self.next_payment = request.next_payment.take();
         require!(
             self.next_payment.is_none() == (pool.withdrawal_reserve == 0),
             ComfiError::IncompleteWithdrawalScan
@@ -1081,4 +1105,207 @@ impl RolloverProgress {
         proposal.try_serialize(&mut &mut approval.try_borrow_mut_data()?[..])?;
         Ok(())
     }
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, InitSpace, PartialEq, Eq, Debug)]
+pub enum WithdrawalFailure {
+    Shortfall,
+    InvalidDestination,
+    MemberIneligible,
+    AutomationUnauthorized,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct WithdrawalOutcome {
+    pub approval: Pubkey,
+    pub request: Pubkey,
+    pub ending_cycle: u64,
+    pub reason: WithdrawalFailure,
+    pub successor: Option<Pubkey>,
+}
+
+#[derive(Accounts)]
+pub struct RecordWithdrawalFailure<'info> {
+    #[account(mut)]
+    pub pool: Box<Account<'info, Pool>>,
+    #[account(mut, has_one = pool, seeds = [RolloverProgress::SEED, pool.key().as_ref()], bump)]
+    pub progress: Box<Account<'info, RolloverProgress>>,
+    #[account(has_one = pool, seeds = [Proposal::SEED, pool.key().as_ref(), &approval.id.to_le_bytes()], bump = approval.bump)]
+    pub approval: Box<Account<'info, Proposal>>,
+    #[account(mut, has_one = pool, seeds = [b"request", pool.key().as_ref(), &request.id.to_le_bytes()], bump = request.bump)]
+    pub request: Box<Account<'info, WithdrawalRequest>>,
+    #[account(mut)]
+    pub cranker: Signer<'info>,
+    pub system_program: Program<'info, System>,
+    #[account(init, payer = cranker, space = 8 + WithdrawalOutcome::INIT_SPACE,
+        seeds = [b"withdrawal-outcome", approval.key().as_ref()], bump)]
+    pub outcome: Box<Account<'info, WithdrawalOutcome>>,
+    #[account(init, payer = cranker, space = Proposal::SPACE,
+        seeds = [Proposal::SEED, pool.key().as_ref(), &pool.next_proposal_id.to_le_bytes()], bump)]
+    pub successor: Option<Box<Account<'info, Proposal>>>,
+}
+
+// Drain one committed failure at a time after the quorum decision. The same
+// instruction records a terminal failure without creating a vote on closure.
+pub(crate) fn record_failure(ctx: Context<RecordWithdrawalFailure>) -> Result<()> {
+    let pool = &mut ctx.accounts.pool;
+    let progress = &mut ctx.accounts.progress;
+    let approval = &ctx.accounts.approval;
+    let request = &mut ctx.accounts.request;
+    require!(
+        progress.active
+            && progress.phase == RolloverPhase::Outcomes
+            && pool.scanning_withdrawals
+            && pool.rollover_cursor.is_none()
+            && progress.ending_cycle.checked_add(1) == Some(pool.current_cycle)
+            && progress.next_failure == Some(approval.id)
+            && ctx.accounts.successor.is_none() == pool.is_closing,
+        ComfiError::InvalidRolloverProgress
+    );
+    require!(
+        approval.action
+            == ProposalAction::ApproveWithdrawal {
+                request: request.key()
+            }
+            && request.last_due_cycle == Some(progress.ending_cycle)
+            && matches!(
+                (approval.state, request.status),
+                (
+                    ProposalState::FundingFailed,
+                    WithdrawalStatus::FundingFailed
+                ) | (
+                    ProposalState::PaymentFailed,
+                    WithdrawalStatus::PaymentFailed
+                )
+            ),
+        ComfiError::InvalidWithdrawalAccount
+    );
+    ctx.accounts.outcome.set_inner(WithdrawalOutcome {
+        approval: approval.key(),
+        request: request.key(),
+        ending_cycle: progress.ending_cycle,
+        reason: request
+            .failure
+            .take()
+            .ok_or(ComfiError::InvalidWithdrawalAccount)?,
+        successor: ctx.accounts.successor.as_ref().map(|p| p.key()),
+    });
+    if let Some(successor) = &mut ctx.accounts.successor {
+        let bump = ctx
+            .bumps
+            .successor
+            .ok_or(ComfiError::InvalidRolloverProposal)?;
+        successor.set_inner(fresh_vote(pool, approval, bump)?);
+        request.retry_proposal = Some(successor.id);
+        request.status = WithdrawalStatus::Pending;
+        pool.next_proposal_id = pool
+            .next_proposal_id
+            .checked_add(1)
+            .ok_or(ComfiError::MathOverflow)?;
+    }
+    // The payment link was repurposed when this request left the due list.
+    progress.next_failure = request.next_payment.take();
+    if progress.next_failure.is_none() {
+        pool.scanning_withdrawals = false;
+        progress.finish_member_batch(pool, 0)?;
+    }
+    Ok(())
+}
+
+fn fresh_vote(pool: &Pool, approval: &Proposal, bump: u8) -> Result<Proposal> {
+    let action = approval.action;
+    let (voting_cycle, deadline_cycle, deadline) = pool.voting_window(
+        pool.current_cycle,
+        pool.get_proposal_deadline_cycles(&action),
+        pool.cycle_started_at,
+    )?;
+    Ok(Proposal {
+        pool: approval.pool,
+        id: pool.next_proposal_id,
+        proposer: approval.proposer,
+        action,
+        yes_votes: 0,
+        no_votes: 0,
+        voting_cycle,
+        deadline_cycle,
+        executable_cycle: 0,
+        deadline,
+        executable_after: 0,
+        state: ProposalState::Open,
+        bump,
+        execution_mode: pool.get_proposal_execution_mode(&action),
+        vote_threshold: pool.vote_threshold,
+        target_is_voter: false,
+    })
+}
+
+#[test]
+fn retry_excludes_older_delayed_approvals_and_manual_duplicates() {
+    let pool = Pubkey::new_unique();
+    let (key, bump) = Pubkey::find_program_address(
+        &[b"request", pool.as_ref(), &0u64.to_le_bytes()],
+        &crate::ID,
+    );
+    let request = WithdrawalRequest {
+        pool,
+        id: 0,
+        requester: Pubkey::new_unique(),
+        recipient: Pubkey::new_unique(),
+        amount: 50,
+        justification_hash: [7; 32],
+        requires_proposal: true,
+        status: WithdrawalStatus::Pending,
+        bump,
+        last_due_cycle: Some(7),
+        installation: None,
+        next_payment: None,
+        retry_proposal: Some(4),
+        failure: None,
+    };
+    let mut bytes = vec![0; WithdrawalRequest::SPACE];
+    request.try_serialize(&mut &mut bytes[..]).unwrap();
+    let mut lamports = 1;
+    let info = AccountInfo::new(
+        &key,
+        false,
+        true,
+        &mut lamports,
+        &mut bytes,
+        &crate::ID,
+        false,
+    );
+    let mut progress = RolloverProgress {
+        pool,
+        ending_cycle: 9,
+        phase: RolloverPhase::Proposals,
+        ..Default::default()
+    };
+    for id in [2, 5, 4] {
+        let mut approval = Proposal {
+            pool,
+            id,
+            proposer: request.requester,
+            action: ProposalAction::ApproveWithdrawal { request: key },
+            yes_votes: 1,
+            no_votes: 0,
+            voting_cycle: 8,
+            deadline_cycle: 8,
+            executable_cycle: 9,
+            deadline: 0,
+            executable_after: 0,
+            state: ProposalState::Executable,
+            bump: 0,
+            execution_mode: ExecutionMode::ThresholdMet,
+            vote_threshold: 5001,
+            target_is_voter: false,
+        };
+        progress.scan_approval(&mut approval, &info).unwrap();
+        if id != 4 {
+            assert_eq!(approval.state, ProposalState::Superseded);
+            assert_eq!(progress.due_requests, 0);
+        }
+    }
+    assert_eq!(progress.next_payment, Some(4));
+    assert_eq!(progress.due_amount, 50);
 }

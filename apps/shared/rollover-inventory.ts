@@ -186,3 +186,58 @@ export async function prepareRollover(
     previous = { cursor, shortfall }
   }
 }
+
+type OutcomeProgram = {
+  programId: PublicKey
+  account: {
+    rolloverProgress: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<{
+      active: boolean, phase: { outcomes?: object }, endingCycle: BN, upperBound: BN, nextFailure: BN | null
+    }> }
+    pool: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<{
+      currentCycle: BN, nextProposalId: BN, isClosing: boolean
+    }> }
+    proposal: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<{
+      action: { approveWithdrawal?: { request: PublicKey } }
+    }> }
+  }
+  methods: {
+    recordWithdrawalFailure(): {
+      accounts(keys: Record<string, PublicKey | null>): {
+        signers(keys: Keypair[]): { rpc(options: { commitment: 'confirmed' }): Promise<string> }
+      }
+    }
+  }
+}
+
+// Called after member processing and before resuming an interrupted boundary.
+// A lost RPC response must never be interpreted as a payment failure.
+export async function finishWithdrawalOutcomes(
+  program: OutcomeProgram, pool: PublicKey, cranker: Keypair,
+): Promise<string[]> {
+  const progress = rolloverProgressAddress(program.programId, pool)
+  const proposalKey = (id: BN) => PublicKey.findProgramAddressSync(
+    [Buffer.from('proposal'), pool.toBuffer(), checkedId(id).toArrayLike(Buffer, 'le', 8)], program.programId,
+  )[0]
+  const signatures: string[] = []
+  const seen = new Set<string>()
+  for (;;) {
+    const state = await program.account.rolloverProgress.fetch(progress, 'confirmed')
+    if (!state.phase.outcomes) return signatures
+    const id = state.nextFailure
+    if (!state.active || !id || checkedId(id).gte(checkedId(state.upperBound)) || seen.has(id.toString())) {
+      throw new Error('Invalid withdrawal failure cursor')
+    }
+    seen.add(id.toString())
+    const approval = proposalKey(id)
+    const item = await program.account.proposal.fetch(approval, 'confirmed')
+    const request = item.action.approveWithdrawal?.request
+    if (!request) throw new Error('Missing failed withdrawal request')
+    const current = await program.account.pool.fetch(pool, 'confirmed')
+    if (!current.currentCycle.eq(checkedId(state.endingCycle).addn(1))) throw new Error('Invalid withdrawal failure cycle')
+    const outcome = PublicKey.findProgramAddressSync([Buffer.from('withdrawal-outcome'), approval.toBuffer()], program.programId)[0]
+    const successor = current.isClosing ? null : proposalKey(current.nextProposalId)
+    signatures.push(await program.methods.recordWithdrawalFailure()
+      .accounts({ pool, progress, approval, request, cranker: cranker.publicKey, outcome, successor })
+      .signers([cranker]).rpc({ commitment: 'confirmed' }))
+  }
+}

@@ -1,4 +1,4 @@
-import { prepareRollover } from '../apps/shared/rollover-inventory.ts'
+import { finishWithdrawalOutcomes, prepareRollover } from '../apps/shared/rollover-inventory.ts'
 // Run on an isolated localnet with the testing build and an initialized GlobalConfig.
 import assert from 'node:assert/strict'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -97,6 +97,27 @@ async function verifyRefundOrder(order, signers, budget = 0) {
     } else {
       await submit(members, payer)
     }
+    if (prepared.failedRequests.eqn(2)) {
+      // Interrupt after one replacement. A different cranker resumes below.
+      const approval = pda(seed('proposal'), pool.toBuffer(), number(prepared.nextFailure))
+      const { action } = await program.account.proposal.fetch(approval)
+      const outcome = pda(seed('withdrawal-outcome'), approval.toBuffer())
+      const successor = pda(seed('proposal'), pool.toBuffer(), number(before.nextProposalId))
+      const record = (request, next) => program.methods.recordWithdrawalFailure().accounts({
+        pool, progress, approval, request, outcome, successor: next, cranker: creator.wallet,
+      }).signers([creator.signer]).rpc()
+      const request = action.approveWithdrawal.request
+      await assert.rejects(record(request, null), /InvalidRolloverProgress/)
+      await assert.rejects(record(pda(seed('request'), pool.toBuffer(), number(0)), successor), /InvalidWithdrawalAccount/)
+      assert.equal(await connection.getAccountInfo(outcome), null)
+      assert.equal(await connection.getAccountInfo(successor), null)
+      await record(request, successor)
+      const partial = await program.account.rolloverProgress.fetch(progress)
+      assert(partial.active && !partial.nextFailure.eq(prepared.nextFailure))
+      assert.equal((await state()).scanningWithdrawals, true)
+      assert.equal((await finishWithdrawalOutcomes(program, pool, payer)).length, 1)
+    }
+    assert.equal((await finishWithdrawalOutcomes(program, pool, payer)).length, prepared.failedRequests.eqn(1) ? 1 : 0)
     const completed = await program.account.rolloverProgress.fetch(progress)
     assert.equal(completed.active, false)
     assert.deepEqual(completed.phase, { completed: {} })
@@ -244,17 +265,61 @@ async function verifyRefundOrder(order, signers, budget = 0) {
       assert(completed.failedRequests.eqn(2) && completed.failedAmount.eq(units(110)))
       assert(completed.unresolvedCount.eqn(1))
       for (const item of await program.account.proposal.fetchMultiple(approvals.slice(0, 2))) assert.deepEqual(item.state, { fundingFailed: {} })
-      for (const item of await program.account.withdrawalRequest.fetchMultiple(requests)) assert.deepEqual(item.status, { fundingFailed: {} })
-      await assert.rejects(spend(requests[0], approvals[0]), /RequestNotPending/)
+      for (const item of await program.account.withdrawalRequest.fetchMultiple(requests)) assert.deepEqual(item.status, { pending: {} })
+      await assert.rejects(spend(requests[0], approvals[0]), /RolloverPaymentRequired/)
     } else if (invalidDestination) {
       assert(completed.failedRequests.eqn(1) && completed.failedAmount.eq(units(amounts[1])))
       assert.deepEqual((await program.account.proposal.fetch(approvals[1])).state, { paymentFailed: {} })
-      assert.deepEqual((await program.account.withdrawalRequest.fetch(requests[1])).status, { paymentFailed: {} })
+      assert.deepEqual((await program.account.withdrawalRequest.fetch(requests[1])).status, { pending: {} })
       assert.deepEqual((await program.account.withdrawalRequest.fetch(requests[0])).status, { spent: {} })
     } else {
       for (const item of await program.account.proposal.fetchMultiple(approvals.slice(0, 2))) assert.deepEqual(item.state, { executed: {} })
       for (const item of await program.account.withdrawalRequest.fetchMultiple(requests)) assert.deepEqual(item.status, { spent: {} })
       await assert.rejects(spend(requests[0], approvals[0]), /RequestNotPending/)
+    }
+    const failures = budget < 110 ? [0, 1] : invalidDestination ? [1] : []
+    assert(after.nextProposalId.eq(before.nextProposalId.addn(failures.length)))
+    const outcomeFor = approval => pda(seed('withdrawal-outcome'), approval.toBuffer())
+    for (const index of failures) {
+      const record = await program.account.withdrawalOutcome.fetch(outcomeFor(approvals[index]))
+      assert(record.request.equals(requests[index]) && record.endingCycle.eq(before.currentCycle))
+      assert.deepEqual(record.reason, invalidDestination ? { invalidDestination: {} } : { shortfall: {} })
+      const retry = await program.account.proposal.fetch(record.successor)
+      assert(retry.action.approveWithdrawal.request.equals(requests[index]))
+      assert(retry.votingCycle.eq(after.currentCycle) && retry.deadlineCycle.eq(after.currentCycle.add(after.withdrawalDeadlineCycles).subn(1)))
+      assert.equal(retry.yesVotes + retry.noVotes, 0)
+      assert(retry.executableCycle.isZero() && retry.executableAfter.isZero())
+      await pass(record.successor, [creator])
+    }
+    if (failures.length) {
+      await deposit(creator, obligation)
+      await roll([creator])
+      await deposit(creator, obligation)
+      await roll([creator], invalidDestination ? 0 : 2)
+      if (invalidDestination) {
+        const first = await program.account.withdrawalOutcome.fetch(outcomeFor(approvals[1]))
+        const second = await program.account.withdrawalOutcome.fetch(outcomeFor(first.successor))
+        assert.deepEqual(second.reason, { invalidDestination: {} })
+        assert(!second.successor.equals(first.successor))
+        assert.equal((await program.account.proposal.fetch(second.successor)).yesVotes, 0)
+        // The final member departs at the next payment boundary. Preserve the
+        // verified failure but do not allocate another ID in a closing pool.
+        await pass(second.successor, [creator])
+        await deposit(creator, obligation)
+        await roll([creator])
+        const last = await state()
+        await program.methods.leavePool().accounts({
+          global, pool, vault, member: creator.member, user: creator.wallet, userUsdc: creator.usdc, prevMember: null,
+        }).signers([creator.signer]).rpc()
+        await roll([creator])
+        const closed = await state()
+        assert(closed.isClosing && closed.nextProposalId.eq(last.nextProposalId))
+        const terminal = await program.account.withdrawalOutcome.fetch(outcomeFor(second.successor))
+        assert.deepEqual(terminal.reason, { memberIneligible: {} })
+        assert.equal(terminal.successor, null)
+      } else {
+        for (const item of await program.account.withdrawalRequest.fetchMultiple(requests)) assert.deepEqual(item.status, { spent: {} })
+      }
     }
     console.log('Verified collective funding with', budget, 'USDC.')
     return

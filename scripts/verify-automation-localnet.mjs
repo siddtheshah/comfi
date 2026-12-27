@@ -1,4 +1,4 @@
-import { prepareRollover } from '../apps/shared/rollover-inventory.ts'
+import { finishWithdrawalOutcomes, prepareRollover } from '../apps/shared/rollover-inventory.ts'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -261,6 +261,7 @@ const rollCycle = async () => {
     })
     .remainingAccounts([{ pubkey: member, isWritable: true, isSigner: false }])
     .rpc()
+  await finishWithdrawalOutcomes(comfi, pool, creator)
   assert.equal(await solBalance(pool), poolSolBefore, 'roll_cycle must never debit pool SOL')
   return sig
 }
@@ -899,7 +900,19 @@ await sendAs(providerKeeper, unpaidReceipt2.tx)
 assert.equal(await usdcBalance(claimantUsdc), 2_000_000n)
 assert.equal(await usdcBalance(keeperUsdc), 100_000n)
 
-// 9. Uninstall reward automation (revokes future pool funding/settlement) and verify cycle cap expiry + closure
+// 9. Revoke authority after approval but before the first eligible payment.
+const revokedRequest = await requestPoolUsdc({
+  deployerAddress: rewardPub.deployerAddress,
+  instance: rewardDeployInst.instance,
+  instanceAuthority: rewardDeployInst.instanceAuthority,
+  installation: rewardPrep.installation,
+  expectedSpender: rewardSpender,
+  operator: receiptReviewer,
+  amount: 100_000,
+  recipient: rewardInstanceUsdc,
+  requiresProposal: true,
+})
+await send(build(await snapshot(), { kind: 'create', action: { kind: 'ApproveWithdrawal', request: revokedRequest } }))
 state = await snapshot()
 await send(build(state, { kind: 'create', action: { kind: 'UninstallAutomation', installation: rewardPrep.installation.toBase58() } }))
 await send(build(await snapshot(), { kind: 'create', action: { kind: 'ClosePool' } }))
@@ -910,7 +923,7 @@ for (const p of state.proposals.filter(p => p.state === 'Open' || p.state === 'Q
   await send(build(state, { kind: 'vote', proposal: p, approve: true }))
   const after = await snapshot()
   const updated = after.proposals.find(i => i.address === p.address)
-  if (p.action.kind === 'ClosePool') {
+  if (p.action.kind === 'ClosePool' || p.action.kind === 'ApproveWithdrawal') {
     await comfi.methods.testFinalizeProposal().accounts({ pool, proposal: new PublicKey(p.address) }).rpc()
   } else {
     await send(build(after, { kind: 'finalize', proposal: updated }))
@@ -956,6 +969,20 @@ const staleReq = await requestPoolUsdc({
   recipient: bookingInstanceUsdc,
 })
 await assert.rejects(send(await spendTx(staleReq)), /AccountNotInitialized/)
+
+const revokedApproval = state.proposals.find(p => p.action.kind === 'ApproveWithdrawal' && p.action.request === revokedRequest)
+const rewardBefore = await usdcBalance(rewardInstanceUsdc)
+await topUpCreator(10_000_000)
+await rollCycle()
+assert.equal(await usdcBalance(rewardInstanceUsdc), rewardBefore)
+const [outcome] = PublicKey.findProgramAddressSync(
+  [Buffer.from('withdrawal-outcome'), new PublicKey(revokedApproval.address).toBuffer()], comfiKey,
+)
+const failure = await comfi.account.withdrawalOutcome.fetch(outcome)
+assert.deepEqual(failure.reason, { automationUnauthorized: {} })
+const retry = await comfi.account.proposal.fetch(failure.successor)
+assert.equal(retry.action.approveWithdrawal.request.toBase58(), revokedRequest)
+assert.equal(retry.yesVotes + retry.noVotes, 0)
 
 // Execute ClosePool and verify pool closes cleanly with zero automation SOL vault
 const closeProp = (await snapshot()).proposals.find(p => p.action.kind === 'ClosePool' && p.state === 'Executable')
