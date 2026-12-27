@@ -2837,6 +2837,17 @@ pub fn execute_configuration_modification(
 }
 
 
+/// Round each expense separately. Member synchronization carries the unclaimed
+/// fraction of the resulting index until a whole atomic unit accrues.
+pub(crate) fn expense_benefit_index(index: u128, amount: u64, beneficiaries: u32) -> Result<u128> {
+    if amount == 0 {
+        return Ok(index);
+    }
+    require!(beneficiaries > 0, ComfiError::MemberNotFunded);
+    let delta = u128::from(amount) * BENEFIT_SCALE / u128::from(beneficiaries);
+    index.checked_add(delta).ok_or_else(|| error!(ComfiError::MathOverflow))
+}
+
 pub(crate) fn record_spend_benefit(
     pool: &mut Pool,
     requester: Option<&mut Member>,
@@ -2846,16 +2857,11 @@ pub(crate) fn record_spend_benefit(
     require!(pool.funded_member_count > 0, ComfiError::MemberNotFunded);
     let exempt_requester = requester.is_some() && !requires_proposal;
     let beneficiaries = pool.funded_member_count - u32::from(exempt_requester);
-    let benefit_delta = if beneficiaries == 0 {
-        0
-    } else {
-        u128::from(amount) * BENEFIT_SCALE / u128::from(beneficiaries)
-    };
-
-    pool.cumulative_benefit_per_member = pool
-        .cumulative_benefit_per_member
-        .checked_add(benefit_delta)
-        .ok_or(ComfiError::MathOverflow)?;
+    let previous_index = pool.cumulative_benefit_per_member;
+    // A sole funded requester spending under a cap has no other beneficiaries.
+    if beneficiaries > 0 {
+        pool.cumulative_benefit_per_member = expense_benefit_index(previous_index, amount, beneficiaries)?;
+    }
     // Automations have no benefit index or membership. Their spending is
     // shared by all funded members, including the member executing it.
     if let Some(requester) = requester {
@@ -2863,7 +2869,7 @@ pub(crate) fn record_spend_benefit(
             // Skip only this spend's share, preserving any unsettled benefit from other spends.
             requester.last_benefit_index = requester
                 .last_benefit_index
-                .checked_add(benefit_delta)
+                .checked_add(pool.cumulative_benefit_per_member - previous_index)
                 .ok_or(ComfiError::MathOverflow)?;
         }
         requester.sync_benefit(pool)?;
@@ -10903,85 +10909,146 @@ mod tests {
 
     #[test]
     fn approved_expenses_share_the_ending_basis_across_member_batches() -> Result<()> {
-        for split in [false, true] {
-            let [pool_key, payer, departing, incoming] = std::array::from_fn(|_| Pubkey::new_unique());
-            let mut pool = create_test_pool();
-            pool.current_cycle = 7;
-            pool.head_member = Some(payer);
-            pool.member_count = 3;
-            pool.funded_member_count = 2;
-            pool.voting_member_count = 1;
-            pool.member_obligation_amount = 50;
-            pool.total_conferred_capital = 100;
-            pool.total_non_conferred_capital = 100;
-
-            let mut requester_data = create_test_member_data(
-                pool_key, payer, Some(departing), MemberStatus::Active, 50, true,
-            );
-            let mut leaving_data = create_test_member_data(
-                pool_key, departing, Some(incoming), MemberStatus::Leaving, 0, true,
-            );
-            let mut incoming_data = create_test_member_data(
-                pool_key, incoming, None, MemberStatus::Active, 50, false,
-            );
-            let mut requester = Member::try_deserialize(&mut &requester_data[..])?;
-            let mut leaving = Member::try_deserialize(&mut &leaving_data[..])?;
-            for member in [&mut requester, &mut leaving] {
-                member.funded_cycle = pool.current_cycle;
-                member.surplus_cycle = pool.current_cycle;
-                member.deposited_total += 50;
-                member.total_contributions += 50;
+        // After 5 + 3, 93 misses the budget by one. With 5 + 2, the
+        // requester's fractional carry combines with the odd rebate.
+        for (automation, cap, expected_rebate, share) in [(3, 93, 0, 4), (2, 3, 3, 5)] {
+            for split in [false, true] {
+                check_ending_expenses(split, automation, cap, expected_rebate, share)?;
             }
-            leaving.is_matured_voter = false;
-
-            // The requester's half unit must survive synchronization until the
-            // automation payment adds another half, even across a batch boundary.
-            record_spend_benefit(&mut pool, Some(&mut requester), 5, true)?;
-            assert_eq!(requester.cumulative_benefit_received, 2);
-            assert_eq!(requester.total_withdrawn, 5);
-            assert_eq!(pool.cumulative_benefit_per_member - requester.last_benefit_index, BENEFIT_SCALE / 2);
-            record_spend_benefit(&mut pool, None, 3, true)?;
-            assert_eq!(pool.cumulative_benefit_per_member, 4 * BENEFIT_SCALE);
-            assert_eq!(pool.total_conferred_capital, 92);
-            requester.try_serialize(&mut &mut requester_data[..])?;
-            leaving.try_serialize(&mut &mut leaving_data[..])?;
-
-            let (mut a, mut b, mut c) = (0, 0, 0);
-            let owner = crate::ID;
-            let accounts = [
-                AccountInfo::new(&payer, false, true, &mut a, &mut requester_data, &owner, false),
-                AccountInfo::new(&departing, false, true, &mut b, &mut leaving_data, &owner, false),
-                AccountInfo::new(&incoming, false, true, &mut c, &mut incoming_data, &owner, false),
-            ];
-            let mut snapshot = CycleElectorate { electorate: None };
-            let mut progress = RolloverProgress {
-                active: true, ending_cycle: 7, funded_members: 2, governance_voters: 1,
-                ..Default::default()
-            };
-            pool_handlers::start_cycle_rollover(&mut pool, &mut snapshot, &progress, 1, 1000)?;
-            if split {
-                assert_eq!(pool_handlers::finish_cycle_rollover(
-                    pool_key, &mut pool, &mut progress, &accounts[..1],
-                )?, 0);
-                assert_eq!(pool.rollover_cursor, Some(departing));
-                assert_eq!(pool.funded_member_count, 1);
-                assert_eq!(progress.funded_members, 2);
-            }
-            // On resume the requester is the retained predecessor.
-            let claims = pool_handlers::finish_cycle_rollover(
-                pool_key, &mut pool, &mut progress, &accounts,
-            )?;
-            assert_eq!(claims, 46);
-            let requester = Member::try_deserialize(&mut &requester_data[..])?;
-            let leaving = Member::try_deserialize(&mut &leaving_data[..])?;
-            let incoming = Member::try_deserialize(&mut &incoming_data[..])?;
-            assert_eq!(requester.cumulative_benefit_received, 4);
-            assert_eq!(leaving.cumulative_benefit_received, 4);
-            assert_eq!(leaving.status, MemberStatus::Exited);
-            assert_eq!(incoming.funded_cycle, 8);
-            assert_eq!(incoming.cumulative_benefit_received, 0);
-            assert_eq!(incoming.last_benefit_index, 4 * BENEFIT_SCALE);
         }
+        Ok(())
+    }
+
+    fn check_ending_expenses(
+        split: bool, automation: u64, cap: u64, expected_rebate: u64, share: u64,
+    ) -> Result<()> {
+        let [pool_key, payer, departing, incoming] = std::array::from_fn(|_| Pubkey::new_unique());
+        let mut pool = create_test_pool();
+        pool.current_cycle = 7;
+        pool.head_member = Some(payer);
+        pool.member_count = 3;
+        pool.funded_member_count = 2;
+        pool.voting_member_count = 1;
+        pool.member_obligation_amount = 50;
+        pool.total_conferred_capital = 100;
+        pool.total_non_conferred_capital = 100;
+
+        let mut requester_data = create_test_member_data(
+            pool_key, payer, Some(departing), MemberStatus::Active, 50, true,
+        );
+        let mut leaving_data = create_test_member_data(
+            pool_key, departing, Some(incoming), MemberStatus::Leaving, 0, true,
+        );
+        let mut incoming_data = create_test_member_data(
+            pool_key, incoming, None, MemberStatus::Active, 50, false,
+        );
+        let mut requester = Member::try_deserialize(&mut &requester_data[..])?;
+        let mut leaving = Member::try_deserialize(&mut &leaving_data[..])?;
+        for member in [&mut requester, &mut leaving] {
+            member.funded_cycle = pool.current_cycle;
+            member.surplus_cycle = pool.current_cycle;
+            member.deposited_total += 50;
+            member.total_contributions += 50;
+        }
+        leaving.is_matured_voter = false;
+
+        record_spend_benefit(&mut pool, Some(&mut requester), 5, true)?;
+        assert_eq!(requester.cumulative_benefit_received, 2);
+        assert_eq!(requester.total_withdrawn, 5);
+        assert_eq!(pool.cumulative_benefit_per_member - requester.last_benefit_index, BENEFIT_SCALE / 2);
+        record_spend_benefit(&mut pool, None, automation, true)?;
+        assert_eq!(pool.cumulative_benefit_per_member, u128::from(5 + automation) * BENEFIT_SCALE / 2);
+        assert_eq!(pool.total_conferred_capital, 95 - automation);
+        requester.try_serialize(&mut &mut requester_data[..])?;
+        leaving.try_serialize(&mut &mut leaving_data[..])?;
+
+        let (mut a, mut b, mut c) = (0, 0, 0);
+        let owner = crate::ID;
+        let accounts = [
+            AccountInfo::new(&payer, false, true, &mut a, &mut requester_data, &owner, false),
+            AccountInfo::new(&departing, false, true, &mut b, &mut leaving_data, &owner, false),
+            AccountInfo::new(&incoming, false, true, &mut c, &mut incoming_data, &owner, false),
+        ];
+        let mut snapshot = CycleElectorate { electorate: None };
+        let mut progress = RolloverProgress {
+            active: true, ending_cycle: 7, funded_members: 2, governance_voters: 1,
+            phase: crate::RolloverPhase::Members, withdrawals_funded: Some(true),
+            spendable: 100, withdrawal_reserve: 5 + automation, pending_operations: 2,
+            rebate_rate: 16, rebate_cap: cap,
+            ..Default::default()
+        };
+        // Simulate a reserved plan on the fixture only. No live payout yet.
+        let (rebate, index) = progress.preview_rebate_benefit(&pool, 6)?;
+        assert_eq!(rebate, expected_rebate);
+        assert_eq!(index, u128::from(share) * BENEFIT_SCALE);
+        pool.cumulative_benefit_per_member = index;
+        pool.total_conferred_capital -= rebate;
+        pool_handlers::start_cycle_rollover(&mut pool, &mut snapshot, &progress, 1, 1000)?;
+        if split {
+            assert_eq!(pool_handlers::finish_cycle_rollover(
+                pool_key, &mut pool, &mut progress, &accounts[..1],
+            )?, 0);
+            assert_eq!(pool.rollover_cursor, Some(departing));
+            assert_eq!(pool.funded_member_count, 1);
+            assert_eq!(progress.funded_members, 2);
+            assert_eq!(progress.preview_rebate_benefit(&pool, 6).unwrap_err(),
+                ComfiError::InvalidRolloverProgress.into());
+        }
+        // On resume the requester is the retained predecessor.
+        let claims = pool_handlers::finish_cycle_rollover(
+            pool_key, &mut pool, &mut progress, &accounts,
+        )?;
+        assert_eq!(claims, u128::from(50 - share));
+        let requester = Member::try_deserialize(&mut &requester_data[..])?;
+        let leaving = Member::try_deserialize(&mut &leaving_data[..])?;
+        let incoming = Member::try_deserialize(&mut &incoming_data[..])?;
+        assert_eq!(requester.cumulative_benefit_received, share);
+        assert_eq!(leaving.cumulative_benefit_received, share);
+        assert_eq!(leaving.status, MemberStatus::Exited);
+        assert_eq!(incoming.funded_cycle, 8);
+        assert_eq!(incoming.cumulative_benefit_received, 0);
+        assert_eq!(incoming.last_benefit_index, index);
+        assert_eq!(progress.last_completed_operations, 6);
+        assert_eq!(progress.last_rebate_paid, 0);
+
+        let weights = claims + u128::from(requester.positive_conferred_claim())
+            + u128::from(incoming.positive_conferred_claim());
+        let vault = 200 - 5 - automation - expected_rebate;
+        assert_eq!(pool.total_conferred_capital, vault);
+        assert_eq!(weights, u128::from(vault));
+        for (member, refund) in [(&leaving, 50 - share), (&requester, 100 - share), (&incoming, 50)] {
+            assert_eq!(closure_conferred_refund(
+                &pool, member.positive_conferred_claim(), weights, vault, vault, 0,
+            ), refund);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rebate_preview_checks_the_ending_basis_and_index() -> Result<()> {
+        let mut pool = create_test_pool();
+        pool.funded_member_count = 0;
+        pool.cumulative_benefit_per_member = 42;
+        pool.total_conferred_capital = 100;
+        pool.rebate_rate = 1;
+        pool.rebate_cap = 10;
+        let mut progress = RolloverProgress::default();
+        progress.begin_or_resume(Pubkey::new_unique(), &pool, 100, 1000)?;
+        assert_eq!(progress.preview_rebate_benefit(&pool, 3)?, (0, 42));
+        progress.spendable = 100;
+        assert_eq!(progress.preview_rebate_benefit(&pool, 3).unwrap_err(),
+            ComfiError::MemberNotFunded.into());
+        pool.funded_member_count = 3;
+        assert_eq!(progress.preview_rebate_benefit(&pool, 3).unwrap_err(),
+            ComfiError::InvalidRolloverProgress.into());
+        progress.funded_members = 3;
+        assert_eq!(progress.preview_rebate_benefit(&pool, 1)?, (1, 42 + BENEFIT_SCALE / 3));
+        pool.cumulative_benefit_per_member = u128::MAX;
+        assert_eq!(progress.preview_rebate_benefit(&pool, 1).unwrap_err(),
+            ComfiError::MathOverflow.into());
+        progress.phase = crate::RolloverPhase::Payments;
+        assert_eq!(progress.preview_rebate_benefit(&pool, 1).unwrap_err(),
+            ComfiError::IncompleteWithdrawalScan.into());
         Ok(())
     }
 

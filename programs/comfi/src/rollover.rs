@@ -97,6 +97,27 @@ impl RolloverProgress {
         Ok(if gross <= remaining { gross } else { 0 })
     }
 
+    /// Preview (rebate, post-expense benefit index) before the first member
+    /// update. This neither reserves funds nor authorizes a transfer.
+    pub fn preview_rebate_benefit(&self, pool: &Pool, operations: u64) -> Result<(u64, u128)> {
+        self.require_member_phase()?;
+        require!(
+            pool.current_cycle == self.ending_cycle
+                && pool.rollover_cursor.is_none()
+                && pool.funded_member_count == self.funded_members
+                && pool.withdrawal_reserve == 0
+                && self.next_payment.is_none(),
+            ComfiError::InvalidRolloverProgress
+        );
+        let rebate = self.fundable_rebate(operations)?;
+        let index = crate::pool::pool_handlers::expense_benefit_index(
+            pool.cumulative_benefit_per_member,
+            rebate,
+            self.funded_members,
+        )?;
+        Ok((rebate, index))
+    }
+
     fn bind(&mut self, pool: Pubkey) -> Result<()> {
         if self.pool == Pubkey::default() {
             self.pool = pool;
