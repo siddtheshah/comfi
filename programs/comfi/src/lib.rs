@@ -5,6 +5,8 @@ pub mod deployer;
 pub mod enrollment;
 pub mod pool;
 pub mod rollover;
+mod settlement;
+pub mod governance;
 pub use rollover::*;
 
 pub use automation::{

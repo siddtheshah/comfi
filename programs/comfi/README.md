@@ -1,16 +1,13 @@
 # ComFi Anchor program
 
-This is the on-chain enforcement layer for one ComFi pooled-USDC product. It
-is deliberately a small, auditable starting point: pool funds sit only in a
-PDA-owned native-USDC vault, and every outgoing transfer passes through a typed
-withdrawal request authorized by a per-cycle cap or a specific approval.
+ComFi holds pooled USDC in a PDA-owned token account. Spending requires a current allowance or a one-time approval. Separate instructions govern enrollment, member refunds and the completing cranker's optional rebate.
 
 ## Prerequisites
 
 - Rust stable and `cargo`
 - Solana CLI (use Devnet/localnet during development)
 - Anchor CLI compatible with Anchor `1.1.2`
-- Node.js is needed only if a workspace-level TypeScript test suite is added
+- Node.js 22 or later for workspace tests, the shared planner and localnet scenarios
 
 The repository already provides the root `Anchor.toml`, a matching program
 keypair, and localnet configuration. Build from the repository root:
@@ -80,7 +77,10 @@ Call `scan_rollover_withdrawals` with the current cycle, page and confirmed
 cursor while the active phase is `Proposals`. Supply
 writable proposals in ID order. Include the installation after each open
 or queued governed action and the request after each open, queued or
-executable withdrawal. When the compacted output page precedes the input
+executable withdrawal. For an open or queued vote whose deadline cycle has
+passed, include the deadline electorate after any installation and before
+any request. This lets an unlocked pool revisit votes missed during a lock.
+When the compacted output page precedes the input
 page, supply that writable output page before the proposals. Stop at either
 page boundary. Only the first `unresolved_count` entries remain live after
 the scan. Pages are reused.
@@ -121,12 +121,43 @@ reduces the live reserve and commits both statuses together. A verified
 invalid recipient or ineligible requester yields `PaymentFailed` without
 a transfer or benefit. Missing or substituted accounts and transaction errors
 leave the same payment for retry. Pool locks defer approvals. The next scan
-drops terminal entries. In `Members`, supply only the next linked members
-and the retained predecessor on resume. Any cranker can resume either phase.
+drops terminal entries.
 
-Fresh votes for failed payments and rebate payouts remain
-[open work](../../TASKLIST.md). Regenerate the IDL and use fresh pools
-with the updated progress and request layouts.
+### Actions, claims and completion
+
+Use [the settlement planner](../../apps/shared/rollover-settlement.ts) and the
+[governance effective dates](adrs/0010-governance.md) when constructing batches.
+Keep the same program and pool across all batches. Refresh confirmed progress
+after a submission, including when a signature times out.
+
+- **Actions** revisits retained IDs in ascending order after payments. Supply
+  the inventory page, writable proposal and action-specific accounts. Each vote
+  resolved and each approved action successfully executed earns one unit.
+  An already executed proposal earns nothing. Provider jobs remain independent.
+- **Planning** follows the linked roster and projects quorum, departures and
+  closure. The program counts the cycle, remaining member updates and required
+  closure entries once. It caps the widened product of rate and total units,
+  then reserves the full amount or zero. A member funded in the ending cycle
+  shares the benefit of each successful payment and funded rebate equally,
+  even when departing. Incoming members first funded next cycle are excluded.
+- **Members** updates the linked list. Include the previous retained member on
+  resume. **Terminal** retires any unpaid delayed approvals on closure. During
+  **Outcomes**, `record_withdrawal_failure` writes the PDA derived from
+  `["withdrawal-outcome", approval]`. Continuing pools link to a new vote on
+  the same terms with zero votes in the new cycle. Failure handling earns no
+  execution units.
+- **Closure** tallies linked entries in bounded batches using the vault net of
+  any reserved rebate. Claims remain unavailable during rollover. A separate
+  close must wait for the boundary and outstanding approvals. Between cycles,
+  a standalone close preserves the last payout record and earns no rebate.
+- **Completion** checks the committed count and exhausted cursors. For a funded
+  payout supply a writable USDC account owned by the completing cranker and
+  the SPL Token program. Invalid accounts abort the batch. Another wallet
+  can resume. Zero payouts complete without a deferred claim. Read
+  `last_completed_cycle`, `last_completed_operations` and `last_rebate_paid`
+  together. SOL costs and rent are paid by each submitting wallet.
+
+Use fresh development pools and regenerate the IDL for this layout.
 
 Run `node scripts/test-closure-claims.mjs "$COMFI_LOCALNET_RPC" funding`
 with `COMFI_LOCALNET_STATE_DIR` set to an isolated testing deployment to
@@ -162,6 +193,8 @@ reconciliation of member balances before the missing principal can be assigned.
 
 Key architectural decisions, economic mechanisms, and security invariants are recorded under [`adrs/`](adrs/README.md):
 - [ADR 0001: Fair Closure Algorithm](adrs/0001-fair-closure-algorithm.md) — Multi-cycle liquidation waterfall, $O(1)$ cumulative spend-benefit streaming accumulator, and anti-cartel settlement.
+
+- [ADR 0010](adrs/0010-pool-rebate-eligibility.md) covers settlement order, eligibility and operation counts.
 
 ## Security Vulnerability & Audit Tracker
 
@@ -220,7 +253,7 @@ requester. Closure divides the junior balance among positive claimants as descri
 - **Impact**: `spend` unconditionally requires `ctx.accounts.spender_cycle` where `next_spent <= cycle.cap`. A one-off withdrawal passed and approved by governance fails with `SpendLimitExceeded` or uninitialized account error if the member does not have an active spender limit for that cycle.
 - **Remediation**:
   1. Made `spender_cycle` an `Option<Box<Account<'info, SpenderCycle>>>` in `Spend<'info>`.
-  2. When `requires_proposal == true` (governance approved), spender limit cap validation is bypassed, allowing one-off approved withdrawals to execute without deadlocking on a SpenderCycle account.
+  2. One-time approvals now settle exclusively in `roll_cycle` without a `SpenderCycle`. Standalone spending always requires a cap.
 
 #### [x] VULN-06: Inline Spender Cycle PDA Derivation Mismatch (HIGH)
 - **Location**: [`src/pool.rs`](src/pool.rs)

@@ -669,6 +669,7 @@ pub struct TestPoolOnly<'info> {
 #[cfg(any(test, feature = "testing"))]
 #[derive(Accounts)]
 pub struct TestFinalizeProposal<'info> {
+    #[account(mut)]
     pub pool: Account<'info, Pool>,
     #[account(mut, has_one = pool)]
     pub proposal: Account<'info, Proposal>,
@@ -773,6 +774,8 @@ pub struct Pool {
     pub pending_rebate_cap: u64,
     pub scanning_withdrawals: bool,
     pub withdrawal_reserve: u64,
+    /// Executable withdrawals, including approvals blocked by locks or delays.
+    pub pending_approvals: u64,
 }
 
 #[event]
@@ -881,7 +884,7 @@ impl Pool {
             .ok_or_else(|| error!(ComfiError::MathOverflow))
     }
 
-    pub const BASE_SPACE: usize = 8 + 592;
+    pub const BASE_SPACE: usize = 8 + 600;
     pub const SPACE: usize = Self::BASE_SPACE + ClosureClaims::SPACE;
 
     pub fn space(_member_cap: u32) -> usize {
@@ -1029,7 +1032,7 @@ impl Pool {
         self.closing_conferred_pool_capital = self.total_conferred_capital;
     }
 
-    fn snapshot_closure_vault(&mut self, vault_balance: u64) {
+    pub(crate) fn snapshot_closure_vault(&mut self, vault_balance: u64) {
         if !self.has_snapshotted_closure {
             if self.closing_non_conferred_basis == 0 && self.closing_conferred_pool_capital == 0 {
                 self.closing_non_conferred_basis = self.total_non_conferred_capital;
@@ -1300,7 +1303,7 @@ impl Member {
         }
     }
 
-    fn restore_legacy_creator_surplus(&mut self, pool: &Pool, member_key: Pubkey) {
+    pub(crate) fn restore_legacy_creator_surplus(&mut self, pool: &Pool, member_key: Pubkey) {
         // Older pools could record the founder's partial initial deposit only
         // at pool level. Attribute that reserve when the registry proves the
         // creator is the sole member with an outstanding, unescrowed balance.
@@ -1460,11 +1463,14 @@ pub struct Proposal {
     pub execution_mode: ExecutionMode,
     pub vote_threshold: u32,
     pub target_is_voter: bool,
+    /// For an automation limit, the installation behind the spender PDA.
+    /// For uninstall, the successful install proposal that created this generation.
+    pub action_binding: Option<Pubkey>,
 }
 
 impl Proposal {
     pub(crate) const SEED: &'static [u8] = b"proposal";
-    pub const SPACE: usize = 8 + 32 + 8 + 32 + 65 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 1 + 4 + 1;
+    pub const SPACE: usize = 8 + 32 + 8 + 32 + 65 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 1 + 4 + 1 + 33;
 
     pub(crate) fn verify_address(&self, key: &Pubkey) -> Result<()> {
         let (expected, bump) = Pubkey::find_program_address(
@@ -1716,7 +1722,14 @@ pub(crate) fn validate_invitation(
     inviter: &Member,
 ) -> Result<Pubkey> {
     assert_executable(proposal, pool)?;
+    validate_inviter(pool, proposal, inviter)
+}
 
+pub(crate) fn validate_inviter(
+    pool: &Account<Pool>,
+    proposal: &Proposal,
+    inviter: &Member,
+) -> Result<Pubkey> {
     let (candidate_wallet, vouched_by) = match proposal.action {
         ProposalAction::AdmitMember {
             candidate_wallet,
@@ -2062,11 +2075,13 @@ pub(super) fn process_cycle_members<'info>(
         let was_funded_in_ending_cycle = member.is_funded && member.funded_cycle == ending_cycle;
         member.sync_benefit_settle(pool, was_funded_in_ending_cycle)?;
 
-        if member.status == MemberStatus::Leaving {
-            exited_claims = exited_claims
-                .checked_add(u128::from(member.positive_conferred_claim()))
-                .ok_or(ComfiError::MathOverflow)?;
-            member.status = MemberStatus::Exited;
+        if matches!(member.status, MemberStatus::Leaving | MemberStatus::Evicted) {
+            if member.status == MemberStatus::Leaving {
+                exited_claims = exited_claims
+                    .checked_add(u128::from(member.positive_conferred_claim()))
+                    .ok_or(ComfiError::MathOverflow)?;
+                member.status = MemberStatus::Exited;
+            }
             member.is_funded = false;
             member.funded_cycle_streak = 0;
             member.is_matured_voter = false;
@@ -2192,16 +2207,38 @@ fn roll_batch<'info>(ctx: Context<'info, RollCycle<'info>>, atomic_advance: Opti
     let pool_info = ctx.accounts.pool.to_account_info();
     let pool_key = ctx.accounts.pool.key();
     let pool = &mut ctx.accounts.pool;
-    require!(!pool.is_closing, ComfiError::PoolIsClosing);
+    use crate::RolloverPhase;
     let now = Clock::get()?.unix_timestamp;
     let progress = &mut ctx.accounts.progress;
+    if matches!(progress.phase, RolloverPhase::Terminal | RolloverPhase::Closure | RolloverPhase::Completion) {
+        require!(atomic_advance.is_none(), ComfiError::IncompleteWithdrawalScan);
+        return RolloverProgress::finish_batch(ctx);
+    }
+    require!(!pool.is_closing, ComfiError::PoolIsClosing);
+    if !progress.active {
+        require!(pool.testing_enabled || now >= pool.next_cycle_start()?, ComfiError::CycleNotReady);
+    }
     progress.begin_or_resume(pool_key, pool, ctx.accounts.vault.amount, now)?;
     if progress.phase == crate::RolloverPhase::Payments {
         require!(atomic_advance.is_none(), ComfiError::IncompleteWithdrawalScan);
         return progress.pay_next(pool, &ctx.accounts.vault, ctx.remaining_accounts);
     }
+    if progress.phase == RolloverPhase::Actions {
+        require!(atomic_advance.is_none(), ComfiError::IncompleteWithdrawalScan);
+        return progress.action(pool, &ctx.accounts.cranker, &ctx.accounts.system_program, ctx.remaining_accounts);
+    }
+    // Even with a zero rate, freeze the exact count before fixing claim weights.
+    if progress.phase == RolloverPhase::Planning || (progress.phase == RolloverPhase::Members
+        && progress.planned_operations.is_none()) {
+        require!(atomic_advance.is_none(), ComfiError::IncompleteWithdrawalScan);
+        return progress.plan_batch(pool, ctx.remaining_accounts);
+    }
     progress.require_member_phase()?;
-    require!(progress.next_failure.is_none() || atomic_advance.unwrap_or(1) == 1, ComfiError::IncompleteWithdrawalScan);
+    require!(
+        atomic_advance.unwrap_or(1) == 1 || (progress.next_failure.is_none()
+            && !progress.planned_close && progress.reserved_rebate == 0 && progress.pending_operations == 0),
+        ComfiError::IncompleteWithdrawalScan
+    );
     require!(pool.withdrawal_reserve == 0, ComfiError::IncompleteWithdrawalScan);
     pool.scanning_withdrawals = false;
     if pool.rollover_cursor.is_none() {
@@ -2218,6 +2255,11 @@ fn roll_batch<'info>(ctx: Context<'info, RollCycle<'info>>, atomic_advance: Opti
         require!(pool.rollover_cursor.is_none(), ComfiError::IncompleteMemberList);
     }
     ClosureClaims::add_exited(&pool_info, exited_claims)?;
+    if pool.is_closing {
+        let net = ctx.accounts.vault.amount.checked_sub(progress.reserved_rebate)
+            .ok_or(ComfiError::WithdrawalReserveProtected)?;
+        pool.snapshot_closure_vault(net);
+    }
     Ok(())
 }
 
@@ -2266,12 +2308,15 @@ pub(super) fn finish_cycle_rollover<'info>(
         ComfiError::IncompleteMemberList
     );
     if pool.rollover_cursor.is_none() {
-        pool.evaluate_lock_and_auto_close(pool_key);
+        if progress.voted_close {
+            pool.enter_closure();
+        } else {
+            pool.evaluate_lock_and_auto_close(pool_key);
+        }
     }
     progress.finish_member_batch(pool, members)?;
-    if progress.phase == crate::RolloverPhase::Outcomes {
-        pool.scanning_withdrawals = true;
-    }
+    // Keep all other instructions out while staged claims await settlement.
+    pool.scanning_withdrawals = progress.active && pool.rollover_cursor.is_none();
     Ok(exited_claims)
 }
 
@@ -2332,6 +2377,10 @@ pub fn test_finalize_proposal(ctx: Context<TestFinalizeProposal>) -> Result<()> 
             .saturating_add(ctx.accounts.pool.proposal_execution_delay_cycles);
     } else {
         proposal.state = ProposalState::Rejected;
+    }
+    if passed && matches!(proposal.action, ProposalAction::ApproveWithdrawal { .. }) {
+        ctx.accounts.pool.pending_approvals = ctx.accounts.pool.pending_approvals
+            .checked_add(1).ok_or(ComfiError::MathOverflow)?;
     }
     Ok(())
 }
@@ -2526,6 +2575,9 @@ pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> 
     proposal.execution_mode = effective_execution_mode;
     proposal.vote_threshold = effective_vote_threshold;
     proposal.target_is_voter = target_is_voter;
+    proposal.action_binding = crate::governance::bind_action(
+        pool.key(), action, ctx.remaining_accounts,
+    )?;
     pool.next_proposal_id = pool
         .next_proposal_id
         .checked_add(1)
@@ -2615,6 +2667,14 @@ pub(super) fn finalization_electorate(
         return Ok(Some(pool.voting_electorate()));
     }
 
+    deadline_electorate(pool_key, proposal, remaining_accounts)
+}
+
+pub(crate) fn deadline_electorate(
+    pool_key: Pubkey,
+    proposal: &Proposal,
+    remaining_accounts: &[AccountInfo],
+) -> Result<Option<VotingElectorate>> {
     let (expected, _) = Pubkey::find_program_address(
         &[CycleElectorate::SEED, pool_key.as_ref(), &proposal.deadline_cycle.to_le_bytes()],
         &crate::ID,
@@ -2636,6 +2696,7 @@ pub(super) fn finalization_electorate(
 pub fn finalize_proposal(ctx: Context<FinalizeProposal>) -> Result<()> {
     let clock = Clock::get()?;
     let pool = &ctx.accounts.pool;
+    pool.ensure_not_closing()?;
     pool.ensure_cycle_current()?;
     let proposal = &mut ctx.accounts.proposal;
     if pool.is_locked {
@@ -2682,6 +2743,10 @@ pub fn finalize_proposal(ctx: Context<FinalizeProposal>) -> Result<()> {
     } else {
         proposal.state = ProposalState::Rejected;
     }
+    if passed && matches!(proposal.action, ProposalAction::ApproveWithdrawal { .. }) {
+        ctx.accounts.pool.pending_approvals = ctx.accounts.pool.pending_approvals
+            .checked_add(1).ok_or(ComfiError::MathOverflow)?;
+    }
     Ok(())
 }
 
@@ -2706,7 +2771,7 @@ pub(super) fn execute_close_proposal(
         ProposalAction::ClosePool => {}
         _ => return err!(ComfiError::WrongProposalAction),
     }
-    require!(pool.withdrawal_reserve == 0, ComfiError::WithdrawalReserveProtected);
+    require!(pool.withdrawal_reserve == 0 && pool.pending_approvals == 0, ComfiError::WithdrawalReserveProtected);
     pool.enter_closure();
     if let Some(balance) = vault_balance {
         pool.snapshot_closure_vault(balance);
@@ -2717,6 +2782,8 @@ pub(super) fn execute_close_proposal(
 
 pub fn execute_spender_limit(ctx: Context<ExecuteSpenderLimit>) -> Result<()> {
     let member = &mut ctx.accounts.spender_member;
+    require!(ctx.accounts.proposal.action_binding.is_none(), ComfiError::ProposalTargetMismatch);
+    member.ensure_active()?;
     grant_spender_limit(
         &ctx.accounts.pool,
         &mut ctx.accounts.proposal,
@@ -2732,6 +2799,10 @@ pub fn execute_spender_limit(ctx: Context<ExecuteSpenderLimit>) -> Result<()> {
 
 pub fn execute_automation_spender_limit(ctx: Context<ExecuteAutomationSpenderLimit>) -> Result<()> {
     let installation = &ctx.accounts.installation;
+    require!(
+        ctx.accounts.proposal.action_binding == Some(installation.key()),
+        ComfiError::ProposalTargetMismatch
+    );
     installation.verify_active_provider(
         &ctx.accounts.implementation_program,
         ctx.accounts.implementation_program_data.as_deref(),
@@ -2754,15 +2825,26 @@ fn grant_spender_limit(
 ) -> Result<()> {
     pool.ensure_spending_open()?;
     assert_executable(proposal, pool)?;
+    apply_spender_limit(pool.key(), pool.current_cycle, proposal, spender, cycle, bump)
+}
+
+pub(crate) fn apply_spender_limit(
+    pool_key: Pubkey,
+    effective_cycle: u64,
+    proposal: &mut Proposal,
+    spender: Pubkey,
+    cycle: &mut SpenderCycle,
+    bump: u8,
+) -> Result<()> {
     let (target, cap) = match proposal.action {
         ProposalAction::SetSpenderLimit { member, cap } => (member, cap),
         _ => return err!(ComfiError::WrongProposalAction),
     };
     require_keys_eq!(target, spender, ComfiError::ProposalTargetMismatch);
     // init_if_needed preserves spent when governance changes an existing cap.
-    cycle.pool = pool.key();
+    cycle.pool = pool_key;
     cycle.member = spender;
-    cycle.cycle = pool.current_cycle;
+    cycle.cycle = effective_cycle;
     cycle.cap = cap;
     cycle.bump = bump;
     proposal.state = ProposalState::Executed;
@@ -2778,6 +2860,10 @@ pub fn execute_configuration_modification(
     pool.ensure_cycle_current()?;
     let proposal = &mut ctx.accounts.proposal;
     assert_executable(proposal, pool)?;
+    stage_configuration(pool, proposal)
+}
+
+pub(crate) fn stage_configuration(pool: &mut Pool, proposal: &mut Proposal) -> Result<()> {
     let (
         vote_threshold,
         cycle_duration_seconds,
@@ -3027,22 +3113,29 @@ pub fn tally_closure_claims(ctx: Context<TallyClosureClaims>) -> Result<()> {
     require!(!pool.scanning_withdrawals, ComfiError::CycleRollRequired);
     require!(pool.is_closing, ComfiError::PoolNotClosing);
     require!(pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
-    let (mut positive_claims, mut next_member, junior_balance) = match ClosureClaims::load(&pool_info)? {
+    tally_batch(pool, &pool_info, ctx.accounts.vault.amount, ctx.remaining_accounts)?;
+    Ok(())
+}
+
+pub(crate) fn tally_batch(
+    pool: &mut Pool, pool_info: &AccountInfo, vault_balance: u64, accounts: &[AccountInfo],
+) -> Result<Option<Pubkey>> {
+    let (mut positive_claims, mut next_member, junior_balance) = match ClosureClaims::load(pool_info)? {
         ClosureClaims::Pending { exited_claims } => {
-            pool.snapshot_closure_vault(ctx.accounts.vault.amount);
+            pool.snapshot_closure_vault(vault_balance);
             let junior_balance = pool.closing_vault_basis
                 .saturating_sub(pool.closing_non_conferred_basis)
                 .saturating_sub(pool.total_settled_capital)
-                .min(ctx.accounts.vault.amount.saturating_sub(pool.total_non_conferred_capital));
+                .min(vault_balance.saturating_sub(pool.total_non_conferred_capital));
             (exited_claims, pool.head_member, junior_balance)
         }
         ClosureClaims::Counting { positive_claims, next_member, junior_balance } => {
             (positive_claims, Some(next_member), junior_balance)
         }
-        ClosureClaims::Ready { .. } => return Ok(()),
+        ClosureClaims::Ready { .. } => return Ok(None),
     };
-    require!(next_member.is_none() || !ctx.remaining_accounts.is_empty(), ComfiError::IncompleteMemberList);
-    for account in ctx.remaining_accounts {
+    require!(next_member.is_none() || !accounts.is_empty(), ComfiError::IncompleteMemberList);
+    for account in accounts {
         require!(next_member == Some(*account.key), ComfiError::IncompleteMemberList);
         require_keys_eq!(*account.owner, crate::ID, ComfiError::Unauthorized);
         let mut member = Member::try_deserialize(&mut &account.try_borrow_data()?[..])?;
@@ -3064,7 +3157,8 @@ pub fn tally_closure_claims(ctx: Context<TallyClosureClaims>) -> Result<()> {
         Some(next_member) => ClosureClaims::Counting { positive_claims, next_member, junior_balance },
         None => ClosureClaims::Ready { positive_claims, junior_balance },
     };
-    tally.store(&pool_info)
+    tally.store(pool_info)?;
+    Ok(next_member)
 }
 
 pub(super) fn closure_conferred_refund(
@@ -3200,6 +3294,22 @@ pub fn leave_pool(ctx: Context<LeavePool>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn escrow_eviction(pool: &mut Pool, target: &mut Member, amount: u64) -> Result<()> {
+    target.claimable_surplus_escrow = target
+        .claimable_surplus_escrow
+        .checked_add(amount)
+        .ok_or(ComfiError::MathOverflow)?;
+    pool.total_escrowed_surplus = pool
+        .total_escrowed_surplus
+        .checked_add(amount)
+        .ok_or(ComfiError::MathOverflow)?;
+    target.surplus_amount = 0;
+    target.total_contributions = target
+        .total_contributions
+        .saturating_sub(amount);
+    Ok(())
+}
+
 pub fn execute_evict_member(ctx: Context<ExecuteEvictMember>) -> Result<()> {
     let pool = &mut ctx.accounts.pool;
     pool.ensure_not_closing()?;
@@ -3256,18 +3366,7 @@ pub fn execute_evict_member(ctx: Context<ExecuteEvictMember>) -> Result<()> {
                 .total_contributions
                 .saturating_sub(total_preservation_amount);
         } else {
-            target.claimable_surplus_escrow = target
-                .claimable_surplus_escrow
-                .checked_add(total_preservation_amount)
-                .ok_or(ComfiError::MathOverflow)?;
-            pool.total_escrowed_surplus = pool
-                .total_escrowed_surplus
-                .checked_add(total_preservation_amount)
-                .ok_or(ComfiError::MathOverflow)?;
-            target.surplus_amount = 0;
-            target.total_contributions = target
-                .total_contributions
-                .saturating_sub(total_preservation_amount);
+            escrow_eviction(pool, target, total_preservation_amount)?;
             escrowed = true;
         }
     }
@@ -3323,28 +3422,43 @@ pub fn execute_admit_member(ctx: Context<ExecuteAdmitMember>) -> Result<()> {
     pool.ensure_cycle_current()?;
     let proposal = &mut ctx.accounts.proposal;
     let candidate_wallet = validate_invitation(pool, proposal, &ctx.accounts.inviter_member)?;
+    admit_candidate(
+        pool, proposal, &mut ctx.accounts.inviter_member,
+        ctx.accounts.payer.to_account_info(), ctx.accounts.candidate_member.to_account_info(),
+        candidate_wallet,
+    )
+}
+
+pub(crate) fn admit_candidate<'info>(
+    pool: &mut Account<'info, Pool>,
+    proposal: &mut Proposal,
+    inviter: &mut Member,
+    payer: AccountInfo<'info>,
+    candidate_info: AccountInfo<'info>,
+    candidate_wallet: Pubkey,
+) -> Result<()> {
     let (expected_candidate_pda, member_bump) = Pubkey::find_program_address(
         &[b"member", pool.key().as_ref(), candidate_wallet.as_ref()],
         &crate::ID,
     );
     require_keys_eq!(
-        ctx.accounts.candidate_member.key(),
+        candidate_info.key(),
         expected_candidate_pda,
         ComfiError::Unauthorized
     );
     require!(
-        ctx.accounts.candidate_member.data_is_empty(),
+        candidate_info.data_is_empty(),
         ComfiError::MemberAlreadyExists
     );
     require_keys_eq!(
-        *ctx.accounts.candidate_member.owner,
+        *candidate_info.owner,
         anchor_lang::solana_program::system_program::ID,
         ComfiError::Unauthorized
     );
 
     crate::enrollment::create_member_account(
-        ctx.accounts.payer.to_account_info(),
-        ctx.accounts.candidate_member.to_account_info(),
+        payer,
+        candidate_info.clone(),
         pool.key(),
         candidate_wallet,
         member_bump,
@@ -3360,8 +3474,8 @@ pub fn execute_admit_member(ctx: Context<ExecuteAdmitMember>) -> Result<()> {
             encryption_public_key: [0; 32],
         },
     )?;
-    complete_invitation(proposal, &mut ctx.accounts.inviter_member, &mut candidate)?;
-    candidate.try_serialize(&mut *ctx.accounts.candidate_member.try_borrow_mut_data()?)?;
+    complete_invitation(proposal, inviter, &mut candidate)?;
+    candidate.try_serialize(&mut *candidate_info.try_borrow_mut_data()?)?;
     Ok(())
 }
 
@@ -3634,6 +3748,7 @@ mod tests {
             pending_rebate_cap: 0,
             scanning_withdrawals: false,
             withdrawal_reserve: 0,
+            pending_approvals: 0,
         }
     }
 
@@ -3837,7 +3952,7 @@ mod tests {
 
     #[test]
     fn test_account_space_constants() {
-        assert_eq!(Pool::BASE_SPACE, 8 + 592);
+        assert_eq!(Pool::BASE_SPACE, 8 + 600);
         assert_eq!(Pool::SPACE, Pool::BASE_SPACE + ClosureClaims::SPACE);
         assert_eq!(
             Member::SPACE,
@@ -3850,7 +3965,7 @@ mod tests {
         );
         assert_eq!(
             Proposal::SPACE,
-            8 + 32 + 8 + 32 + 65 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 1 + 4 + 1
+            8 + 32 + 8 + 32 + 65 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 1 + 4 + 1 + 33
         );
         assert_eq!(VoteReceipt::SPACE, 8 + 32 + 32 + 1 + 1);
     }
@@ -3877,6 +3992,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // 1 yes vote is below threshold of 2: should be rejected
@@ -3926,6 +4042,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: pool_cycle_0.vote_threshold,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // Initial state is Queued
@@ -4074,6 +4191,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // Cycle 1 ends, rolling into Cycle 2
@@ -4154,6 +4272,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let passed = proposal.yes_votes >= proposal.vote_threshold && proposal.yes_votes > proposal.no_votes;
@@ -4235,6 +4354,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // When rolling cycle 1 (next available cycle after voting opened):
@@ -4275,6 +4395,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // Cycle 1 rolls: threshold is met, but execution_mode is OnDeadline and not at deadline yet
@@ -4370,6 +4491,7 @@ mod tests {
             execution_mode,
             vote_threshold: pool.vote_threshold,
             target_is_voter: false,
+            action_binding: None,
         };
 
         pool.vote_threshold = 5; // Increased to 5
@@ -4452,6 +4574,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // Member A with standard funded deposit (50, 0 surplus)
@@ -4570,6 +4693,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // Proposal passes
@@ -5876,6 +6000,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let assert_exec = |p: &Proposal, now: i64| -> Result<()> {
@@ -5926,6 +6051,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let mut sc = SpenderCycle {
@@ -6085,6 +6211,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 5000, // 50.00% (5000 bps)
             target_is_voter: false,
+            action_binding: None,
         };
 
         // For ClosePool / SetSpenderLimit, a strict majority floor (5001 bps) is enforced
@@ -6281,6 +6408,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: 5001,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // When ClosePool proposal is executed in that transaction:
@@ -6361,6 +6489,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: 5000, // 50.00%
             target_is_voter: false,
+            action_binding: None,
         };
 
         // For ClosePool, strict majority floor (5001 bps) is enforced.
@@ -6414,6 +6543,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: 5001,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // In the rollover proposal scan, passed proposals must NOT
@@ -6972,6 +7102,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: 5000, // 50.00%
             target_is_voter: false,
+            action_binding: None,
         };
 
         // For ApproveWithdrawal, strict majority floor (5001 bps) is enforced.
@@ -7028,6 +7159,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: 5000, // 50.00%
             target_is_voter: false,
+            action_binding: None,
         };
 
         // For ConfigurationModification, strict majority floor (5001 bps) is enforced.
@@ -7792,6 +7924,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 6000,
             target_is_voter: false,
+            action_binding: None,
         };
         let prop_close = Proposal {
             pool: pool.global,
@@ -7810,6 +7943,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 6000,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let check_vote = |pool: &Pool, prop: &Proposal| -> Result<()> {
@@ -7867,6 +8001,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 5001,
             target_is_voter: false,
+            action_binding: None,
         };
         let p_close = Proposal {
             pool: pool_key,
@@ -7885,6 +8020,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 5001,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let mut data_spend = vec![0u8; Proposal::SPACE];
@@ -7970,6 +8106,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 5001,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // Fallback required votes scales with enrolled member_count (5) rather than funded (0):
@@ -7999,6 +8136,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 5001,
             target_is_voter: false,
+            action_binding: None,
         };
         // Uses funded_member_count.max(1) = 1
         assert_eq!(prop_other.required_votes_for_pool(&pool).unwrap(), 1);
@@ -8760,6 +8898,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: pool.vote_threshold,
             target_is_voter: true,
+            action_binding: None,
         };
 
         // For EvictMember, active electorate excludes target: (4 - 1) = 3 members.
@@ -8947,6 +9086,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 1000,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // 4 voting members -> 4 * 5001 / 10000 = 2, + 1 = 3 votes required (simple majority floor)
@@ -9092,6 +9232,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: 5001,
             target_is_voter: false,
+            action_binding: None,
         };
         assert!(!proposal.is_passed_for_pool(&pool).unwrap());
         proposal.action = ProposalAction::ClosePool;
@@ -9236,6 +9377,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let check_cycle_executable = |p: &Proposal, pool: &Pool| -> Result<()> {
@@ -9290,6 +9432,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // Honest member detects malicious proposal during delay window and ragequits (leave_pool)
@@ -9395,6 +9538,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let validate_evict = |p: &Pool, t: &Member, prop: &Proposal, now: i64| -> Result<()> {
@@ -9487,6 +9631,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let validate_evict = |p: &Pool, t: &Member, prop: &Proposal, now: i64| -> Result<()> {
@@ -9623,6 +9768,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         pool.head_member = Some(target_pda);
@@ -10499,6 +10645,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: 5001,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // Proposal cycles = 2 - 1 + 1 = 2.
@@ -10623,6 +10770,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: 5001,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // For 1-cycle proposal: proposal_cycles = 1.
@@ -10685,6 +10833,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 5001,
             target_is_voter: false,
+            action_binding: None,
         }
     }
 
@@ -10805,6 +10954,96 @@ mod tests {
                 assert_eq!(Proposal::try_deserialize(&mut &proposal_data[..]).unwrap().state, ProposalState::Rejected);
             }
         }
+    }
+
+    #[test]
+    fn reserve_exact_adr10_examples_before_processing_any_member() -> Result<()> {
+        for (budget, paid, operations, rebate) in [
+            (100, 0, 6, 1_500_000), (110, 110, 8, 0), (111, 110, 8, 0),
+            (112, 110, 8, 2_000_000),
+        ] {
+            let pool_key = Pubkey::new_unique();
+            let keys = [Pubkey::new_unique(); 4].map(|_| Pubkey::new_unique());
+            let mut pool = create_test_pool();
+            pool.member_count = 4;
+            pool.funded_member_count = 4;
+            pool.voting_member_count = 1;
+            pool.head_member = Some(keys[0]);
+            pool.total_conferred_capital = budget * 1_000_000;
+            pool.rebate_rate = 250_000;
+            pool.rebate_cap = 3_000_000;
+            let mut progress = RolloverProgress::default();
+            progress.begin_or_resume(pool_key, &pool, pool.total_conferred_capital, 1000)?;
+            progress.pending_operations = 1; // one unrelated finalization
+            progress.withdrawals_funded = Some(paid != 0);
+            if paid != 0 {
+                for payment in [60_000_000, 50_000_000] {
+                    record_spend_benefit(&mut pool, None, payment, true)?;
+                    progress.pending_operations += 1;
+                    progress.withdrawal_reserve += payment;
+                }
+            }
+            let mut bytes: Vec<_> = keys.iter().enumerate().map(|(i, key)| create_test_member_data(
+                pool_key, *key, keys.get(i+1).copied(), MemberStatus::Active, 0, true,
+            )).collect();
+            let mut lamports = [1; 4];
+            let accounts: Vec<_> = keys.iter().zip(bytes.iter_mut()).zip(lamports.iter_mut())
+                .map(|((key, data), rent)| AccountInfo::new(key, false, true, rent, data, &crate::ID, false)).collect();
+            progress.plan_batch(&mut pool, &accounts[..2])?;
+            assert_eq!(progress.planned_operations, None);
+            assert_eq!(progress.reserved_rebate, 0);
+            assert_eq!(progress.plan_batch(&mut pool, &accounts[..1]).unwrap_err(), ComfiError::IncompleteMemberList.into());
+            progress.plan_batch(&mut pool, &accounts[2..])?;
+            assert_eq!(progress.planned_operations, Some(operations));
+            assert_eq!(progress.reserved_rebate, rebate);
+            assert_eq!(pool.total_conferred_capital, (budget-paid)*1_000_000 - rebate);
+            assert_eq!(pool.cumulative_benefit_per_member,
+                u128::from(paid*1_000_000 + rebate) * BENEFIT_SCALE / 4);
+            let mut snapshot = CycleElectorate { electorate: None };
+            pool_handlers::start_cycle_rollover(&mut pool, &mut snapshot, &progress, 1, 1000)?;
+            pool_handlers::finish_cycle_rollover(pool_key, &mut pool, &mut progress, &accounts)?;
+            assert_eq!(progress.last_rebate_paid, 0);
+            if rebate > 0 {
+                assert_eq!(progress.phase, crate::RolloverPhase::Completion);
+                assert_eq!(progress.pending_operations, operations);
+                assert_eq!(progress.last_completed_cycle, None);
+            } else {
+                assert!(!progress.active);
+                assert_eq!(progress.last_completed_operations, operations);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plan_counts_auto_closure_even_for_zero_weight_members() -> Result<()> {
+        let mut pool = create_test_pool();
+        let key = Pubkey::new_unique();
+        let head = Pubkey::new_unique();
+        pool.head_member = Some(head);
+        pool.min_quorum_members = 1;
+        pool.auto_close_cycles_threshold = 2;
+        pool.locked_consecutive_cycles = 1;
+        pool.total_conferred_capital = 100;
+        pool.rebate_rate = 4;
+        pool.rebate_cap = 10;
+        let mut progress = RolloverProgress::default();
+        progress.begin_or_resume(key, &pool, 100, 1000)?;
+        let mut data = create_test_member_data(key, head, None, MemberStatus::Active, 0, true);
+        let mut rent = 1;
+        let accounts = [AccountInfo::new(&head, false, true, &mut rent, &mut data, &crate::ID, false)];
+        progress.plan_batch(&mut pool, &accounts)?;
+        assert!(progress.planned_close);
+        assert_eq!(progress.planned_operations, Some(3));
+        assert_eq!(progress.reserved_rebate, 10);
+        let mut snapshot = CycleElectorate { electorate: None };
+        pool_handlers::start_cycle_rollover(&mut pool, &mut snapshot, &progress, 1, 1000)?;
+        pool_handlers::finish_cycle_rollover(key, &mut pool, &mut progress, &accounts)?;
+        assert!(pool.is_closing && pool.scanning_withdrawals);
+        assert_eq!(progress.phase, crate::RolloverPhase::Closure);
+        assert_eq!(progress.plan_next, Some(head));
+        assert_eq!(progress.last_completed_cycle, None);
+        Ok(())
     }
 
     #[test]
@@ -11104,6 +11343,39 @@ mod tests {
     }
 
     #[test]
+    fn unlocked_rollover_revisits_a_vote_using_its_original_deadline_snapshot() -> Result<()> {
+        let pool = Pubkey::new_unique();
+        let mut vote = deadline_proposal(pool, 2, 1);
+        let (key, bump) = Pubkey::find_program_address(
+            &[Proposal::SEED, pool.as_ref(), &vote.id.to_le_bytes()], &crate::ID,
+        );
+        vote.bump = bump;
+        let mut bytes = vec![0; Proposal::SPACE];
+        vote.try_serialize(&mut &mut bytes[..])?;
+        let mut rent = 1;
+        let account = AccountInfo::new(&key, false, true, &mut rent, &mut bytes, &crate::ID, false);
+        let mut progress = RolloverProgress {
+            pool, ending_cycle: 5, upper_bound: 2, governance_voters: 1, ..Default::default()
+        };
+        assert_eq!(progress.scan_vote(&account, 1, &mut [].iter()).err().unwrap(),
+            ComfiError::InvalidCycleElectorate.into());
+        let (address, _) = Pubkey::find_program_address(
+            &[CycleElectorate::SEED, pool.as_ref(), &2u64.to_le_bytes()], &crate::ID,
+        );
+        let snapshot = CycleElectorate {
+            electorate: Some(VotingElectorate { governance_voters: 3, closure_voters: 3 }),
+        };
+        let mut data = Vec::new();
+        snapshot.try_serialize(&mut data)?;
+        let mut lamports = 1;
+        let history = AccountInfo::new(&address, false, false, &mut lamports, &mut data, &crate::ID, false);
+        let (resolved, _) = progress.scan_vote(&account, 1, &mut [history].iter())?;
+        assert_eq!(resolved.state, ProposalState::Rejected);
+        assert_eq!(progress.pending_operations, 1);
+        Ok(())
+    }
+
+    #[test]
     fn manual_finalization_requires_the_deadline_electorate() {
         let pool_key = Pubkey::new_unique();
         let mut pool = create_test_pool();
@@ -11180,6 +11452,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: 5001, // Strict majority
             target_is_voter: false,
+            action_binding: None,
         };
 
         // 1 cycle: 10 * 1 = 10; ceil(10 * 0.5001) = 6
@@ -11235,6 +11508,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: 5001,
             target_is_voter: false,
+            action_binding: None,
         };
 
         // When deadline_cycle is near u64::MAX, active_members * proposal_cycles overflows u64
@@ -11711,6 +11985,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: pool.vote_threshold,
             target_is_voter: true,
+            action_binding: None,
         };
         // active_members = 2 - 1 = 1. ceil(1 * 6667 / 10000) = 1.
         assert_eq!(voter_proposal.required_votes_for_pool(&pool).unwrap(), 1);
@@ -11733,6 +12008,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: pool.vote_threshold,
             target_is_voter: false,
+            action_binding: None,
         };
         // active_members = 2. ceil(2 * 6667 / 10000) = 2. Requires both mature voters to agree!
         assert_eq!(nonvoter_proposal.required_votes_for_pool(&pool).unwrap(), 2);
@@ -11765,6 +12041,7 @@ mod tests {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: pool.vote_threshold,
             target_is_voter: false,
+            action_binding: None,
         };
         // base_voting_members = 2. Not subtracted -> active_members = 2.
         // ceil(2 * 6667 / 10000) = 2.
@@ -12029,6 +12306,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let (candidate_pda, _bump) = Pubkey::find_program_address(
@@ -12134,6 +12412,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let (candidate_pda, _bump) = Pubkey::find_program_address(
@@ -12230,6 +12509,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let (candidate_pda, _bump) = Pubkey::find_program_address(
@@ -12325,6 +12605,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let (candidate_pda, _bump) = Pubkey::find_program_address(
@@ -12423,6 +12704,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let (candidate_pda, _bump) = Pubkey::find_program_address(
@@ -12521,6 +12803,7 @@ mod tests {
             execution_mode: ExecutionMode::OnDeadline,
             vote_threshold: 2,
             target_is_voter: false,
+            action_binding: None,
         };
 
         let wrong_candidate_key = Pubkey::new_unique(); // Does not match expected PDA!

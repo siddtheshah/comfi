@@ -427,6 +427,108 @@ async function getProgram(): Promise<any> {
   return new anchor.Program(idl, provider)
 }
 
+// The console and keeper resume the same boundary, including the period
+// after currentCycle has advanced but the last cranker has yet to be paid.
+export async function crankBoundary(
+  program: Awaited<ReturnType<typeof getProgram>>, pool: PublicKey, cranker: Keypair,
+  initial: {
+    currentCycle: BN, nextProposalId: BN, vault: PublicKey, scanningWithdrawals: boolean,
+    rolloverCursor: PublicKey | null, headMember: PublicKey | null,
+  },
+  options: { chunkSize?: number, allChunks?: boolean, testing?: boolean, connection?: Connection } = {},
+) {
+  const chunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) throw new Error('Invalid chunkSize: must be a positive integer')
+  const progress = rolloverProgressAddress(program.programId, pool)
+  const feePayer: PublicKey = program.provider?.publicKey ?? cranker.publicKey
+  const txs: string[] = []
+  const inventoryTxs: string[] = []
+  const rpc = options.connection
+  const initialBalance = await rpc?.getBalance(cranker.publicKey, 'confirmed')
+  let current = initial
+  let lastTx: string | undefined
+  const sent = (sigs: string[]) => {
+    inventoryTxs.push(...sigs)
+    if (sigs.length) lastTx = sigs.at(-1)
+  }
+  let capturedPlan: { endingCycle: BN, plannedOperations: BN, reservedRebate: BN } | undefined
+  const capturePlan = async () => {
+    const state = await program.account.rolloverProgress.fetch(progress, 'confirmed')
+    if (state.active && state.plannedOperations != null) capturedPlan = state
+  }
+  try {
+    if (current.scanningWithdrawals) {
+      await capturePlan()
+      sent(await finishWithdrawalOutcomes(program, pool, cranker))
+    }
+    if (!lastTx) {
+      if (!current.rolloverCursor) {
+        sent(await prepareRollover(program, pool, current, cranker))
+        // Admission and eviction may have modified the registry.
+        current = await program.account.pool.fetch(pool, 'confirmed')
+        if (!current.currentCycle.eq(initial.currentCycle)) throw new Error('Boundary advanced during rollover preparation')
+      }
+      const visited = new Set<string>()
+      for (;;) {
+        const cursor = (current.rolloverCursor ?? current.headMember)?.toBase58() ?? 'empty'
+        if (visited.has(cursor)) throw new Error('Rollover member cursor did not advance')
+        visited.add(cursor)
+        const members = await program.account.member.all([{ memcmp: { offset: 8, bytes: pool.toBase58() } }], 'confirmed')
+        const plan = buildRolloverRemainingAccounts(pool, current, members, { chunkSize, separateFeePayer: !feePayer.equals(cranker.publicKey) })
+        // Unpaid boundaries can publish in the final member batch.
+        if (plan.isComplete) await capturePlan()
+        const instruction = options.testing ? program.methods.testRollCycle() : program.methods.rollCycle()
+        const signature: string = await instruction.accounts({
+          pool, vault: current.vault, cranker: cranker.publicKey, progress,
+          cycleElectorate: cycleElectorateAddress(program.programId, pool, plan.endingCycle),
+        }).remainingAccounts(plan.remainingAccounts).signers([cranker]).rpc({ commitment: 'confirmed' })
+        txs.push(signature)
+        lastTx = signature
+        if (plan.isComplete) {
+          sent(await finishWithdrawalOutcomes(program, pool, cranker))
+          break
+        }
+        if (!options.allChunks) break
+        current = await program.account.pool.fetch(pool, 'confirmed')
+        if (!current.rolloverCursor) break
+      }
+    }
+  } catch (cause) {
+    // Never resubmit a cached instruction after an ambiguous RPC result.
+    // Surface both the original error and the authoritative resume point.
+    const confirmed = await program.account.rolloverProgress.fetchNullable(progress, 'confirmed')
+    const fresh = await program.account.pool.fetch(pool, 'confirmed')
+    const phase = Object.keys(confirmed?.phase ?? {})[0] ?? 'uninitialized'
+    const cursor = fresh.rolloverCursor ?? confirmed?.planNext ?? confirmed?.nextPayment
+      ?? confirmed?.nextFailure ?? (phase === 'actions' || phase === 'terminal' ? confirmed?.workCursor : confirmed?.scanCursor)
+    throw new Error(`Rollover submission failed at confirmed cycle ${fresh.currentCycle}, phase ${phase}, cursor ${cursor ?? '-'}: ${cause}`, { cause })
+  }
+  const result = await program.account.rolloverProgress.fetch(progress, 'confirmed')
+  const netLamports = rpc && initialBalance !== undefined
+    ? await rpc.getBalance(cranker.publicKey, 'confirmed') - initialBalance : null
+  let fees: number | null = rpc ? 0 : null
+  if (rpc) {
+    for (const signature of [...txs, ...inventoryTxs]) {
+      const record = await rpc.getTransaction(signature, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 })
+      if (!record?.meta) { fees = null; break }
+      fees = (fees ?? 0) + record.meta.fee
+    }
+  }
+  const complete = Boolean(result.phase.completed)
+  const rentLamports = netLamports === null || (feePayer.equals(cranker.publicKey) && fees === null)
+    ? null : -netLamports - (feePayer.equals(cranker.publicKey) ? fees! : 0)
+  const estimate = complete ? (capturedPlan?.endingCycle.eq(result.endingCycle) ? capturedPlan : undefined) : result
+  const costs = {
+    solPayer: feePayer.toBase58(), rentPayer: cranker.publicKey.toBase58(), feeLamports: fees, rentLamports,
+    endingCycle: result.endingCycle?.toString(), completedOperations: (complete ? result.lastCompletedOperations : result.pendingOperations)?.toString(),
+    rate: result.rebateRate?.toString(), cap: result.rebateCap?.toString(),
+    plannedOperations: estimate?.plannedOperations?.toString() ?? null,
+    estimatedRebate: estimate?.plannedOperations == null ? null : estimate.reservedRebate.toString(),
+    confirmedRebate: complete ? result.lastRebatePaid?.toString() : null,
+  }
+  return { tx: lastTx, txs, inventoryTxs, chunksRolled: txs.length, pool: pool.toBase58(), netLamports, costs }
+}
+
 export async function executeAction(action: string, payload: any): Promise<any> {
   const wallets = await getLocalWallets()
   const [globalPda] = PublicKey.findProgramAddressSync([Buffer.from('global')], programId)
@@ -729,147 +831,19 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       return { tx, pool: poolAddress, member: memberPda.toBase58(), paused }
     }
 
-    case 'roll_cycle': {
-      const { poolAddress, crankerWallet, chunkSize, allChunks } = payload
-      if (!poolAddress) throw new Error('Missing poolAddress for roll_cycle')
-      if (chunkSize !== undefined && (!Number.isSafeInteger(chunkSize) || chunkSize <= 0)) {
-        throw new Error('Invalid chunkSize: must be a positive integer')
-      }
-      const poolPubkey = new PublicKey(poolAddress)
-      const program = await getProgram()
-      const effectiveChunkSize = chunkSize ?? DEFAULT_CHUNK_SIZE
-      const shouldRollAll = allChunks ?? true
-      const txs: string[] = []
-
-      const crankerKp = crankerWallet && (wallets as Record<string, Keypair>)[crankerWallet]
-        ? (wallets as Record<string, Keypair>)[crankerWallet]
-        : wallets.administrator
-
-      let currentPool = await program.account.pool.fetch(poolPubkey)
-      if (currentPool.scanningWithdrawals) {
-        const outcomes = await finishWithdrawalOutcomes(program, poolPubkey, crankerKp)
-        if (outcomes.length) return { tx: outcomes.at(-1), txs: outcomes, pool: poolAddress, inventoryTxs: [], chunksRolled: 0 }
-      }
-      const inventoryTxs = currentPool.rolloverCursor ? []
-        : await prepareRollover(program, poolPubkey, currentPool, crankerKp)
-      let done = false
-
-      while (!done) {
-        const poolMembers = await program.account.member.all([
-          { memcmp: { offset: 8, bytes: poolPubkey.toBase58() } },
-        ])
-
-        const rolloverPlan = buildRolloverRemainingAccounts(
-          poolPubkey,
-          currentPool,
-          poolMembers,
-          { chunkSize: effectiveChunkSize, separateFeePayer: !wallets.administrator.publicKey.equals(crankerKp.publicKey) }
-        )
-
-        const tx = await program.methods
-          .rollCycle()
-          .accounts({
-            pool: poolPubkey,
-            cranker: crankerKp.publicKey,
-            progress: rolloverProgressAddress(programId, poolPubkey),
-            vault: currentPool.vault,
-            cycleElectorate: cycleElectorateAddress(programId, poolPubkey, rolloverPlan.endingCycle),
-          })
-          .remainingAccounts(rolloverPlan.remainingAccounts)
-          .signers([crankerKp])
-          .rpc()
-
-        txs.push(tx)
-        if (rolloverPlan.isComplete) {
-          inventoryTxs.push(...await finishWithdrawalOutcomes(program, poolPubkey, crankerKp))
-        }
-
-        if (!shouldRollAll || rolloverPlan.isComplete) {
-          done = true
-        } else {
-          currentPool = await program.account.pool.fetch(poolPubkey)
-          if (!currentPool.rolloverCursor) {
-            done = true
-          }
-        }
-      }
-
-      return {
-        tx: txs[txs.length - 1],
-        txs,
-        pool: poolAddress,
-        inventoryTxs,
-        chunksRolled: txs.length,
-      }
-    }
-
+    case 'roll_cycle':
     case 'test_roll_cycle': {
-      const { poolAddress, chunkSize, allChunks } = payload
-      if (!poolAddress) throw new Error('Missing poolAddress for test_roll_cycle')
+      const { poolAddress, crankerWallet, chunkSize, allChunks = true } = payload
+      if (!poolAddress) throw new Error(`Missing poolAddress for ${action}`)
       if (chunkSize !== undefined && (!Number.isSafeInteger(chunkSize) || chunkSize <= 0)) {
         throw new Error('Invalid chunkSize: must be a positive integer')
       }
-      const poolPubkey = new PublicKey(poolAddress)
+      const pool = new PublicKey(poolAddress)
       const program = await getProgram()
-      const effectiveChunkSize = chunkSize ?? DEFAULT_CHUNK_SIZE
-      const shouldRollAll = allChunks ?? true
-      const txs: string[] = []
-
-      let currentPool = await program.account.pool.fetch(poolPubkey)
-      if (currentPool.scanningWithdrawals) {
-        const outcomes = await finishWithdrawalOutcomes(program, poolPubkey, wallets.administrator)
-        if (outcomes.length) return { tx: outcomes.at(-1), txs: outcomes, pool: poolAddress, inventoryTxs: [], chunksRolled: 0 }
-      }
-      const inventoryTxs = currentPool.rolloverCursor ? []
-        : await prepareRollover(program, poolPubkey, currentPool, wallets.administrator)
-      let done = false
-
-      while (!done) {
-        const poolMembers = await program.account.member.all([
-          { memcmp: { offset: 8, bytes: poolPubkey.toBase58() } },
-        ])
-
-        const rolloverPlan = buildRolloverRemainingAccounts(
-          poolPubkey,
-          currentPool,
-          poolMembers,
-          { chunkSize: effectiveChunkSize, separateFeePayer: false }
-        )
-
-        const tx = await program.methods
-          .testRollCycle()
-          .accounts({
-            pool: poolPubkey,
-            cranker: wallets.administrator.publicKey,
-            progress: rolloverProgressAddress(programId, poolPubkey),
-            vault: currentPool.vault,
-            cycleElectorate: cycleElectorateAddress(programId, poolPubkey, rolloverPlan.endingCycle),
-          })
-          .remainingAccounts(rolloverPlan.remainingAccounts)
-          .rpc()
-
-        txs.push(tx)
-        if (rolloverPlan.isComplete) {
-          inventoryTxs.push(...await finishWithdrawalOutcomes(program, poolPubkey, wallets.administrator))
-        }
-
-        if (!shouldRollAll || rolloverPlan.isComplete) {
-          done = true
-        } else {
-          currentPool = await program.account.pool.fetch(poolPubkey)
-          if (!currentPool.rolloverCursor) {
-            done = true
-          }
-        }
-      }
-
-      return {
-        tx: txs[txs.length - 1],
-        txs,
-        pool: poolAddress,
-        inventoryTxs,
-        chunksRolled: txs.length,
-      }
+      const cranker = crankerWallet ? (wallets as Record<string, Keypair>)[crankerWallet] : wallets.administrator
+      if (!cranker?.publicKey) throw new Error('Unknown cranker wallet')
+      return crankBoundary(program, pool, cranker, await program.account.pool.fetch(pool, 'confirmed'),
+        { chunkSize, allChunks, testing: action === 'test_roll_cycle', connection })
     }
 
     case 'test_advance_cycles': {
@@ -878,11 +852,13 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       if (!Number.isSafeInteger(count) || count <= 0) throw new Error(`Invalid count for test_advance_cycles: ${count}`)
       const poolPubkey = new PublicKey(poolAddress)
       const program = await getProgram()
-      const poolAccount = await program.account.pool.fetch(poolPubkey)
+      let poolAccount = await program.account.pool.fetch(poolPubkey)
       if (poolAccount.scanningWithdrawals) {
         const outcomes = await finishWithdrawalOutcomes(program, poolPubkey, wallets.administrator)
         if (outcomes.length) return { tx: outcomes.at(-1), pool: poolAddress, count: 0, inventoryTxs: outcomes }
       }
+      const inventoryTxs = await prepareRollover(program, poolPubkey, poolAccount, wallets.administrator)
+      poolAccount = await program.account.pool.fetch(poolPubkey, 'confirmed')
       const filters = [{ memcmp: { offset: 8, bytes: poolPubkey.toBase58() } }]
       const poolMembers = await program.account.member.all(filters)
       const rolloverPlan = buildRolloverRemainingAccounts(
@@ -890,7 +866,6 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         { separateFeePayer: false, atomic: true },
       )
 
-      const inventoryTxs = await prepareRollover(program, poolPubkey, poolAccount, wallets.administrator)
       const tx = await program.methods
         .testAdvanceCycles(new BN(count))
         .accounts({

@@ -17,6 +17,11 @@ pub enum RolloverPhase {
     Completed,
     Payments,
     Outcomes,
+    Actions,
+    Planning,
+    Closure,
+    Completion,
+    Terminal,
 }
 
 #[account]
@@ -65,6 +70,14 @@ pub struct RolloverProgress {
     pub withdrawals_funded: Option<bool>,
     pub next_payment: Option<u64>,
     pub next_failure: Option<u64>,
+    pub planned_operations: Option<u64>,
+    pub reserved_rebate: u64,
+    pub work_cursor: u64,
+    pub plan_next: Option<Pubkey>,
+    pub plan_active: u32,
+    pub plan_funded: u32,
+    pub voted_close: bool,
+    pub planned_close: bool,
 }
 
 impl RolloverProgress {
@@ -182,6 +195,14 @@ impl RolloverProgress {
         self.due_requests = 0;
         self.next_payment = None;
         self.next_failure = None;
+        self.planned_operations = None;
+        self.reserved_rebate = 0;
+        self.work_cursor = 0;
+        self.plan_next = None;
+        self.plan_active = 0;
+        self.plan_funded = 0;
+        self.voted_close = false;
+        self.planned_close = false;
         self.due_amount = 0;
         self.delayed_approvals = 0;
         self.invalid_approvals = 0;
@@ -224,22 +245,9 @@ impl RolloverProgress {
             .pending_operations
             .checked_add(members)
             .ok_or(ComfiError::MathOverflow)?;
+        self.pending_operations = operations;
         if pool.rollover_cursor.is_none() {
-            if self.next_failure.is_some() {
-                self.pending_operations = operations;
-                self.phase = RolloverPhase::Outcomes;
-                return Ok(());
-            }
-            // Advancing the cycle earns one unit only when the final batch commits.
-            self.last_completed_operations =
-                operations.checked_add(1).ok_or(ComfiError::MathOverflow)?;
-            self.pending_operations = 0;
-            self.active = false;
-            self.phase = RolloverPhase::Completed;
-            self.last_completed_cycle = Some(self.ending_cycle);
-            self.last_rebate_paid = 0;
-        } else {
-            self.pending_operations = operations;
+            self.members_done(pool)?;
         }
         Ok(())
     }
@@ -412,9 +420,6 @@ impl RolloverProgress {
         } else {
             None
         };
-        if self.locked {
-            return Ok(());
-        }
         let failing = self.phase == RolloverPhase::Shortfall;
         let Some(request) = request.as_mut().filter(|r| {
             r.pool == self.pool
@@ -425,12 +430,7 @@ impl RolloverProgress {
                         && r.last_due_cycle == Some(self.ending_cycle)))
         }) else {
             if !failing {
-                if request
-                    .as_ref()
-                    .is_some_and(|r| r.pool == self.pool && r.status != WithdrawalStatus::Pending)
-                {
-                    proposal.state = ProposalState::Superseded;
-                }
+                proposal.state = ProposalState::Superseded;
                 self.invalid_approvals = self
                     .invalid_approvals
                     .checked_add(1)
@@ -453,6 +453,7 @@ impl RolloverProgress {
             proposal.state = ProposalState::Superseded;
             return Ok(());
         }
+        if self.locked { return Ok(()); }
         if proposal.executable_cycle > self.ending_cycle || proposal.executable_after > self.cutoff
         {
             if failing {
@@ -565,6 +566,9 @@ pub(crate) fn scan_batch(
             && cursor / RolloverInventory::CAPACITY == page,
         ComfiError::InvalidRolloverProgress
     );
+    if cursor == 0 {
+        pool.pending_approvals = 0;
+    }
     pool.scanning_withdrawals = true;
     let mut accounts = ctx.remaining_accounts.iter();
     let target = progress.retained_count / RolloverInventory::CAPACITY;
@@ -650,6 +654,11 @@ pub(crate) fn scan_batch(
                 Some((_, output)) => output,
                 None => &mut **inventory,
             };
+            if proposal.state == ProposalState::Executable
+                && matches!(proposal.action, ProposalAction::ApproveWithdrawal { .. })
+            {
+                pool.pending_approvals = pool.pending_approvals.checked_add(1).ok_or(ComfiError::MathOverflow)?;
+            }
             progress.retain(output, &proposal)?;
         }
         progress.advance_scan()?;
@@ -658,6 +667,7 @@ pub(crate) fn scan_batch(
         // Every still-pending reserved request was included in the new sum.
         // Replace the previous balance rather than charging it twice.
         pool.withdrawal_reserve = progress.withdrawal_reserve;
+        progress.start_actions();
     }
     if let Some((info, output)) = earlier {
         output.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
@@ -704,7 +714,20 @@ impl RolloverProgress {
         } else {
             None
         };
-        if open && self.resolve(&mut proposal, installation)? {
+        // A lock can outlast the voting window. Once unlocked, use the
+        // saved deadline electorate rather than today's membership.
+        let electorate = if open && proposal.deadline_cycle < self.ending_cycle {
+            let history = accounts.next().ok_or(ComfiError::InvalidCycleElectorate)?;
+            crate::pool::pool_handlers::deadline_electorate(
+                self.pool, &proposal, std::slice::from_ref(history),
+            )?
+        } else {
+            Some(VotingElectorate {
+                governance_voters: self.governance_voters,
+                closure_voters: self.closure_voters,
+            })
+        };
+        if open && self.resolve(&mut proposal, installation, electorate)? {
             proposal.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
             self.pending_operations = self
                 .pending_operations
@@ -744,18 +767,19 @@ impl RolloverProgress {
         Ok(())
     }
 
-    fn resolve(&self, proposal: &mut Proposal, installation: Option<&AccountInfo>) -> Result<bool> {
+    fn resolve(
+        &self,
+        proposal: &mut Proposal,
+        installation: Option<&AccountInfo>,
+        electorate: Option<VotingElectorate>,
+    ) -> Result<bool> {
         if self.ending_cycle < proposal.voting_cycle
-            || self.ending_cycle > proposal.deadline_cycle
             || (self.locked && proposal.action != ProposalAction::ClosePool)
         {
             return Ok(false);
         }
-        let passed = proposal.is_passed(Some(VotingElectorate {
-            governance_voters: self.governance_voters,
-            closure_voters: self.closure_voters,
-        }))?;
-        if self.ending_cycle != proposal.deadline_cycle
+        let passed = proposal.is_passed(electorate)?;
+        if self.ending_cycle < proposal.deadline_cycle
             && !(proposal.execution_mode == ExecutionMode::ThresholdMet && passed)
         {
             return Ok(false);
@@ -1111,6 +1135,7 @@ impl RolloverProgress {
             request.next_payment = self.next_failure.replace(proposal.id);
             proposal.state = ProposalState::PaymentFailed;
         }
+        pool.pending_approvals = pool.pending_approvals.checked_sub(1).ok_or(ComfiError::InvalidRolloverProgress)?;
         self.ready_count = self
             .ready_count
             .checked_sub(1)
@@ -1121,6 +1146,7 @@ impl RolloverProgress {
         );
         if self.next_payment.is_none() {
             self.phase = RolloverPhase::Members;
+            self.start_actions();
         }
         request.exit(&crate::ID)?;
         proposal.try_serialize(&mut &mut approval.try_borrow_mut_data()?[..])?;
@@ -1134,6 +1160,7 @@ pub enum WithdrawalFailure {
     InvalidDestination,
     MemberIneligible,
     AutomationUnauthorized,
+    PoolClosed,
 }
 
 #[account]
@@ -1228,8 +1255,7 @@ pub(crate) fn record_failure(ctx: Context<RecordWithdrawalFailure>) -> Result<()
     // The payment link was repurposed when this request left the due list.
     progress.next_failure = request.next_payment.take();
     if progress.next_failure.is_none() {
-        pool.scanning_withdrawals = false;
-        progress.finish_member_batch(pool, 0)?;
+        progress.after_outcomes(pool)?;
     }
     Ok(())
 }
@@ -1258,6 +1284,7 @@ fn fresh_vote(pool: &Pool, approval: &Proposal, bump: u8) -> Result<Proposal> {
         execution_mode: pool.get_proposal_execution_mode(&action),
         vote_threshold: pool.vote_threshold,
         target_is_voter: false,
+        action_binding: None,
     })
 }
 
@@ -1320,6 +1347,7 @@ fn retry_excludes_older_delayed_approvals_and_manual_duplicates() {
             execution_mode: ExecutionMode::ThresholdMet,
             vote_threshold: 5001,
             target_is_voter: false,
+            action_binding: None,
         };
         progress.scan_approval(&mut approval, &info).unwrap();
         if id != 4 {

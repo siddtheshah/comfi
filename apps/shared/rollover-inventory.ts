@@ -1,3 +1,4 @@
+import { settlementBatch, type SettlementProgram, type SettlementState } from './rollover-settlement.ts'
 import BN from 'bn.js'
 import { PublicKey, type Keypair, type AccountMeta } from '@solana/web3.js'
 
@@ -73,6 +74,7 @@ type ScanProgram = InventoryProgram & {
     automationInstallation?: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<{ implementationProgram: PublicKey }> }
     rolloverInventory: { fetch(key: PublicKey, commitment: 'confirmed'): Promise<{ ids: BN[] }> }
     proposal: { fetchMultiple(keys: PublicKey[], commitment: 'confirmed'): Promise<Array<{
+      deadlineCycle?: BN
       state: { executable?: object, open?: object, queued?: object }
       action: {
         approveWithdrawal?: { request: PublicKey }
@@ -95,13 +97,19 @@ export async function prepareRollover(
   program: ScanProgram, pool: PublicKey, snapshot: { nextProposalId: BN, currentCycle: BN, vault: PublicKey }, cranker: Keypair,
 ): Promise<string[]> {
   const bound = checkedId(snapshot.nextProposalId)
-  if (bound.isZero()) return []
   const cycle = checkedId(snapshot.currentCycle)
   const signatures = await indexNewProposals(program, pool, bound, cranker)
   const progress = rolloverProgressAddress(program.programId, pool)
   const derive = (seed: string, id: BN) => PublicKey.findProgramAddressSync(
     [Buffer.from(seed), pool.toBuffer(), id.toArrayLike(Buffer, 'le', 8)], program.programId,
   )[0]
+  // Older scan-only clients need no settlement accounts until a new phase
+  // is actually reached. Full Anchor clients expose these IDL namespaces.
+  const settlement = program as unknown as SettlementProgram
+  if (bound.isZero() && !(await program.account.rolloverProgress.fetchNullable(progress, 'confirmed'))) {
+    signatures.push(await settlementBatch(settlement, pool, progress, cranker, null, cycle, true))
+  }
+  const seen = new Set<string>()
   let lastPayment: BN | undefined
   let previous: { cursor: BN, shortfall: boolean } | undefined
   for (;;) {
@@ -111,6 +119,17 @@ export async function prepareRollover(
     const cursor = state.active ? checkedId(state.scanCursor) : new BN(0)
     if (!state.nextUnindexed.eq(bound) || count.gt(bound) || cursor.gt(count) || retained.gt(cursor)
         || (state.active && !state.endingCycle.eq(cycle))) throw new Error('Inconsistent withdrawal scan')
+    const work = state as unknown as SettlementState
+    const phase = work.phase ?? {}
+    const startPlan = state.active ? phase.members && work.plannedOperations === null : count.isZero()
+    if (phase.actions || phase.planning || startPlan) {
+      const checkpoint = [Object.keys(phase)[0], work.workCursor, work.planNext].join('/')
+      if (seen.has(checkpoint)) throw new Error('Rollover work did not advance')
+      seen.add(checkpoint)
+      signatures.push(await settlementBatch(settlement, pool, progress, cranker, work, cycle, Boolean(startPlan)))
+      previous = undefined
+      continue
+    }
     // The scan links distinct due approvals in reverse ID order. Re-read
     // the committed head after every payment, including across crankers.
     if (state.phase?.payments) {
@@ -162,9 +181,13 @@ export async function prepareRollover(
     if (outputPage.lt(page)) {
       accounts.push({ pubkey: derive('rollover-inventory', outputPage), isSigner: false, isWritable: true })
     }
-    keys.forEach((pubkey, index) => {
+    for (const [index, pubkey] of keys.entries()) {
       const proposal = proposals[index]
       if (!proposal) throw new Error('Missing indexed rollover proposal')
+      // Leave room for both companions of an overdue withdrawal or
+      // installation vote. Never split a proposal from its companion accounts.
+      const historical = !shortfall && (proposal.state.open || proposal.state.queued) && proposal.deadlineCycle?.lt(cycle)
+      if (accounts.length + (historical ? 3 : 2) > 21) break
       accounts.push({ pubkey, isSigner: false, isWritable: true })
       const open = !shortfall && (proposal.state.open || proposal.state.queued)
       const governed = proposal.action.configureAutomation ?? proposal.action.invokeAutomation
@@ -172,11 +195,14 @@ export async function prepareRollover(
       if (open && governed) {
         accounts.push({ pubkey: governed.installation, isSigner: false, isWritable: true })
       }
+      if (historical && proposal.deadlineCycle) {
+        accounts.push({ pubkey: derive('cycle-electorate', checkedId(proposal.deadlineCycle)), isSigner: false, isWritable: false })
+      }
       const approval = proposal.action.approveWithdrawal
       if ((open || proposal.state.executable) && approval) {
         accounts.push({ pubkey: approval.request, isSigner: false, isWritable: true })
       }
-    })
+    }
     const batch = shortfall
       ? program.methods.failRolloverWithdrawals(page, cursor, cycle)
       : program.methods.scanRolloverWithdrawals(page, cursor, cycle)
@@ -222,6 +248,15 @@ export async function finishWithdrawalOutcomes(
   const seen = new Set<string>()
   for (;;) {
     const state = await program.account.rolloverProgress.fetch(progress, 'confirmed')
+    const work = state as unknown as SettlementState
+    if (work.phase.terminal || work.phase.closure || work.phase.completion) {
+      const checkpoint = [Object.keys(work.phase)[0], work.workCursor, work.planNext].join('/')
+      if (seen.has(checkpoint)) throw new Error('Rollover completion did not advance')
+      seen.add(checkpoint)
+      signatures.push(await settlementBatch(program as unknown as SettlementProgram,
+        pool, progress, cranker, work, checkedId(work.endingCycle).addn(1)))
+      continue
+    }
     if (!state.phase.outcomes) return signatures
     const id = state.nextFailure
     if (!state.active || !id || checkedId(id).gte(checkedId(state.upperBound)) || seen.has(id.toString())) {

@@ -1,0 +1,416 @@
+//! Work after withdrawal settlement. Each pass follows a program-owned cursor.
+//! No caller-supplied count, price, target or timestamp authorizes a payout.
+use crate::{
+    pool::{
+        pool_handlers::tally_batch, transfer_from_pool_vault, Member, MemberStatus, ProposalAction,
+        WithdrawalRequest, WithdrawalStatus,
+    },
+    ComfiError, Pool, Proposal, ProposalState, RollCycle, RolloverInventory, RolloverPhase,
+    RolloverProgress, WithdrawalFailure,
+};
+use anchor_lang::prelude::*;
+use anchor_spl::token::{Token, TokenAccount};
+
+impl RolloverProgress {
+    pub(crate) fn start_actions(&mut self) {
+        if self.phase == RolloverPhase::Members && self.ready_count != 0 {
+            self.phase = RolloverPhase::Actions;
+        }
+    }
+
+    fn count(&mut self, units: u64) -> Result<()> {
+        self.pending_operations = self
+            .pending_operations
+            .checked_add(units)
+            .ok_or(ComfiError::MathOverflow)?;
+        Ok(())
+    }
+
+    /// Actions and terminal approvals both revisit the compacted, ascending
+    /// inventory. The cranker cannot choose which approval takes precedence.
+    #[inline(never)]
+    pub(crate) fn action<'info>(
+        &mut self,
+        pool: &mut Account<'info, Pool>,
+        payer: &Signer<'info>,
+        system: &Program<'info, System>,
+        accounts: &'info [AccountInfo<'info>],
+    ) -> Result<()> {
+        let [page, item, extras @ ..] = accounts else {
+            return err!(ComfiError::InvalidRolloverProposal);
+        };
+        let number = self.work_cursor / RolloverInventory::CAPACITY;
+        let expected = Pubkey::find_program_address(
+            &[
+                b"rollover-inventory",
+                self.pool.as_ref(),
+                &number.to_le_bytes(),
+            ],
+            &crate::ID,
+        )
+        .0;
+        require_keys_eq!(expected, *page.key, ComfiError::InvalidRolloverProgress);
+        let inventory = Account::<RolloverInventory>::try_from(page)?;
+        let mut proposal = Box::new(Account::<Proposal>::try_from(item)?);
+        proposal.verify_address(item.key)?;
+        require!(
+            inventory.pool == self.pool
+                && inventory.page == number
+                && self.work_cursor < self.unresolved_count
+                && inventory
+                    .ids
+                    .get((self.work_cursor % RolloverInventory::CAPACITY) as usize)
+                    == Some(&proposal.id)
+                && item.is_writable
+                && proposal.pool == self.pool
+                && proposal.id < self.upper_bound,
+            ComfiError::InvalidRolloverProposal
+        );
+        let terminal = self.phase == RolloverPhase::Terminal;
+        let withdrawal = matches!(proposal.action, ProposalAction::ApproveWithdrawal { .. });
+        if terminal && withdrawal && proposal.state == ProposalState::Executable {
+            self.retire_approval(pool, &mut proposal, extras)?;
+        } else if !terminal && !withdrawal && self.due(&proposal) {
+            let executed = match proposal.action {
+                ProposalAction::ClosePool => {
+                    require!(extras.is_empty(), ComfiError::InvalidRolloverProposal);
+                    let first = !self.voted_close;
+                    self.voted_close = true;
+                    first
+                }
+                ProposalAction::InstallAutomation { .. }
+                | ProposalAction::ConfigureAutomation { .. }
+                | ProposalAction::InvokeAutomation { .. }
+                | ProposalAction::UninstallAutomation { .. } => {
+                    crate::automation::rollover_automation(
+                        pool,
+                        &mut proposal,
+                        payer,
+                        system,
+                        self.cutoff,
+                        extras,
+                    )?
+                }
+                _ => crate::governance::rollover_governance(
+                    pool,
+                    &mut proposal,
+                    payer,
+                    system,
+                    self.cutoff,
+                    extras,
+                )?,
+            };
+            proposal.state = if executed {
+                self.count(1)?;
+                ProposalState::Executed
+            } else {
+                ProposalState::Superseded
+            };
+            self.ready_count = self
+                .ready_count
+                .checked_sub(1)
+                .ok_or(ComfiError::InvalidRolloverProgress)?;
+        } else {
+            require!(extras.is_empty(), ComfiError::InvalidRolloverProposal);
+        }
+        proposal.exit(&crate::ID)?;
+        self.work_cursor += 1;
+        if self.work_cursor == self.unresolved_count {
+            self.work_cursor = 0;
+            if terminal {
+                require!(
+                    pool.pending_approvals == 0,
+                    ComfiError::IncompleteWithdrawalScan
+                );
+                self.begin_outcomes(pool)?;
+            } else {
+                require!(self.ready_count == 0, ComfiError::IncompleteWithdrawalScan);
+                self.phase = RolloverPhase::Members;
+            }
+        }
+        Ok(())
+    }
+
+    fn due(&self, proposal: &Proposal) -> bool {
+        proposal.state == ProposalState::Executable
+            && (!self.locked || proposal.action == ProposalAction::ClosePool)
+            && proposal.executable_cycle <= self.ending_cycle
+            && proposal.executable_after <= self.cutoff
+    }
+
+    fn retire_approval<'info>(
+        &mut self,
+        pool: &mut Pool,
+        proposal: &mut Proposal,
+        extras: &'info [AccountInfo<'info>],
+    ) -> Result<()> {
+        let [info] = extras else {
+            return err!(ComfiError::InvalidWithdrawalAccount);
+        };
+        require!(
+            info.is_writable
+                && proposal.action == ProposalAction::ApproveWithdrawal { request: *info.key },
+            ComfiError::InvalidWithdrawalAccount
+        );
+        let mut request = Account::<WithdrawalRequest>::try_from(info)?;
+        require_keys_eq!(
+            request.pool,
+            self.pool,
+            ComfiError::InvalidWithdrawalAccount
+        );
+        // An older delayed approval may point at an already settled request.
+        if request.status == WithdrawalStatus::Pending && request.requires_proposal {
+            request.status = WithdrawalStatus::PaymentFailed;
+            request.failure = Some(WithdrawalFailure::PoolClosed);
+            request.last_due_cycle = Some(self.ending_cycle);
+            request.next_payment = self.next_failure.replace(proposal.id);
+            proposal.state = ProposalState::PaymentFailed;
+            request.exit(&crate::ID)?;
+        } else {
+            proposal.state = ProposalState::Superseded;
+        }
+        pool.pending_approvals = pool
+            .pending_approvals
+            .checked_sub(1)
+            .ok_or(ComfiError::InvalidRolloverProgress)?;
+        Ok(())
+    }
+
+    /// Predict the exact quorum using the same effective configuration and
+    /// linked roster as member processing, without publishing any claims.
+    pub(crate) fn plan_batch(&mut self, pool: &mut Pool, accounts: &[AccountInfo]) -> Result<()> {
+        if self.phase == RolloverPhase::Members {
+            self.require_member_phase()?;
+            require!(
+                self.planned_operations.is_none(),
+                ComfiError::InvalidRolloverProgress
+            );
+            self.phase = RolloverPhase::Planning;
+            self.plan_next = pool.head_member;
+            pool.scanning_withdrawals = true;
+        }
+        let obligation = if pool.has_pending_config {
+            pool.pending_member_obligation_amount
+        } else {
+            pool.member_obligation_amount
+        };
+        require!(
+            self.plan_next.is_none() || !accounts.is_empty(),
+            ComfiError::IncompleteMemberList
+        );
+        for info in accounts {
+            require!(
+                Some(*info.key) == self.plan_next && info.owner == &crate::ID,
+                ComfiError::IncompleteMemberList
+            );
+            let mut member = Member::try_deserialize(&mut &info.try_borrow_data()?[..])?;
+            require_keys_eq!(member.pool, self.pool, ComfiError::Unauthorized);
+            self.plan_next = member.next_member;
+            self.work_cursor = self
+                .work_cursor
+                .checked_add(1)
+                .ok_or(ComfiError::MathOverflow)?;
+            if !matches!(member.status, MemberStatus::Leaving | MemberStatus::Evicted) {
+                member.restore_legacy_creator_surplus(pool, *info.key);
+                self.plan_active = self
+                    .plan_active
+                    .checked_add(1)
+                    .ok_or(ComfiError::MathOverflow)?;
+                if !member.is_paused && obligation > 0 && member.surplus_amount >= obligation {
+                    self.plan_funded = self
+                        .plan_funded
+                        .checked_add(1)
+                        .ok_or(ComfiError::MathOverflow)?;
+                }
+            }
+        }
+        if self.plan_next.is_some() {
+            return Ok(());
+        }
+        require!(
+            self.work_cursor == u64::from(pool.member_count),
+            ComfiError::IncompleteMemberList
+        );
+        let mut predicted = pool.clone();
+        predicted.apply_pending_config();
+        predicted.member_count = self.plan_active;
+        predicted.funded_member_count = self.plan_funded;
+        self.planned_close = self.voted_close
+            || self.plan_active == 0
+            || (!predicted.is_quorum_satisfied()
+                && predicted.auto_close_cycles_threshold > 0
+                && predicted.locked_consecutive_cycles.saturating_add(1)
+                    >= predicted.auto_close_cycles_threshold);
+        let tallies = if self.planned_close {
+            self.plan_active
+        } else {
+            0
+        };
+        let operations = self
+            .pending_operations
+            .checked_add(self.work_cursor)
+            .and_then(|n| n.checked_add(1 + u64::from(tallies)))
+            .ok_or(ComfiError::MathOverflow)?;
+        self.phase = RolloverPhase::Members;
+        self.work_cursor = 0;
+        let (rebate, index) = self.preview_rebate_benefit(pool, operations)?;
+        self.planned_operations = Some(operations);
+        self.reserved_rebate = rebate;
+        pool.cumulative_benefit_per_member = index;
+        pool.total_conferred_capital = pool
+            .total_conferred_capital
+            .checked_sub(rebate)
+            .ok_or(ComfiError::MathOverflow)?;
+        Ok(())
+    }
+
+    pub(crate) fn members_done(&mut self, pool: &Pool) -> Result<()> {
+        if self.planned_operations.is_some() {
+            require!(
+                pool.is_closing == self.planned_close
+                    && pool.member_count == self.plan_active
+                    && pool.funded_member_count == self.plan_funded,
+                ComfiError::InvalidRolloverProgress
+            );
+        }
+        if pool.is_closing && pool.pending_approvals != 0 {
+            self.phase = RolloverPhase::Terminal;
+            return Ok(());
+        }
+        self.begin_outcomes(pool)
+    }
+
+    fn begin_outcomes(&mut self, pool: &Pool) -> Result<()> {
+        if self.next_failure.is_some() {
+            self.phase = RolloverPhase::Outcomes;
+            return Ok(());
+        }
+        self.after_outcomes_phase(pool)
+    }
+
+    pub(crate) fn after_outcomes(&mut self, pool: &mut Pool) -> Result<()> {
+        self.after_outcomes_phase(pool)?;
+        pool.scanning_withdrawals = self.active;
+        Ok(())
+    }
+
+    fn after_outcomes_phase(&mut self, pool: &Pool) -> Result<()> {
+        if pool.is_closing {
+            self.phase = RolloverPhase::Closure;
+            self.plan_next = pool.head_member;
+            return Ok(());
+        }
+        self.finish_work(pool)
+    }
+
+    fn finish_work(&mut self, pool: &Pool) -> Result<()> {
+        self.count(1)?;
+        require!(
+            self.plan_next.is_none()
+                && self.next_payment.is_none()
+                && self.next_failure.is_none()
+                && self.work_cursor == 0
+                && self.ready_count == 0
+                && self.scan_cursor == self.scan_bound
+                && pool.rollover_cursor.is_none()
+                && pool.withdrawal_reserve == 0
+                && self
+                    .planned_operations
+                    .is_none_or(|n| n == self.pending_operations),
+            ComfiError::InvalidRolloverProgress
+        );
+        if self.reserved_rebate == 0 {
+            self.publish();
+        } else {
+            self.phase = RolloverPhase::Completion;
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self) {
+        self.last_completed_operations = self.pending_operations;
+        self.last_completed_cycle = Some(self.ending_cycle);
+        self.last_rebate_paid = self.reserved_rebate;
+        self.reserved_rebate = 0;
+        self.pending_operations = 0;
+        self.active = false;
+        self.phase = RolloverPhase::Completed;
+    }
+
+    #[inline(never)]
+    pub(crate) fn finish_batch<'info>(ctx: Context<'info, RollCycle<'info>>) -> Result<()> {
+        let progress = &mut ctx.accounts.progress;
+        let pool = &mut ctx.accounts.pool;
+        let vault = &ctx.accounts.vault;
+        require!(
+            progress.active
+                && pool.scanning_withdrawals
+                && pool.rollover_cursor.is_none()
+                && progress.pool == pool.key()
+                && progress.ending_cycle.checked_add(1) == Some(pool.current_cycle),
+            ComfiError::InvalidRolloverProgress
+        );
+        let rebate = progress.reserved_rebate;
+        let net = vault
+            .amount
+            .checked_sub(rebate)
+            .ok_or(ComfiError::WithdrawalReserveProtected)?;
+        match progress.phase {
+            RolloverPhase::Terminal => {
+                return progress.action(
+                    pool,
+                    &ctx.accounts.cranker,
+                    &ctx.accounts.system_program,
+                    ctx.remaining_accounts,
+                )
+            }
+            RolloverPhase::Closure => {
+                require!(
+                    pool.is_closing && pool.pending_approvals == 0,
+                    ComfiError::PoolNotClosing
+                );
+                let info = pool.to_account_info();
+                progress.plan_next = tally_batch(pool, &info, net, ctx.remaining_accounts)?;
+                progress.count(ctx.remaining_accounts.len() as u64)?;
+                if progress.plan_next.is_none() {
+                    progress.finish_work(pool)?;
+                }
+            }
+            RolloverPhase::Completion => {
+                let [to, token] = ctx.remaining_accounts else {
+                    return err!(ComfiError::InvalidWithdrawalAccount);
+                };
+                let recipient = Account::<TokenAccount>::try_from(to)?;
+                let program = Program::<Token>::try_from(token)?;
+                require!(
+                    rebate > 0
+                        && progress.planned_operations == Some(progress.pending_operations)
+                        && progress.fundable_at_completion()? == rebate
+                        && net >= pool.total_non_conferred_capital
+                        && vault.owner == pool.key()
+                        && recipient.mint == vault.mint
+                        && recipient.owner == ctx.accounts.cranker.key()
+                        && to.is_writable
+                        && *to.key != vault.key(),
+                    ComfiError::InvalidWithdrawalAccount
+                );
+                transfer_from_pool_vault(&program, vault, &recipient, pool, rebate)?;
+                progress.publish();
+            }
+            _ => return err!(ComfiError::InvalidRolloverProgress),
+        }
+        pool.scanning_withdrawals = progress.active;
+        Ok(())
+    }
+
+    fn fundable_at_completion(&self) -> Result<u64> {
+        let gross = self.capped_rebate(self.pending_operations)?;
+        require!(
+            self.withdrawal_reserve
+                .checked_add(gross)
+                .is_some_and(|v| v <= self.spendable),
+            ComfiError::WithdrawalReserveProtected
+        );
+        Ok(gross)
+    }
+}

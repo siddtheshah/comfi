@@ -150,7 +150,7 @@ test('a collective shortfall restarts at zero, supplies only executable requests
     assert(offset.isZero())
     return { accounts: () => ({ remainingAccounts: (accounts: AccountMeta[]) => {
       assert.deepEqual(accounts.map(a => a.pubkey), [
-        derive('proposal', u64(0)), request, derive('proposal', u64(1)), ...(failed ? [] : [request]),
+        derive('proposal', u64(0)), request, derive('proposal', u64(1)), ...(failed ? [] : [derive('cycle-electorate', u64(6)), request]),
       ])
       return { signers: () => ({ rpc: async () => {
         if (!failed) {
@@ -174,7 +174,7 @@ test('a collective shortfall restarts at zero, supplies only executable requests
       },
       rolloverInventory: { fetch: async () => ({ ids: [new BN(0), new BN(1)] }) },
       proposal: { fetchMultiple: async () => [{ executable: {} }, { queued: {} }].map(state =>
-        ({ state, action: { approveWithdrawal: { request } } })) },
+        ({ state, deadlineCycle: new BN(6), action: { approveWithdrawal: { request } } })) },
     },
     methods: {
       indexRolloverProposals() { throw new Error('Unexpected discovery') },

@@ -362,7 +362,10 @@ test('processPoolCycleRoll continues immediately when rolloverCursor is present 
   const mockProgram = {
     programId: Keypair.generate().publicKey,
     account: {
-      rolloverProgress: { fetch: async () => ({ phase: { completed: {} } }) },
+      rolloverProgress: { fetch: async () => ({
+        active: !rollCycleCalled, phase: rollCycleCalled ? { completed: {} } : { members: {} },
+        endingCycle: new BN(1), plannedOperations: new BN(2), reservedRebate: new BN(0), lastRebatePaid: new BN(0),
+      }) },
       member: { all: async () => [{ publicKey: cursorPk, account: { nextMember: null } }] },
       proposal: { all: async () => [] },
     },
@@ -373,7 +376,7 @@ test('processPoolCycleRoll continues immediately when rolloverCursor is present 
             passedRemainingAccounts = accs
             return {
               signers: () => ({
-                rpc: async () => 'tx_mock_signature_chunk',
+                rpc: async () => { rollCycleCalled = true; return 'tx_mock_signature_chunk' },
               }),
             }
           },
@@ -386,6 +389,8 @@ test('processPoolCycleRoll continues immediately when rolloverCursor is present 
   const result = await processPoolCycleRoll(mockProgram, mockPoolItem, mockCranker, { skipBalanceCheck: true })
   assert.equal(result.rolled, true)
   assert.equal(result.tx, 'tx_mock_signature_chunk')
+  assert.equal(result.costs.estimatedRebate, '0')
+  assert.equal(result.costs.confirmedRebate, '0')
   assert.deepEqual(result.inventoryTxs, [])
   assert.equal(passedRemainingAccounts.length, 1)
   assert.equal(passedRemainingAccounts[0].pubkey.toBase58(), cursorPk.toBase58())
@@ -825,4 +830,73 @@ test('spend rejects manual withdrawal approvals before submitting a transaction'
     }),
     { message: 'Approved withdrawals settle only at rollover' },
   )
+})
+
+test('keeper reconciles an uncertain member submission and a different wallet completes the frozen payout', async () => {
+  const pool = Keypair.generate().publicKey
+  const original = Keypair.generate()
+  const completing = Keypair.generate()
+  const vault = Keypair.generate().publicKey
+  const mint = Keypair.generate().publicKey
+  const member = Keypair.generate().publicKey
+  const current = {
+    currentCycle: new BN(8), cycleStartedAt: new BN(1), cycleDurationSeconds: new BN(60),
+    rolloverCursor: member as PublicKey | null, scanningWithdrawals: false, vault,
+  }
+  let paid = false
+  let memberCalls = 0
+  let confirmations = 0
+  const progress = () => ({
+    active: !paid, phase: paid ? { completed: {} } : { completion: {} }, endingCycle: new BN(7),
+    plannedOperations: new BN(8), pendingOperations: new BN(paid ? 0 : 8),
+    lastCompletedOperations: new BN(paid ? 8 : 0), rebateRate: new BN(250_000), rebateCap: new BN(3_000_000),
+    reservedRebate: new BN(paid ? 0 : 2_000_000), lastRebatePaid: new BN(paid ? 2_000_000 : 0),
+  })
+  const program = {
+    programId: Keypair.generate().publicKey,
+    provider: { connection: { getAccountInfo: async () => ({
+      owner: new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'),
+      data: Buffer.concat([mint.toBuffer(), Buffer.alloc(133)]),
+    }) } },
+    account: {
+      pool: { fetch: async () => current },
+      member: { all: async () => [{ publicKey: member, account: { nextMember: null } }] },
+      rolloverProgress: {
+        fetchNullable: async () => { confirmations++; return progress() },
+        fetch: async () => progress(),
+      },
+    },
+    methods: { rollCycle: () => ({ accounts: ({ cranker }: { cranker: PublicKey }) => ({
+      remainingAccounts: (accounts: { pubkey: PublicKey }[]) => ({
+        signers: () => ({ rpc: async () => {
+          memberCalls++
+          assert(cranker.equals(original.publicKey))
+          current.rolloverCursor = null
+          current.scanningWithdrawals = true
+          throw new Error('confirmation timed out')
+        } }),
+        preInstructions: (ix: TransactionInstruction[]) => ({ signers: () => ({ rpc: async () => {
+          assert(cranker.equals(completing.publicKey))
+          assert.equal(ix.length, 2)
+          assert(ix[1].keys[1].pubkey.equals(accounts[0].pubkey))
+          assert(ix[1].keys[2].pubkey.equals(completing.publicKey))
+          assert.equal(paid, false)
+          paid = true
+          return 'completed'
+        } }) }),
+      }),
+    }) }) },
+  }
+  const item = { publicKey: pool, account: current }
+  await assert.rejects(processPoolCycleRoll(program, item, original, { skipBalanceCheck: true }),
+    /confirmed cycle 8, phase completion.*confirmation timed out/)
+  assert.equal(confirmations, 1)
+  const result = await processPoolCycleRoll(program, item, completing, { skipBalanceCheck: true })
+  assert.equal(result.tx, 'completed')
+  assert.equal(result.costs.plannedOperations, '8')
+  assert.equal(result.costs.estimatedRebate, '2000000')
+  assert.equal(result.costs.completedOperations, '8')
+  assert.equal(result.costs.confirmedRebate, '2000000')
+  assert.equal(result.costs.rentPayer, completing.publicKey.toBase58())
+  assert.equal(memberCalls, 1)
 })

@@ -12,6 +12,7 @@ import { ChainInspector } from './ChainInspector'
 import { NetworkSwitcher } from './NetworkSwitcher'
 import { NETWORK_LABELS } from './network'
 import { CopilotPanel } from './CopilotPanel'
+import { actionReview } from './rollover'
 import { GovernanceView } from './GovernanceView'
 import { AutomationDeployerRegistry, AutomationPanel } from './AutomationPanel'
 import { PeopleView } from './PeopleView'
@@ -184,6 +185,29 @@ export function App() {
     return () => { disposed = true }
   }, [openInvitePool, wallet.network, wallet.programId, wallet.endpoint, loadingPools, poolSnapshot.source, poolSource, onChainPools])
 
+
+  const openedAction = useRef(false)
+  useEffect(() => {
+    if (openedAction.current || !onChainPools.length || loadingPools) return
+    try {
+      const review = actionReview(window.location.search)
+      if (!review) return
+      const match = onChainPools.find(item => item.address === review.pool)
+      if (!match) return setNotice('The linked pool is unavailable on this network.')
+      if (review.wallet && wallet.publicKey !== review.wallet) {
+        setNotice('Connect the wallet specified in the link to review this action.')
+        return
+      }
+      openedAction.current = true
+      setSelected(match)
+      setPoolTab(review.tab)
+      setView('pool')
+      setNotice('')
+    } catch (error) {
+      openedAction.current = true
+      setNotice(error instanceof Error ? error.message : String(error))
+    }
+  }, [onChainPools, wallet.publicKey, loadingPools])
 
   const goPool = (pool: PoolItem, tab: PoolTab = 'overview') => {
     setSelected(pool)
@@ -680,7 +704,7 @@ function PoolHealth({ pool }: { pool: PoolItem }) {
     {!metrics.isClosing && metrics.isLocked && <p className="pool-warning" role="status">Pool locked. Quorum was missed at cycle evaluation, so spending and governance actions are restricted.</p>}
     {!metrics.isClosing && !metrics.isLocked && !health.satisfied && <p className="pool-warning" role="status">Funded participation is below quorum. The next cycle evaluation may lock the pool.</p>}
     {!metrics.isClosing && metrics.isLocked && health.cyclesUntilAutoClose !== null && <p className="pool-warning" role="status">Auto-close after {health.cyclesUntilAutoClose.toString()} more consecutive locked cycles.</p>}
-    {metrics.rolloverCursor && <p role="status">Cycle rollover is in progress.</p>}
+    {(metrics.scanningWithdrawals || metrics.rolloverCursor) && <p role="status">Cycle rollover is in progress.</p>}
     <div className="pool-chain-grid">
       <div className="chain-spec"><small>Funded participation</small><strong>{metrics.fundedMemberCount} / {memberCount} ({(health.participationBps / 100).toFixed(2)}%)</strong></div>
       <div className="chain-spec"><small>Current quorum</small><strong>{health.satisfied ? 'Satisfied' : 'Below minimum'}</strong></div>

@@ -10,6 +10,7 @@ import { memberAddress, programId, proposalAddress, proposalBytes, memberBytes, 
 
 function snapshot(): GovernanceSnapshot {
   const pool = poolFromAccount(poolAddress,poolBytes({ locked:false }).toString('base64'),'100000000')
+  pool.metrics.withdrawalReserve = 0n
   pool.voteThreshold=5001;pool.metrics!.fundedMemberCount=3;pool.metrics!.votingMemberCount=3
   return { pool, now:1_790_000_000n, members:[decodeVotingMember(memberAddress,memberBytes())],proposals:[decodeProposal(proposalAddress,proposalBytes())], withdrawals:[], receipts:[] }
 }
@@ -17,7 +18,7 @@ test('closure preparation rejects an incomplete member chain before sending a tr
   const owner = new PublicKey(programId)
   const pool = new PublicKey(poolAddress)
   const vault = new PublicKey(snapshot().pool.vault)
-  const data = Buffer.alloc(657)
+  const data = Buffer.alloc(665)
   const connection = {
     getAccountInfo: async () => ({ owner, data, executable: false, lamports: 1, rentEpoch: 0 }),
   }
@@ -155,9 +156,13 @@ test('automation installation, invoke, uninstall, and vault actions bind specs, 
 
   const inst = s.installations[0]
   const spender = automationSpenderId(programId, inst)
-  const limit = { ...proposal, action: { kind: 'SetSpenderLimit' as const, member: spender, cap: 3_000_000n } }
+  const limit = { ...proposal, actionBinding: inst.address, action: { kind: 'SetSpenderLimit' as const, member: spender, cap: 3_000_000n } }
   assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal: limit }), /inactive/)
   inst.status = 'Active'
+  const staleUninstall = { ...proposal, actionBinding: creator,
+    action: { kind: 'UninstallAutomation' as const, installation: inst.address } }
+  assert.throws(() => buildGovernanceTransaction(programId, creator, s,
+    { kind: 'execute', proposal: staleUninstall }), /earlier installation/)
   const grant = buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal: limit }).instructions[0]
   assert.equal(grant.keys[3].pubkey.toBase58(), inst.address)
   assert.equal(grant.keys[4].pubkey.toBase58(), inst.implementationProgram)
@@ -466,4 +471,27 @@ test('member lifecycle actions build valid instructions and escalate invalid par
  s.members[0].claimableSurplusEscrow=5_000_000n
  const evictionTx=buildGovernanceTransaction(programId,creator,s,{kind:'claim_eviction_refund'})
  assert.deepEqual(evictionTx.instructions[0].data.subarray(0,8),createHash('sha256').update('global:claim_eviction_refund').digest().subarray(0,8))
+})
+
+test('only capped requests can be spent manually and scans block changes even in testing pools', () => {
+  const s = snapshot()
+  const capped = decodeWithdrawal(proposalAddress, withdrawalBytes({ requiresProposal: false }))
+  s.withdrawals = [capped]
+  const spend = { kind: 'spend', request: capped.address } as const
+  const [ix] = buildGovernanceTransaction(programId, creator, s, spend).instructions
+  assert.deepEqual(ix.data, createHash('sha256').update('global:spend').digest().subarray(0, 8))
+  assert.equal(ix.keys.at(-1)?.pubkey.toBase58(), programId)
+  s.pool.metrics.scanningWithdrawals = true
+  assert.equal(proposalEligibility(s.pool, s.proposals[0], s.now).cycleCurrent, false)
+  assert.throws(() => buildGovernanceTransaction(programId, creator, s, spend), /Finish cycle rollover/)
+  assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'leave_pool' }), /Finish cycle rollover/)
+  s.pool.metrics.scanningWithdrawals = false
+  s.pool.metrics.pendingApprovals = 1n
+  const close = { ...s.proposals[0], state: 'Executable' as const, executableCycle: 9n }
+  assert.equal(proposalEligibility(s.pool, close, s.now).canExecute, false)
+  s.pool.metrics.pendingApprovals = 0n
+  assert.equal(proposalEligibility(s.pool, close, s.now).canExecute, true)
+  s.withdrawals = [{ ...capped, requiresProposal: true, retryProposal: 7n }]
+  assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'create',
+    action: { kind: 'ApproveWithdrawal', request: capped.address } }), /automatic replacement vote/)
 })

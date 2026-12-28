@@ -1,5 +1,7 @@
 import { Connection, PublicKey, type AccountInfo, type VersionedTransactionResponse } from '@solana/web3.js'
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { DISCRIMINATORS, readProgress, decodeWithdrawal, failureReasons } from '../../../extensions/comfi-mcp/src/rollover'
+import { formatExactUsdc as usdc } from './solana'
 import { CopyAddress } from './CopyAddress'
 import { fromBase58 } from './in-browser-wallet'
 import { NETWORK_LABELS } from './network'
@@ -15,19 +17,36 @@ type Deployment = {
   configStatus: string
 }
 type LookupResult =
-  | { kind: 'account'; address: string; account: AccountInfo<Buffer>; slot: number }
+  | { kind: 'account'; address: string; account: AccountInfo<Buffer>; slot: number; settlement?: string }
   | { kind: 'transaction'; signature: string; transaction: VersionedTransactionResponse }
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
 
-async function inspect(connection: Connection, { kind, input }: Lookup): Promise<LookupResult> {
+function inspectProgramAccount(program: PublicKey, address: PublicKey, account: AccountInfo<Buffer>) {
+  if (!program.equals(account.owner)) return
+  const data = account.data
+  if (DISCRIMINATORS.RolloverProgress.every((v, i) => data[i] === v)) {
+    const pool = new PublicKey(data.subarray(8, 40)).toBase58()
+    const state = readProgress(program, pool, [{ pubkey: address, account }])!
+    return `Rollover · ${state.phase} · Cycle ${state.endingCycle} · ${state.pendingOperations} pending operations · ${usdc(state.reservedRebate)} reserved`
+      + (state.lastCompletedCycle !== null ? ` · Cycle ${state.lastCompletedCycle} paid ${usdc(state.lastRebatePaid)} for ${state.lastCompletedOperations} operations` : '')
+  }
+  if (DISCRIMINATORS.WithdrawalRequest.every((v, i) => data[i] === v)) {
+    const request = decodeWithdrawal(address.toBase58(), data)
+    return `Withdrawal #${request.id} · ${request.status} · ${usdc(request.amount)} · ${request.requiresProposal ? 'Rollover only' : 'Capped spend'}`
+      + (request.failure ? ` · ${failureReasons[request.failure]}` : '')
+      + (request.retryProposal !== null ? ` · Fresh vote #${request.retryProposal}` : '')
+  }
+}
+
+async function inspect(connection: Connection, { kind, input }: Lookup, program: PublicKey): Promise<LookupResult> {
   if (kind === 'account') {
     const address = new PublicKey(input)
     const { context, value } = await connection.getAccountInfoAndContext(address, 'confirmed')
     if (!value) throw new Error('Account not found on the selected network.')
-    return { kind, address: address.toBase58(), account: value, slot: context.slot }
+    return { kind, address: address.toBase58(), account: value, slot: context.slot, settlement: inspectProgramAccount(program, address, value) }
   }
 
   if (input.length > 88 || fromBase58(input).length !== 64) {
@@ -71,11 +90,11 @@ export function ChainInspector() {
   useEffect(() => {
     if (!lookup) return
     let active = true
-    void inspect(connection, lookup).then(value => {
+    void inspect(connection, lookup, program).then(value => {
       if (active) setResult({ value })
     }, error => { if (active) setResult({ error: errorMessage(error) }) })
     return () => { active = false }
-  }, [connection, lookup])
+  }, [connection, lookup, program])
 
   function submitLookup(event: FormEvent) {
     event.preventDefault()
@@ -163,6 +182,7 @@ function InspectionResult({ result }: { result: LookupResult }) {
       <div><dt>Balance</dt><dd>{Number.isSafeInteger(account.lamports) ? `${account.lamports.toLocaleString()} lamports` : 'Outside the supported integer range'}</dd></div>
       <div><dt>Executable</dt><dd>{account.executable ? 'Yes' : 'No'}</dd></div>
       <div><dt>Observed slot</dt><dd>{slot.toLocaleString()}</dd></div>
+      {result.settlement && <div className="inspector-wide"><dt>Settlement</dt><dd>{result.settlement}</dd></div>}
       <div><dt>Data size</dt><dd>{account.data.length.toLocaleString()} bytes</dd></div>
       {account.data.length > 0 && <div className="inspector-wide">
         <dt>First {Math.min(64, account.data.length)} data bytes (hex)</dt>
@@ -177,6 +197,7 @@ function InspectionResult({ result }: { result: LookupResult }) {
       <div className="inspector-wide"><dt>Signature</dt><dd><CopyAddress address={signature} label="transaction signature" /></dd></div>
       <div><dt>Slot</dt><dd>{slot.toLocaleString()}</dd></div>
       <div><dt>Execution</dt><dd>{meta ? (meta.err ? 'Failed' : 'Succeeded') : 'Metadata unavailable'}</dd></div>
+      <div><dt>SOL fee payer</dt><dd><CopyAddress address={transaction.transaction.message.staticAccountKeys[0].toBase58()} label="fee payer" /></dd></div>
       {meta && <div><dt>Fee</dt><dd>{meta.fee.toLocaleString()} lamports</dd></div>}
       {meta?.err && <div className="inspector-wide"><dt>Transaction error</dt><dd><code>{JSON.stringify(meta.err)}</code></dd></div>}
     </dl>

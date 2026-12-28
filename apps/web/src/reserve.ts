@@ -6,10 +6,10 @@ import { sha256 } from './user-account.ts'
 // SPACE constants. Simulation alone cannot price creation for an unfunded payer.
 const allocations: Record<string, [number, number][]> = {
   create_user: [[2, 102], [3, 74], [4, 107]],
-  create_pool: [[4, 657], [5, 165], [7, 317]],
+  create_pool: [[4, 665], [5, 165], [7, 317]],
   join_pool: [[5, 317]], deposit: [],
   execute_admit_member: [[5, 317]],
-  create_proposal: [[3, 201]], vote: [[4, 74]],
+  create_proposal: [[3, 234]], vote: [[4, 74]],
   execute_spender_limit: [[4, 97]], execute_automation_spender_limit: [[6, 97]],
   create_deployer: [[1, 495]], deploy_automation: [[3, 692]],
   publish_automation_deployer: [[5, 464]], prepare_automation_installation: [[7, 493]],

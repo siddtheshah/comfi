@@ -473,3 +473,22 @@ test('processCopilotQuery escalates on empty or non-string query', () => {
     message: /Missing or empty query string/,
   })
 })
+
+test('Copilot never offers standalone execution for an approved withdrawal', () => {
+  for (const actionType of ['ApproveWithdrawal', 'approve_withdrawal']) {
+    const pool: CopilotPoolSnapshot = {
+      id: 'a', name: 'Pool', memberCount: 3, memberCap: 4, currentCycle: 7,
+      proposals: [{ id: 3, actionType, state: 'Executable', yesVotes: 3, noVotes: 0, voteThreshold: 2,
+        isPassed: true, isExecutable: true, isRoutine: true }],
+    }
+    for (const tier of ['advisory', 'supervised', 'autonomous'] as const) {
+      const config = { ...DEFAULT_COPILOT_CONFIG, tier }
+      assert.ok(!evaluatePoolGovernance(pool, config).some(d => d.actionType === 'execute_proposal'))
+      for (const query of ['execute', 'show pending proposals']) {
+        const result = processCopilotQuery(query, pool, config)
+        assert.match(result.text, /eligible rollover/)
+        assert.equal(result.actionSuggestion, undefined)
+      }
+    }
+  }
+})

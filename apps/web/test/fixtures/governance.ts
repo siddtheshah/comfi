@@ -43,7 +43,7 @@ export function withdrawalBytes({ id = 0n, amount = 5_000_000n, recipient = crea
   const w = writer('WithdrawalRequest')
   w.key(poolAddress); w.u64(id); w.key(memberAddress); w.key(recipient); w.u64(amount)
   for (let i = 0; i < 32; i++) w.byte(justification)
-  w.byte(+requiresProposal); w.byte(status); w.byte(255)
+  w.byte(+requiresProposal); w.byte(status); w.byte(255); w.zeros(5)
   return w.result()
 }
 

@@ -108,7 +108,7 @@ test('deposit rejects invalid amounts, nonmembers, inactive accounts, and insuff
   await assert.rejects(build(connection, programId, creator, snapshot({ closing: true }), 'deposit', '1'), { message: 'This pool is closing.' })
   const overdue = snapshot({ cursor: true })
   overdue.pool.testingEnabled = false
-  await assert.rejects(build(connection, programId, creator, overdue, 'deposit', '1'), { message: 'Wait for the overdue cycle to roll before funding the pool.' })
+  await assert.rejects(build(connection, programId, creator, overdue, 'deposit', '1'), { message: 'Finish cycle rollover before funding the pool.' })
 })
 
 test('deposit capacity consumes stale surplus only for unpaused members at the next cycle', async () => {

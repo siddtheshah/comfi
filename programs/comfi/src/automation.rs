@@ -856,6 +856,10 @@ pub fn prepare_installation(ctx: Context<PrepareAutomationInstallation>) -> Resu
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
     pool.ensure_not_locked()?;
 
+    require!(
+        !pool.scanning_withdrawals && pool.rollover_cursor.is_none(),
+        ComfiError::CycleRollRequired
+    );
     let deployer_header = AutomationDeployerHeader::read_from_account(
         &ctx.accounts.deployer.to_account_info(),
         &ctx.accounts.deployer_program.to_account_info(),
@@ -1220,6 +1224,7 @@ pub fn create_automation_proposal(
     proposal.execution_mode = installation.governance.execution_mode;
     proposal.vote_threshold = installation.governance.vote_threshold;
     proposal.target_is_voter = false;
+    proposal.action_binding = None;
 
     pool.next_proposal_id = pool
         .next_proposal_id
@@ -1288,377 +1293,526 @@ fn invoke_lifecycle_hook<'info>(
     Ok(())
 }
 
-pub fn execute_install<'info>(
-    ctx: Context<'info, ExecuteInstallAutomation<'info>>,
-) -> Result<()> {
-    let pool = &ctx.accounts.pool;
+/// Standalone execution is still limited to the current, open cycle. Rollover
+/// checks its own immutable cycle and cutoff before entering the shared logic.
+fn require_standalone(pool: &Pool, proposal: &Proposal) -> Result<()> {
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
     pool.ensure_not_locked()?;
     pool.ensure_cycle_current()?;
-    let proposal = &mut ctx.accounts.proposal;
-    assert_executable(proposal, pool)?;
+    assert_executable(proposal, pool)
+}
 
-    let ProposalAction::InstallAutomation {
-        installation: expected_inst,
-        spec_hash,
-    } = proposal.action
-    else {
-        return err!(ComfiError::WrongProposalAction);
-    };
-    let installation = &mut ctx.accounts.installation;
+struct LifecycleAccounts<'a, 'info> {
+    parent_deployer: &'a AccountInfo<'info>,
+    deployer_program: &'a AccountInfo<'info>,
+    instance: &'a AccountInfo<'info>,
+}
+
+struct Dispatch<'a, 'info> {
+    program: &'a AccountInfo<'info>,
+    program_data: Option<&'a AccountInfo<'info>>,
+    authority: &'a AccountInfo<'info>,
+    lifecycle: Option<LifecycleAccounts<'a, 'info>>,
+    extras: &'a [AccountInfo<'info>],
+}
+
+impl<'a, 'info> Dispatch<'a, 'info> {
+    fn validate(
+        &self,
+        installation: &Account<AutomationInstallation>,
+        spec: &AutomationProposalSpecArgs,
+    ) -> Result<(u64, Option<Pubkey>)> {
+        require_keys_eq!(
+            self.program.key(),
+            installation.implementation_program,
+            ComfiError::InvalidAutomationProgram
+        );
+        let (dispatch, bump) = Pubkey::find_program_address(
+            &[AUTOMATION_DISPATCH_SEED, installation.key().as_ref()],
+            &crate::ID,
+        );
+        require!(
+            self.authority.key() == dispatch && installation.dispatch_authority_bump == bump,
+            ComfiError::Unauthorized
+        );
+        if spec.kind != AutomationSpecKind::Invoke {
+            let lifecycle = self
+                .lifecycle
+                .as_ref()
+                .ok_or(ComfiError::InvalidAutomationInstance)?;
+            require_keys_eq!(
+                lifecycle.parent_deployer.key(),
+                installation.parent_deployer,
+                ComfiError::InvalidAutomationDeployer
+            );
+            require_keys_eq!(
+                lifecycle.deployer_program.key(),
+                installation.deployer_program,
+                ComfiError::InvalidAutomationProgram
+            );
+            require!(
+                lifecycle.instance.key() == installation.instance
+                    && lifecycle.instance.is_writable
+                    && lifecycle.parent_deployer.is_writable,
+                ComfiError::InvalidAutomationInstance
+            );
+        }
+        inspect_program_deployment(self.program, self.program_data)
+    }
+
+    fn configure(
+        &self,
+        pool: Pubkey,
+        installation: &Account<AutomationInstallation>,
+        spec: &AutomationProposalSpecArgs,
+    ) -> Result<()> {
+        let lifecycle = self
+            .lifecycle
+            .as_ref()
+            .ok_or(ComfiError::InvalidAutomationInstance)?;
+        let mut data = Vec::with_capacity(8 + 32 + 4 + spec.config_bytes.len());
+        if spec.kind == AutomationSpecKind::Install {
+            AutomationDeployerHeader::read_from_account(
+                lifecycle.parent_deployer,
+                lifecycle.deployer_program,
+                self.program,
+            )?;
+            let (_, authority) = AutomationHeader::read_from_account(
+                lifecycle.instance,
+                &pool,
+                &installation.parent_deployer,
+                &installation.deployer_program,
+                &installation.implementation_program,
+            )?;
+            require_keys_eq!(
+                authority,
+                installation.instance_authority,
+                ComfiError::InvalidAutomationInstance
+            );
+            data.extend_from_slice(&instruction_discriminator("automation_install"));
+            pool.serialize(&mut data)?;
+        } else {
+            data.extend_from_slice(&instruction_discriminator("automation_configure"));
+        }
+        spec.config_bytes.serialize(&mut data)?;
+        invoke_lifecycle_hook(
+            self.program,
+            lifecycle.instance,
+            lifecycle.parent_deployer,
+            lifecycle.deployer_program,
+            self.authority,
+            installation.key(),
+            installation.dispatch_authority_bump,
+            data,
+            self.extras,
+        )?;
+        let (post, _) = AutomationHeader::read_from_account(
+            lifecycle.instance,
+            &pool,
+            &installation.parent_deployer,
+            &installation.deployer_program,
+            &installation.implementation_program,
+        )?;
+        require!(post.installed, ComfiError::InvalidAutomationInstance);
+        Ok(())
+    }
+
+    fn invoke(
+        &self,
+        pool: &Account<Pool>,
+        installation: &Account<AutomationInstallation>,
+        spec: &AutomationProposalSpecArgs,
+    ) -> Result<()> {
+        let dispatch_key = self.authority.key();
+        let inst_key = installation.key();
+        let signer_seeds: &[&[u8]] = &[
+            AUTOMATION_DISPATCH_SEED,
+            inst_key.as_ref(),
+            &[installation.dispatch_authority_bump],
+        ];
+        for call in &spec.calls {
+            let mut metas = Vec::with_capacity(call.accounts.len() + 1);
+            let mut infos = Vec::with_capacity(call.accounts.len() + 2);
+            metas.push(AccountMeta::new_readonly(dispatch_key, true));
+            infos.push(self.authority.clone());
+            for role in &call.accounts {
+                require!(
+                    role.pubkey != dispatch_key,
+                    ComfiError::InvalidAutomationSpec
+                );
+                let matched = self
+                    .extras
+                    .iter()
+                    .find(|acc| *acc.key == role.pubkey)
+                    .ok_or(ComfiError::ProposalTargetMismatch)?;
+                if role.is_writable {
+                    require!(
+                        role.pubkey != pool.key()
+                            && role.pubkey != pool.vault
+                            && role.pubkey != pool.global
+                            && matched.is_writable
+                            && *matched.owner != crate::ID,
+                        ComfiError::Unauthorized
+                    );
+                    metas.push(AccountMeta::new(role.pubkey, false));
+                } else {
+                    metas.push(AccountMeta::new_readonly(role.pubkey, false));
+                }
+                infos.push(matched.clone());
+            }
+            infos.push(self.program.clone());
+            let ix = Instruction {
+                program_id: installation.implementation_program,
+                accounts: metas,
+                data: call.instruction_data.clone(),
+            };
+            invoke_signed(&ix, &infos, &[signer_seeds])?;
+        }
+        Ok(())
+    }
+}
+
+/// Only a successful read of the approved accounts can establish staleness.
+/// Missing accounts, mismatches and CPI failures always abort the transaction.
+fn stale_approval(
+    installation: &AutomationInstallation,
+    spec: &AutomationProposalSpecArgs,
+    live_slot: u64,
+    cutoff: i64,
+) -> Option<ComfiError> {
+    let active = installation.status == AutomationInstallationStatus::Active;
+    if active == (spec.kind == AutomationSpecKind::Install) {
+        return Some(ComfiError::InvalidAutomationInstallation);
+    }
+    if spec.expected_generation != installation.generation
+        || (spec.kind != AutomationSpecKind::Install
+            && spec.expected_config_revision != installation.config_revision)
+        || (spec.kind == AutomationSpecKind::Invoke
+            && spec.approved_deployment_slot != installation.approved_deployment_slot)
+    {
+        return Some(ComfiError::StaleAutomationProposal);
+    }
+    if spec.kind == AutomationSpecKind::Invoke && (spec.expires_at <= 0 || cutoff > spec.expires_at)
+    {
+        return Some(ComfiError::AutomationProposalExpired);
+    }
+    if live_slot != spec.approved_deployment_slot {
+        return Some(if spec.kind == AutomationSpecKind::Invoke {
+            ComfiError::AutomationDeploymentSuspended
+        } else {
+            ComfiError::StaleAutomationProposal
+        });
+    }
+    None
+}
+
+fn approved_spec(action: ProposalAction) -> Result<(Pubkey, [u8; 32], AutomationSpecKind)> {
+    match action {
+        ProposalAction::InstallAutomation {
+            installation,
+            spec_hash,
+        } => Ok((installation, spec_hash, AutomationSpecKind::Install)),
+        ProposalAction::ConfigureAutomation {
+            installation,
+            spec_hash,
+        } => Ok((installation, spec_hash, AutomationSpecKind::Configure)),
+        ProposalAction::InvokeAutomation {
+            installation,
+            spec_hash,
+        } => Ok((installation, spec_hash, AutomationSpecKind::Invoke)),
+        _ => err!(ComfiError::WrongProposalAction),
+    }
+}
+
+#[inline(never)]
+fn execute_spec(
+    pool: &Account<Pool>,
+    proposal: &mut Account<Proposal>,
+    installation: &mut Account<AutomationInstallation>,
+    staged: &Account<AutomationProposalSpec>,
+    dispatch: Dispatch,
+    rollover_cutoff: Option<i64>,
+) -> Result<bool> {
+    let (expected, hash, kind) = approved_spec(proposal.action)?;
     require_keys_eq!(
-        expected_inst,
+        expected,
         installation.key(),
         ComfiError::ProposalTargetMismatch
     );
+    let spec = &staged.spec;
+    let expected_spec = Pubkey::find_program_address(
+        &[AUTOMATION_SPEC_SEED, pool.key().as_ref(), &hash],
+        &crate::ID,
+    )
+    .0;
     require!(
-        installation.status != AutomationInstallationStatus::Active,
-        ComfiError::InvalidAutomationInstallation
-    );
-
-    let spec_acc = &ctx.accounts.proposal_spec;
-    require!(
-        spec_acc.spec_hash == spec_hash
-            && spec_acc.spec.kind == AutomationSpecKind::Install
-            && spec_acc.spec.installation == installation.key(),
+        staged.key() == expected_spec
+            && staged.pool == pool.key()
+            && staged.spec_hash == hash
+            && spec.kind == kind
+            && spec.installation == expected,
         ComfiError::InvalidAutomationSpec
     );
-    require!(
-        spec_acc.spec.expected_generation == installation.generation,
-        ComfiError::StaleAutomationProposal
-    );
-
-    require_keys_eq!(
-        ctx.accounts.parent_deployer.key(),
-        installation.parent_deployer,
-        ComfiError::InvalidAutomationDeployer
-    );
-    require_keys_eq!(
-        ctx.accounts.deployer_program.key(),
-        installation.deployer_program,
-        ComfiError::InvalidAutomationProgram
-    );
-    require_keys_eq!(
-        ctx.accounts.implementation_program.key(),
-        installation.implementation_program,
-        ComfiError::InvalidAutomationProgram
-    );
-    require_keys_eq!(
-        ctx.accounts.instance.key(),
-        installation.instance,
-        ComfiError::InvalidAutomationInstance
-    );
-
-    let _deployer_header = AutomationDeployerHeader::read_from_account(
-        &ctx.accounts.parent_deployer.to_account_info(),
-        &ctx.accounts.deployer_program.to_account_info(),
-        &ctx.accounts.implementation_program.to_account_info(),
-    )?;
-    let (live_slot, upgrade_auth) = inspect_program_deployment(
-        &ctx.accounts.implementation_program.to_account_info(),
-        ctx.accounts.implementation_program_data.as_deref(),
-    )?;
-    require!(
-        live_slot == spec_acc.spec.approved_deployment_slot,
-        ComfiError::StaleAutomationProposal
-    );
-    let (_, verified_authority) = AutomationHeader::read_from_account(
-        &ctx.accounts.instance.to_account_info(),
-        &pool.key(),
-        &installation.parent_deployer,
-        &installation.deployer_program,
-        &installation.implementation_program,
-    )?;
-    require_keys_eq!(
-        verified_authority,
-        installation.instance_authority,
-        ComfiError::InvalidAutomationInstance
-    );
-
-    let mut cpi_data = Vec::with_capacity(8 + 32 + 4 + spec_acc.spec.config_bytes.len());
-    cpi_data.extend_from_slice(&instruction_discriminator("automation_install"));
-    pool.key().serialize(&mut cpi_data)?;
-    spec_acc.spec.config_bytes.serialize(&mut cpi_data)?;
-
-    let inst_key = installation.key();
-    let dispatch_bump = installation.dispatch_authority_bump;
-    invoke_lifecycle_hook(
-        &ctx.accounts.implementation_program.to_account_info(),
-        &ctx.accounts.instance.to_account_info(),
-        &ctx.accounts.parent_deployer.to_account_info(),
-        &ctx.accounts.deployer_program.to_account_info(),
-        &ctx.accounts.dispatch_authority.to_account_info(),
-        inst_key,
-        dispatch_bump,
-        cpi_data,
-        ctx.remaining_accounts,
-    )?;
-
-    let (post_header, _) = AutomationHeader::read_from_account(
-        &ctx.accounts.instance.to_account_info(),
-        &pool.key(),
-        &installation.parent_deployer,
-        &installation.deployer_program,
-        &installation.implementation_program,
-    )?;
-    require!(
-        post_header.installed,
-        ComfiError::InvalidAutomationInstance
-    );
-
-    let next_generation = installation
-        .generation
-        .checked_add(1)
-        .ok_or(ComfiError::MathOverflow)?;
-    let config_hash = sha256_bytes(&spec_acc.spec.config_bytes);
-
-    installation.status = AutomationInstallationStatus::Active;
-    installation.approved_deployment_slot = live_slot;
-    installation.program_upgrade_authority = upgrade_auth;
-    installation.generation = next_generation;
-    installation.config_revision = 1;
-    installation.config_hash = config_hash;
-    installation.governance = match spec_acc.spec.governance {
-        Some(gov_args) => gov_args.into_governance(0)?,
-        None => AutomationGovernanceConfig::default_for_pool(pool),
+    spec.validate(hash)?;
+    let (live_slot, upgrade_auth) = dispatch.validate(installation, spec)?;
+    let cutoff = match rollover_cutoff {
+        Some(timestamp) => timestamp,
+        None => Clock::get()?.unix_timestamp,
     };
-    installation.originating_proposal = proposal.key();
+    if let Some(reason) = stale_approval(installation, spec, live_slot, cutoff) {
+        if rollover_cutoff.is_some() {
+            return Ok(false);
+        }
+        return Err(reason.into());
+    }
+
+    match kind {
+        AutomationSpecKind::Install => {
+            dispatch.configure(pool.key(), installation, spec)?;
+            installation.status = AutomationInstallationStatus::Active;
+            installation.generation = installation
+                .generation
+                .checked_add(1)
+                .ok_or(ComfiError::MathOverflow)?;
+            installation.config_revision = 1;
+            installation.config_hash = sha256_bytes(&spec.config_bytes);
+            installation.governance = match spec.governance {
+                Some(gov_args) => gov_args.into_governance(0)?,
+                None => AutomationGovernanceConfig::default_for_pool(pool),
+            };
+            installation.originating_proposal = proposal.key();
+        }
+        AutomationSpecKind::Configure => {
+            if spec.update_config {
+                dispatch.configure(pool.key(), installation, spec)?;
+                installation.config_revision = installation
+                    .config_revision
+                    .checked_add(1)
+                    .ok_or(ComfiError::MathOverflow)?;
+                installation.config_hash = sha256_bytes(&spec.config_bytes);
+            }
+            if let Some(gov_args) = spec.governance {
+                installation.governance =
+                    gov_args.into_governance(installation.governance.pending_proposals)?;
+            }
+        }
+        AutomationSpecKind::Invoke => dispatch.invoke(pool, installation, spec)?,
+    }
+    if kind != AutomationSpecKind::Invoke {
+        installation.approved_deployment_slot = live_slot;
+        installation.program_upgrade_authority = upgrade_auth;
+    }
     proposal.state = ProposalState::Executed;
+    Ok(true)
+}
+
+pub fn execute_install<'info>(ctx: Context<'info, ExecuteInstallAutomation<'info>>) -> Result<()> {
+    let a = ctx.accounts;
+    require_standalone(&a.pool, &a.proposal)?;
+    require!(
+        matches!(a.proposal.action, ProposalAction::InstallAutomation { .. }),
+        ComfiError::WrongProposalAction
+    );
+    execute_spec(
+        &a.pool,
+        &mut a.proposal,
+        &mut a.installation,
+        &a.proposal_spec,
+        Dispatch {
+            program: &a.implementation_program,
+            program_data: a.implementation_program_data.as_deref(),
+            authority: &a.dispatch_authority,
+            lifecycle: Some(LifecycleAccounts {
+                parent_deployer: &a.parent_deployer,
+                deployer_program: &a.deployer_program,
+                instance: &a.instance,
+            }),
+            extras: ctx.remaining_accounts,
+        },
+        None,
+    )?;
     Ok(())
 }
 
 pub fn execute_configure<'info>(
     ctx: Context<'info, ExecuteConfigureAutomation<'info>>,
 ) -> Result<()> {
-    let pool = &ctx.accounts.pool;
-    require!(!pool.is_closing, ComfiError::PoolIsClosing);
-    pool.ensure_not_locked()?;
-    pool.ensure_cycle_current()?;
-    let proposal = &mut ctx.accounts.proposal;
-    assert_executable(proposal, pool)?;
-
-    let ProposalAction::ConfigureAutomation {
-        installation: expected_inst,
-        spec_hash,
-    } = proposal.action
-    else {
-        return err!(ComfiError::WrongProposalAction);
-    };
-    let installation = &mut ctx.accounts.installation;
-    require_keys_eq!(
-        expected_inst,
-        installation.key(),
-        ComfiError::ProposalTargetMismatch
-    );
+    let a = ctx.accounts;
+    require_standalone(&a.pool, &a.proposal)?;
     require!(
-        installation.status == AutomationInstallationStatus::Active,
-        ComfiError::InvalidAutomationInstallation
+        matches!(
+            a.proposal.action,
+            ProposalAction::ConfigureAutomation { .. }
+        ),
+        ComfiError::WrongProposalAction
     );
-
-    let spec_acc = &ctx.accounts.proposal_spec;
-    require!(
-        spec_acc.spec_hash == spec_hash
-            && spec_acc.spec.kind == AutomationSpecKind::Configure
-            && spec_acc.spec.installation == installation.key(),
-        ComfiError::InvalidAutomationSpec
-    );
-    require!(
-        spec_acc.spec.expected_generation == installation.generation
-            && spec_acc.spec.expected_config_revision == installation.config_revision,
-        ComfiError::StaleAutomationProposal
-    );
-
-    require_keys_eq!(
-        ctx.accounts.parent_deployer.key(),
-        installation.parent_deployer,
-        ComfiError::InvalidAutomationDeployer
-    );
-    require_keys_eq!(
-        ctx.accounts.deployer_program.key(),
-        installation.deployer_program,
-        ComfiError::InvalidAutomationProgram
-    );
-    require_keys_eq!(
-        ctx.accounts.implementation_program.key(),
-        installation.implementation_program,
-        ComfiError::InvalidAutomationProgram
-    );
-    require_keys_eq!(
-        ctx.accounts.instance.key(),
-        installation.instance,
-        ComfiError::InvalidAutomationInstance
-    );
-
-    let (live_slot, upgrade_auth) = inspect_program_deployment(
-        &ctx.accounts.implementation_program.to_account_info(),
-        ctx.accounts.implementation_program_data.as_deref(),
+    execute_spec(
+        &a.pool,
+        &mut a.proposal,
+        &mut a.installation,
+        &a.proposal_spec,
+        Dispatch {
+            program: &a.implementation_program,
+            program_data: a.implementation_program_data.as_deref(),
+            authority: &a.dispatch_authority,
+            lifecycle: Some(LifecycleAccounts {
+                parent_deployer: &a.parent_deployer,
+                deployer_program: &a.deployer_program,
+                instance: &a.instance,
+            }),
+            extras: ctx.remaining_accounts,
+        },
+        None,
     )?;
-    require!(
-        live_slot == spec_acc.spec.approved_deployment_slot,
-        ComfiError::StaleAutomationProposal
-    );
-
-    if spec_acc.spec.update_config {
-        let mut cpi_data = Vec::with_capacity(8 + 4 + spec_acc.spec.config_bytes.len());
-        cpi_data.extend_from_slice(&instruction_discriminator("automation_configure"));
-        spec_acc.spec.config_bytes.serialize(&mut cpi_data)?;
-        let inst_key = installation.key();
-        let dispatch_bump = installation.dispatch_authority_bump;
-        invoke_lifecycle_hook(
-            &ctx.accounts.implementation_program.to_account_info(),
-            &ctx.accounts.instance.to_account_info(),
-            &ctx.accounts.parent_deployer.to_account_info(),
-            &ctx.accounts.deployer_program.to_account_info(),
-            &ctx.accounts.dispatch_authority.to_account_info(),
-            inst_key,
-            dispatch_bump,
-            cpi_data,
-            ctx.remaining_accounts,
-        )?;
-        installation.config_revision = installation
-            .config_revision
-            .checked_add(1)
-            .ok_or(ComfiError::MathOverflow)?;
-        installation.config_hash = sha256_bytes(&spec_acc.spec.config_bytes);
-    }
-
-    if let Some(gov_args) = spec_acc.spec.governance {
-        let current_pending = installation.governance.pending_proposals;
-        installation.governance = gov_args.into_governance(current_pending)?;
-    }
-
-    installation.approved_deployment_slot = live_slot;
-    installation.program_upgrade_authority = upgrade_auth;
-    proposal.state = ProposalState::Executed;
     Ok(())
 }
 
-pub fn execute_invoke<'info>(
-    ctx: Context<'info, ExecuteInvokeAutomation<'info>>,
-) -> Result<()> {
-    let pool = &ctx.accounts.pool;
-    require!(!pool.is_closing, ComfiError::PoolIsClosing);
-    pool.ensure_not_locked()?;
-    pool.ensure_cycle_current()?;
-    let proposal = &mut ctx.accounts.proposal;
-    assert_executable(proposal, pool)?;
+pub fn execute_invoke<'info>(ctx: Context<'info, ExecuteInvokeAutomation<'info>>) -> Result<()> {
+    let a = ctx.accounts;
+    require_standalone(&a.pool, &a.proposal)?;
+    require!(
+        matches!(a.proposal.action, ProposalAction::InvokeAutomation { .. }),
+        ComfiError::WrongProposalAction
+    );
+    execute_spec(
+        &a.pool,
+        &mut a.proposal,
+        &mut a.installation,
+        &a.proposal_spec,
+        Dispatch {
+            program: &a.implementation_program,
+            program_data: a.implementation_program_data.as_deref(),
+            authority: &a.dispatch_authority,
+            lifecycle: None,
+            extras: ctx.remaining_accounts,
+        },
+        None,
+    )?;
+    Ok(())
+}
 
-    let ProposalAction::InvokeAutomation {
-        installation: expected_inst,
-        spec_hash,
-    } = proposal.action
-    else {
-        return err!(ComfiError::WrongProposalAction);
-    };
-    let installation = &ctx.accounts.installation;
-    require_keys_eq!(
-        expected_inst,
-        installation.key(),
-        ComfiError::ProposalTargetMismatch
+fn uninstall_is_current(installation: &AutomationInstallation, binding: Option<Pubkey>) -> bool {
+    installation.status == AutomationInstallationStatus::Active
+        && binding == Some(installation.originating_proposal)
+}
+
+fn revoke(installation: &mut AutomationInstallation, proposal: &mut Proposal) {
+    installation.status = AutomationInstallationStatus::Uninstalled;
+    installation.governance.pending_proposals = 0;
+    proposal.state = ProposalState::Executed;
+}
+
+/// No provider cleanup CPI at rollover. Governance revocation must remain
+/// possible even after the implementation has been upgraded or is unavailable.
+#[inline(never)]
+pub(crate) fn rollover_automation<'info>(
+    pool: &mut Account<'info, Pool>,
+    proposal: &mut Account<'info, Proposal>,
+    _payer: &Signer<'info>,
+    _system_program: &Program<'info, System>,
+    cutoff: i64,
+    accounts: &'info [AccountInfo<'info>],
+) -> Result<bool> {
+    let (first, rest) = accounts
+        .split_first()
+        .ok_or(ComfiError::InvalidAutomationInstallation)?;
+    let mut installation = Box::new(Account::<AutomationInstallation>::try_from(first)?);
+    let (key, bump) = Pubkey::find_program_address(
+        &[
+            AUTOMATION_INSTALLATION_SEED,
+            pool.key().as_ref(),
+            installation.instance.as_ref(),
+        ],
+        &crate::ID,
     );
     require!(
-        installation.status == AutomationInstallationStatus::Active,
+        first.is_writable
+            && first.key() == key
+            && installation.bump == bump
+            && installation.pool == pool.key(),
         ComfiError::InvalidAutomationInstallation
     );
-
-    let spec_acc = &ctx.accounts.proposal_spec;
-    require!(
-        spec_acc.spec_hash == spec_hash
-            && spec_acc.spec.kind == AutomationSpecKind::Invoke
-            && spec_acc.spec.installation == installation.key(),
-        ComfiError::InvalidAutomationSpec
-    );
-    require!(
-        spec_acc.spec.expected_generation == installation.generation
-            && spec_acc.spec.expected_config_revision == installation.config_revision
-            && spec_acc.spec.approved_deployment_slot == installation.approved_deployment_slot,
-        ComfiError::StaleAutomationProposal
-    );
-
-    let clock = Clock::get()?;
-    require!(
-        spec_acc.spec.expires_at > 0 && clock.unix_timestamp <= spec_acc.spec.expires_at,
-        ComfiError::AutomationProposalExpired
-    );
-
-    require_keys_eq!(
-        ctx.accounts.implementation_program.key(),
-        installation.implementation_program,
-        ComfiError::InvalidAutomationProgram
-    );
-    let (live_slot, _) = inspect_program_deployment(
-        &ctx.accounts.implementation_program.to_account_info(),
-        ctx.accounts.implementation_program_data.as_deref(),
-    )?;
-    require!(
-        live_slot == installation.approved_deployment_slot,
-        ComfiError::AutomationDeploymentSuspended
-    );
-
-    let dispatch_key = ctx.accounts.dispatch_authority.key();
-    let inst_key = installation.key();
-    let dispatch_bump = installation.dispatch_authority_bump;
-    let signer_seeds: &[&[u8]] = &[
-        AUTOMATION_DISPATCH_SEED,
-        inst_key.as_ref(),
-        &[dispatch_bump],
-    ];
-
-    for call in &spec_acc.spec.calls {
-        let mut metas = Vec::with_capacity(call.accounts.len() + 1);
-        let mut infos = Vec::with_capacity(call.accounts.len() + 2);
-        metas.push(AccountMeta::new_readonly(dispatch_key, true));
-        infos.push(ctx.accounts.dispatch_authority.to_account_info());
-
-        for role in &call.accounts {
-            require!(role.pubkey != dispatch_key, ComfiError::InvalidAutomationSpec);
-            if role.is_writable {
-                require!(
-                    role.pubkey != pool.key()
-                        && role.pubkey != pool.vault
-                        && role.pubkey != ctx.accounts.global.key(),
-                    ComfiError::Unauthorized
-                );
-            }
-            let matched = ctx
-                .remaining_accounts
-                .iter()
-                .find(|acc| *acc.key == role.pubkey)
-                .ok_or(ComfiError::ProposalTargetMismatch)?;
-            if role.is_writable {
-                require!(
-                    matched.is_writable && *matched.owner != crate::ID,
-                    ComfiError::Unauthorized
-                );
-                metas.push(AccountMeta::new(role.pubkey, false));
-            } else {
-                metas.push(AccountMeta::new_readonly(role.pubkey, false));
-            }
-            infos.push(matched.clone());
+    if let ProposalAction::UninstallAutomation {
+        installation: expected,
+    } = proposal.action
+    {
+        require_keys_eq!(expected, key, ComfiError::ProposalTargetMismatch);
+        require!(rest.is_empty(), ComfiError::InvalidAutomationInstallation);
+        if !uninstall_is_current(&installation, proposal.action_binding) {
+            return Ok(false);
         }
-        infos.push(ctx.accounts.implementation_program.to_account_info());
-        let ix = Instruction {
-            program_id: installation.implementation_program,
-            accounts: metas,
-            data: call.instruction_data.clone(),
+        revoke(&mut installation, proposal);
+    } else {
+        let [staged, program, data, authority, tail @ ..] = rest else {
+            return err!(ComfiError::InvalidAutomationSpec);
         };
-        invoke_signed(&ix, &infos, &[signer_seeds])?;
+        let staged = Box::new(Account::<AutomationProposalSpec>::try_from(staged)?);
+        let program_data = if *program.owner == bpf_loader::id() {
+            let placeholder = Pubkey::find_program_address(
+                &[program.key.as_ref()],
+                &bpf_loader_upgradeable::id(),
+            )
+            .0;
+            require_keys_eq!(
+                data.key(),
+                placeholder,
+                ComfiError::InvalidAutomationProgram
+            );
+            None
+        } else {
+            Some(data)
+        };
+        let (lifecycle, extras) = if staged.spec.kind == AutomationSpecKind::Invoke {
+            let mut roles = staged.spec.calls.iter().flat_map(|call| &call.accounts);
+            for acc in tail {
+                let role = roles.next().ok_or(ComfiError::ProposalTargetMismatch)?;
+                require!(
+                    role.pubkey == acc.key() && (!role.is_writable || acc.is_writable),
+                    ComfiError::ProposalTargetMismatch
+                );
+            }
+            require!(roles.next().is_none(), ComfiError::ProposalTargetMismatch);
+            (None, tail)
+        } else {
+            let [parent_deployer, deployer_program, instance] = tail else {
+                return err!(ComfiError::InvalidAutomationInstance);
+            };
+            (
+                Some(LifecycleAccounts {
+                    parent_deployer,
+                    deployer_program,
+                    instance,
+                }),
+                &tail[..0],
+            )
+        };
+        if !execute_spec(
+            pool,
+            proposal,
+            &mut installation,
+            &staged,
+            Dispatch {
+                program,
+                program_data,
+                authority,
+                lifecycle,
+                extras,
+            },
+            Some(cutoff),
+        )? {
+            return Ok(false);
+        }
     }
-
-    proposal.state = ProposalState::Executed;
-    Ok(())
+    installation.exit(&crate::ID)?;
+    Ok(true)
 }
 
 pub fn execute_uninstall<'info>(
     ctx: Context<'info, ExecuteUninstallAutomation<'info>>,
     invoke_provider_hook: bool,
 ) -> Result<()> {
-    let pool = &ctx.accounts.pool;
-    require!(!pool.is_closing, ComfiError::PoolIsClosing);
-    pool.ensure_not_locked()?;
-    pool.ensure_cycle_current()?;
     let proposal = &mut ctx.accounts.proposal;
-    assert_executable(proposal, pool)?;
+    require_standalone(&ctx.accounts.pool, proposal)?;
 
     let ProposalAction::UninstallAutomation {
         installation: expected_inst,
@@ -1673,7 +1827,7 @@ pub fn execute_uninstall<'info>(
         ComfiError::ProposalTargetMismatch
     );
     require!(
-        installation.status == AutomationInstallationStatus::Active,
+        uninstall_is_current(installation, proposal.action_binding),
         ComfiError::InvalidAutomationInstallation
     );
 
@@ -1736,9 +1890,7 @@ pub fn execute_uninstall<'info>(
         )?;
     }
 
-    installation.status = AutomationInstallationStatus::Uninstalled;
-    installation.governance.pending_proposals = 0;
-    proposal.state = ProposalState::Executed;
+    revoke(installation, proposal);
     Ok(())
 }
 
@@ -1971,6 +2123,98 @@ mod tests {
             inspect_program_deployment(&comfi_info, None).unwrap_err(),
             ComfiError::InvalidAutomationProgram.into()
         );
+    }
+
+    #[test]
+    fn stale_approvals_are_decided_from_the_committed_installation_and_cutoff() {
+        let mut installation = AutomationInstallation {
+            pool: Pubkey::new_unique(),
+            parent_deployer: Pubkey::new_unique(),
+            deployer_program: Pubkey::new_unique(),
+            implementation_program: Pubkey::new_unique(),
+            instance: Pubkey::new_unique(),
+            instance_authority: Pubkey::new_unique(),
+            dispatch_authority_bump: 0,
+            status: AutomationInstallationStatus::Active,
+            approved_deployment_slot: 12,
+            program_upgrade_authority: None,
+            generation: 4,
+            config_revision: 2,
+            config_hash: [0; 32],
+            governance: AutomationGovernanceConfig {
+                vote_threshold: 6667,
+                timelock_seconds: 0,
+                deadline_cycles: 1,
+                execution_mode: ExecutionMode::ThresholdMet,
+                max_pending_proposals: 1,
+                pending_proposals: 0,
+                proposal_rent_payer: Pubkey::new_unique(),
+            },
+            originating_proposal: Pubkey::new_unique(),
+            bump: 0,
+        };
+        let approved = Some(installation.originating_proposal);
+        assert!(uninstall_is_current(&installation, approved));
+        assert!(!uninstall_is_current(&installation, None));
+        installation.originating_proposal = Pubkey::new_unique();
+        assert!(!uninstall_is_current(&installation, approved));
+        let mut spec = AutomationProposalSpecArgs {
+            kind: AutomationSpecKind::Invoke,
+            installation: Pubkey::new_unique(),
+            expected_generation: 4,
+            expected_config_revision: 2,
+            approved_deployment_slot: 12,
+            expires_at: 500,
+            update_config: false,
+            config_bytes: vec![],
+            governance: None,
+            calls: vec![AutomationCallSpec {
+                instruction_data: vec![1],
+                accounts: vec![],
+            }],
+        };
+        assert!(stale_approval(&installation, &spec, 12, 500).is_none());
+        assert!(matches!(
+            stale_approval(&installation, &spec, 12, 501),
+            Some(ComfiError::AutomationProposalExpired)
+        ));
+        assert!(matches!(
+            stale_approval(&installation, &spec, 13, 500),
+            Some(ComfiError::AutomationDeploymentSuspended)
+        ));
+        spec.approved_deployment_slot = 13;
+        assert!(matches!(
+            stale_approval(&installation, &spec, 13, 500),
+            Some(ComfiError::StaleAutomationProposal)
+        ));
+        // An explicit configure vote may approve the new binary. The old
+        // configuration revision and generation must still match.
+        spec.kind = AutomationSpecKind::Configure;
+        spec.calls.clear();
+        assert!(stale_approval(&installation, &spec, 13, 500).is_none());
+        installation.config_revision += 1;
+        assert!(matches!(
+            stale_approval(&installation, &spec, 13, 500),
+            Some(ComfiError::StaleAutomationProposal)
+        ));
+        installation.config_revision -= 1;
+        installation.generation += 1;
+        assert!(matches!(
+            stale_approval(&installation, &spec, 13, 500),
+            Some(ComfiError::StaleAutomationProposal)
+        ));
+        spec.kind = AutomationSpecKind::Install;
+        assert!(matches!(
+            stale_approval(&installation, &spec, 13, 500),
+            Some(ComfiError::InvalidAutomationInstallation)
+        ));
+        installation.status = AutomationInstallationStatus::Uninstalled;
+        assert!(matches!(
+            stale_approval(&installation, &spec, 13, 500),
+            Some(ComfiError::StaleAutomationProposal)
+        ));
+        spec.expected_generation += 1;
+        assert!(stale_approval(&installation, &spec, 13, 500).is_none());
     }
 
     #[test]

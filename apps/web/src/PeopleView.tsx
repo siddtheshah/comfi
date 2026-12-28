@@ -133,6 +133,7 @@ export function PeopleView({
   const canSign = wallet.connected && wallet.walletMode !== 'mock'
   const admissionOpen = snapshot?.pool.metrics?.admissionMode === 'Open'
   const metrics = snapshot?.pool.metrics
+  const rolling = Boolean(snapshot?.progress?.active || metrics?.scanningWithdrawals || metrics?.rolloverCursor)
   const fundingUnavailable = snapshot && fundingPoolBlocker(snapshot, own ? 'deposit' : 'join')
 
   const transact = async (
@@ -292,6 +293,7 @@ export function PeopleView({
         </button>
       </div>
 
+      {rolling && <p className="pool-warning" role="status">Cycle rollover is in progress. Membership changes and refunds resume after completion.</p>}
       {!snapshot && !error && <p role="status">Loading member accounts from Solana…</p>}
 
       {/* Subtab 1: Directory */}
@@ -580,7 +582,7 @@ export function PeopleView({
                   <button
                     className="outline"
                     data-testid="toggle-pause-btn"
-                    disabled={busy || !canSign || own.status !== 'Active'}
+                    disabled={busy || rolling || !canSign || own.status !== 'Active'}
                     onClick={() => void transact({ kind: 'set_paused', paused: !own.isPaused })}
                   >
                     {own.isPaused ? '▶ Resume Rollover Participation' : '⏸ Pause Next Cycle Rollover'}
@@ -603,7 +605,7 @@ export function PeopleView({
                         <button
                           className="btn-danger-tiny"
                           data-testid="confirm-leave-btn"
-                          disabled={busy || !canSign}
+                          disabled={busy || rolling || !canSign}
                           onClick={() => void transact({ kind: 'leave_pool' })}
                         >
                           Confirm & Leave Pool
@@ -617,7 +619,7 @@ export function PeopleView({
                     <button
                       className="outline btn-danger-tiny"
                       data-testid="leave-pool-btn"
-                      disabled={busy || !canSign || own.status !== 'Active' || pool.chain.metrics?.isClosing}
+                      disabled={busy || rolling || !canSign || own.status !== 'Active' || pool.chain.metrics?.isClosing}
                       onClick={() => setConfirmLeave(true)}
                     >
                       Leave Pool
@@ -635,7 +637,7 @@ export function PeopleView({
                     <button
                       className="primary"
                       data-testid="claim-closure-refund-btn"
-                      disabled={busy || !canSign || own.closureClaimed}
+                      disabled={busy || rolling || !canSign || own.closureClaimed}
                       onClick={() => void transact({ kind: 'claim_closure_refund' })}
                     >
                       {own.closureClaimed ? 'Closure Refund Already Claimed ✓' : 'Claim Closure Refund'}
@@ -654,7 +656,7 @@ export function PeopleView({
                     <button
                       className="primary"
                       data-testid="claim-eviction-refund-btn"
-                      disabled={busy || !canSign}
+                      disabled={busy || rolling || !canSign}
                       onClick={() => void transact({ kind: 'claim_eviction_refund' })}
                     >
                       Claim {formatUsdc(own.claimableSurplusEscrow)} Escrow

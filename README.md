@@ -40,27 +40,33 @@ For complete, step-by-step setup instructions—including toolchain prerequisite
 
 ---
 
+## Withdrawal settlement and rollover
+
+An approved one-time withdrawal waits for the first eligible rollover after **both** the timelock and cycle delay. The initiator pays to submit the request and each voter pays to vote. The recipient receives the full approved amount without a second requester signature or a settlement fee. A capped spend remains a separate transaction submitted by a funded member.
+
+Open **Proposals** for the current phase, operation estimate, USDC rate and cycle cap. The program reserves a rebate only if the entire amount fits after withdrawals. Any wallet may resume a batch. Each cranker pays SOL transaction fees and any account rent, and only the wallet completing rollover can receive the pool's USDC rebate. Check the last completed cycle for the confirmed amount, including zero.
+
+Open **Treasury** for receipts and unpaid attempts. **Check SOL fees and receipts** looks up the latest 30 transactions involving the request and separates request rent and transaction fees from rollover costs. If due withdrawals collectively exceed spendable funds, none is paid. A verified failure opens a fresh vote with zero prior votes when the pool continues. Follow the replacement link for its current tally. An interrupted transaction can be retried against confirmed progress. A closing pool records failures without creating successor votes.
+
+See [ADR 0010](programs/comfi/adrs/0010-pool-rebate-eligibility.md) and the [program account and phase guide](programs/comfi/README.md#rollover-funding-and-proposal-inventory). Use fresh development pools with the matching program, IDL and clients.
+
 ## Pool automations
 
-The instructions below describe the current implementation. [ADR 0009](programs/comfi/adrs/0009-execution-and-fee-payers.md) records the transition to caller-paid fees, USDC-funded automations and permissionless cranks. See the [backlog](TASKLIST.md) for pending work.
+In **Automations**, select a registered deployer and configure a dedicated instance for the pool. **Propose installation** prepares the instance and its specification for governance. Once active, the instance can be selected under **Proposals → Create Proposal → SetSpenderLimit**. A standalone grant applies in the current cycle. A grant executed at rollover applies in the next cycle. A replacement grant preserves spending already recorded for its effective cycle.
 
-For USDC, install the provider on the pool, then open **Proposals → Create Proposal → SetSpenderLimit**. Select the active automation under **Target spender** and enter the USDC cap. The cap applies only to the cycle in which the proposal executes. Changing it preserves spending already recorded that cycle. Rollover requires a fresh grant, just as it does for members.
-
-The provider signs a withdrawal request. A funded member can execute a capped withdrawal to the automation’s own USDC account. A direct merchant payment requires an `ApproveWithdrawal` proposal and settles at the first eligible rollover. The automation has no membership or voting rights. Providers handle scheduling and fulfillment. For USDC-only providers, clear **Include a separate SOL allowance** when installing.
-
-Open a pool’s **Automations** tab to search the selected network’s registered `AutomationDeployer` catalog, configure and fund the pool’s dedicated `PoolAutomationVault` SOL balance, and inspect active `AutomationInstallation`s. Choosing a deployer lets pool members customize their per-pool **Instance configuration** and SOL spending caps, then select **Propose installation** to deploy the pool’s `Automation` instance from its parent `AutomationDeployer`, prepare `AutomationInstallation` and `AutomationProposalSpec`, and submit an `InstallAutomation` governance proposal. Executing the passed proposal dispatches `automation_install` via CPI with `parent_deployer` forwarded and activates the approved SOL pull allowance.
+A provider signs a withdrawal request. A funded member can execute a capped withdrawal to the automation’s own USDC account. A direct merchant payment requires an `ApproveWithdrawal` vote and settles at rollover. Providers handle scheduling, fulfillment, internal keeper selection and provider-funded rewards separately. The automation gains no membership or voting rights.
 
 The app’s **Automations** (`Automation deployers`) page allows service providers to initialize an on-chain `AutomationDeployer` factory (`programs/reference-automations` for weekly tennis court rentals and charity receipt rewards, or any custom provider program) and register `RegisteredAutomationDeployer` in ComFi’s catalog without baking in pool-specific configuration. Download the [ComFi automation skill](skills/comfi-automation/SKILL.md) from that page for the provider wire specification and per-pool configuration reference.
 
 Each provider implements the on-chain `AutomationDeployerHeader` and `AutomationHeader` wire contract (`programs/comfi/src/automation.rs`) under its own Solana program and registers a client adapter in `AutomationDeployerFactory`. [Adapters and samples](apps/web/src/automation-deployers.ts) · [Reference provider program](programs/reference-automations/src/lib.rs) · [ADR 0007](programs/comfi/adrs/0007-pool-service-automations.md)
 
-To verify the full cross-program lifecycle on localnet—including deployer creation, per-pool instance deployment, parent-deployer slot/reviewer interaction, `PoolAutomationVault` funding, `pull_automation_sol` settlement, automation-originated `InvokeAutomation` proposals, and `UninstallAutomation`—run `npm run localnet:setup`, create a fresh cycle-zero pool with `npm run localnet:create-test-pool` (or `node scripts/create-test-pool.mjs --operation=next`), and run `node scripts/verify-automation-localnet.mjs`.
+To verify the full cross-program lifecycle on localnet—including deployer creation, per-pool instance deployment, deployment checks, USDC settlement, automation-originated `InvokeAutomation` proposals, and `UninstallAutomation`—run `npm run localnet:setup`, create a fresh cycle-zero pool with `npm run localnet:create-test-pool` (or `node scripts/create-test-pool.mjs --operation=next`), and run `node scripts/verify-automation-localnet.mjs`.
 
 ## Development tools
 
 Run `npm run localnet:setup` and use the frontend command it prints. In
 `/?dev=true`, open **Chain inspector** to check the ComFi program and global
-config, look up Solana accounts, and read transaction results and logs on the
+config, inspect rollover progress and withdrawal accounts, and read transaction fees, payers and logs on the
 selected network. Use **My pools** and the pool tabs for balances, membership,
 proposals, and treasury activity. Run `npm run keeper:crank` to roll eligible
 Localnet cycles.

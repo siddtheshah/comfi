@@ -49,6 +49,7 @@ const MCP_SERVER_FILES = [
   'extensions/comfi-mcp/package.json',
   'extensions/comfi-mcp/tsconfig.json',
   'extensions/comfi-mcp/src/comfi-client.ts',
+  'extensions/comfi-mcp/src/rollover.ts',
   'extensions/comfi-mcp/src/mcp-server.ts',
   'extensions/comfi-mcp/src/cli.ts',
 ]

@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { Keypair, PublicKey } from '@solana/web3.js'
 import { poolBytes, poolAddress, creator } from '../test/fixtures/pool'
-import { memberAddress, proposalAddress, proposalBytes, memberBytes, programId, withdrawalBytes } from '../test/fixtures/governance'
+import { memberAddress, proposalAddress, proposalBytes, memberBytes, programId, withdrawalBytes, writer } from '../test/fixtures/governance'
 const account = (bytes: Buffer) => ({ data: [bytes.toString('base64'),'base64'], executable:false, lamports:10000000, owner:programId, rentEpoch:0, space:bytes.length })
 async function setup(page: Page, signing = false) {
   const keypair = Keypair.fromSeed(new Uint8Array(32).fill(7))
@@ -13,6 +13,7 @@ async function setup(page: Page, signing = false) {
   const pool = poolBytes({locked:false})
   pool.writeUInt32LE(5001,136)
   let proposals = [proposalBytes(3,0)]
+  const outcomes = new Map<string, Buffer>()
   await page.addInitScript(({ address, secret }) => {
     Object.assign(window, { solana: { isPhantom:true, connect:async()=>({publicKey:{toBase58:()=>address}}), disconnect:async()=>{}, on:()=>{}, removeListener:()=>{}, signTransaction:async()=>{throw new Error('User rejected governance transaction.')} } })
       Object.assign(window, { governanceSecret: secret })
@@ -22,7 +23,7 @@ async function setup(page: Page, signing = false) {
     const { method, params, id }=route.request().postDataJSON()
     let result: unknown
     switch(method) {
-      case 'getMultipleAccounts':result={context:{slot:1},value:params[0].map((address:string)=>address===walletMember?account(member):null)};break
+      case 'getMultipleAccounts':result={context:{slot:1},value:params[0].map((address:string)=>address===walletMember?account(member):outcomes.has(address)?account(outcomes.get(address)!):null)};break
       case 'getHealth':result='ok';break
       case 'sendTransaction':broadcasts++;return route.fulfill({json:{jsonrpc:'2.0',id,error:{code:-32000,message:'Unexpected transaction broadcast'}}})
       case 'getAccountInfo':result={context:{slot:1},value:account(pool)};break
@@ -52,7 +53,7 @@ async function setup(page: Page, signing = false) {
   await page.getByTestId('pool-pool-0').click()
   await page.getByTestId('tab-proposals').click()
   await expect(page.getByRole('heading',{name:'Governance & proposals'})).toBeVisible()
-  return { getBroadcasts:()=>broadcasts, setProposals: (next:Buffer[])=>{proposals=next} }
+  return { outcomes, getBroadcasts:()=>broadcasts, setProposals: (next:Buffer[])=>{proposals=next} }
 }
 async function connect(page:Page){
  await page.getByRole('button',{name:'⚡ ComFi Wallet',exact:true}).click()
@@ -87,6 +88,9 @@ test('all six actions and terminal states display; governance fits mobile',async
  await connect(page)
  await expect(page.locator('.governance-proposal')).toHaveCount(6)
  await expect(page.locator('.governance-proposal .tag')).toHaveText(['Open','Executable','Executed','Rejected','Open','Open'])
+ const payment = page.locator('.governance-proposal').filter({ hasText: 'ApproveWithdrawal' })
+ await expect(payment.getByRole('button', { name: 'Execute proposal' })).toHaveCount(0)
+ await expect(payment).toContainText('Earliest eligible rollover ends cycle 11')
  await page.screenshot({path:'/tmp/comfi-governance-verification/list.png',fullPage:true})
  await page.setViewportSize({width:390,height:844})
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true)
@@ -108,4 +112,30 @@ test('network change during approval prevents transaction broadcast',async({page
  await page.evaluate(()=>(window as any).releaseSignature())
  await expect(page.getByRole('dialog')).toHaveCount(0)
  expect(broadcasts+fixture.getBroadcasts()).toBe(0)
+})
+
+
+test('rollover review links show the failed attempt, fresh tally and no standalone payment action', async ({ page }) => {
+  const fixture = await setup(page)
+  const id = Buffer.alloc(8)
+  id.writeBigUInt64LE(1n)
+  const successor = PublicKey.findProgramAddressSync([Buffer.from('proposal'), new PublicKey(poolAddress).toBuffer(), id], new PublicKey(programId))[0]
+  const outcome = PublicKey.findProgramAddressSync([Buffer.from('withdrawal-outcome'), new PublicKey(proposalAddress).toBuffer()], new PublicKey(programId))[0]
+  const bytes = writer('WithdrawalOutcome')
+  bytes.key(proposalAddress); bytes.key(proposalAddress); bytes.u64(8n); bytes.byte(0); bytes.byte(1); bytes.key(successor.toBase58())
+  fixture.outcomes.set(outcome.toBase58(), bytes.result())
+  const fresh = proposalBytes(1, 1)
+  fresh.writeBigUInt64LE(1n, 40)
+  fresh.writeUInt32LE(0, 113)
+  fixture.setProposals([proposalBytes(1, 5), fresh])
+  await page.goto(`/?dev=true&comfiAction=roll_cycle&pool=${poolAddress}`)
+  await expect(page.getByRole('region', { name: 'Rollover status' })).toContainText('Estimated rebate')
+  const failure = page.locator('#proposal-0')
+  await expect(failure).toContainText('could not fund all due withdrawals')
+  await expect(failure).toContainText('Current tally · YES 0 · NO 0')
+  await expect(page.getByRole('button', { name: 'Execute proposal' })).toHaveCount(0)
+  await failure.getByRole('link', { name: 'Fresh vote #1' }).click()
+  await expect(page).toHaveURL(/#proposal-1$/)
+  await page.screenshot({ path: test.info().outputPath('rollover-failure.png'), fullPage: true })
+  expect(fixture.getBroadcasts()).toBe(0)
 })

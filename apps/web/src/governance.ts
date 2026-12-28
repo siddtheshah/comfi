@@ -1,3 +1,5 @@
+import { decodeWithdrawal, DISCRIMINATORS, fetchOutcomes, readProgress, type RolloverProgress, type Withdrawal, type WithdrawalOutcome } from '../../../extensions/comfi-mcp/src/rollover.ts'
+export { decodeWithdrawal, type Withdrawal }
 import { Buffer } from 'buffer'
 import { Connection, PublicKey, SystemProgram, Transaction, TransactionInstruction, type AccountMeta } from '@solana/web3.js'
 import {
@@ -36,7 +38,7 @@ export type ProposalAction =
   | { kind: 'UninstallAutomation'; installation: string }
 export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed' | 'PaymentFailed' | 'Superseded'
 export type ProposalOrigin = 'member' | 'automation'
-export type Proposal = { address: string; pool: string; id: bigint; proposer: string; origin: ProposalOrigin; action: ProposalAction; yesVotes: number; noVotes: number; votingCycle: bigint; deadlineCycle: bigint; executableCycle: bigint; deadline: bigint; executableAfter: bigint; state: ProposalState; executionMode: ExecutionMode; voteThreshold: number; targetIsVoter?: boolean }
+export type Proposal = { address: string; pool: string; id: bigint; proposer: string; origin: ProposalOrigin; action: ProposalAction; yesVotes: number; noVotes: number; votingCycle: bigint; deadlineCycle: bigint; executableCycle: bigint; deadline: bigint; executableAfter: bigint; state: ProposalState; executionMode: ExecutionMode; voteThreshold: number; targetIsVoter?: boolean; actionBinding?: string | null }
 export type VotingMember = {
   address: string
   pool: string
@@ -63,10 +65,6 @@ export type VotingMember = {
   vouchedCount: number
   joinedCycle: bigint
 }
-export type Withdrawal = {
-  address: string; pool: string; id: bigint; requester: string; recipient: string; amount: bigint
-  justificationHash: string; requiresProposal: boolean; status: 'Pending' | 'Spent' | 'Cancelled' | 'FundingFailed' | 'PaymentFailed'
-}
 export type SpenderCycle = { address: string; pool: string; member: string; cycle: bigint; cap: bigint; spent: bigint }
 type VotingElectorate = { governanceVoters: number; closureVoters: number }
 export type GovernanceSnapshot = {
@@ -74,6 +72,8 @@ export type GovernanceSnapshot = {
   proposals: Proposal[]
   members: VotingMember[]
   withdrawals: Withdrawal[]
+  progress?: RolloverProgress | null
+  outcomes?: WithdrawalOutcome[]
   receipts: { proposal: string; voter: string }[]
   now: bigint
   usdcMint?: string
@@ -86,12 +86,14 @@ export type TreasurySnapshot = {
   pool: ReturnType<typeof decodePoolAccountData>
   members: VotingMember[]
   withdrawals: Withdrawal[]
+  progress: RolloverProgress | null
+  proposals: Proposal[]
+  outcomes: WithdrawalOutcome[]
   limits: SpenderCycle[]
   now: bigint | null
 }
 const discriminators = {
-  Proposal: [26,94,189,187,116,136,53,33], Member: [54,19,162,21,29,166,17,198],
-  WithdrawalRequest: [242,88,147,173,182,62,229,193], VoteReceipt: [104,20,204,252,45,84,37,195],
+  ...DISCRIMINATORS,
   SpenderCycle: [47,1,233,79,52,227,162,63],
   CycleElectorate: [171,234,125,137,204,75,207,47],
 }
@@ -146,8 +148,9 @@ export function decodeProposal(address: string, bytes: Uint8Array, automationPro
   const executionMode = r.mode(), voteThreshold = r.u32()
   if (voteThreshold < 100 || voteThreshold > 10_000) throw new Error('Invalid proposal vote threshold')
   const targetIsVoter = r.remaining() > 0 ? r.bool() : false
+  const actionBinding = r.remaining() > 0 ? r.optionKey() : null
   const origin: ProposalOrigin = automationProposers?.has(proposer) ? 'automation' : 'member'
-  return { address, pool, id, proposer, origin, action, yesVotes, noVotes, votingCycle, deadlineCycle, executableCycle, deadline, executableAfter, state, executionMode, voteThreshold, targetIsVoter }
+  return { address, pool, id, proposer, origin, action, yesVotes, noVotes, votingCycle, deadlineCycle, executableCycle, deadline, executableAfter, state, executionMode, voteThreshold, targetIsVoter, actionBinding }
 }
 export function decodeVotingMember(address: string, bytes: Uint8Array): VotingMember {
   new PublicKey(address)
@@ -173,18 +176,6 @@ export function decodeVotingMember(address: string, bytes: Uint8Array): VotingMe
     surplusAmount, totalWithdrawn, lastBenefitIndex, cumulativeBenefitReceived, closureClaimed, claimableSurplusEscrow, vouchedBy, lineageDepth, vouchedCount, joinedCycle,
   }
 }
-export function decodeWithdrawal(address: string, bytes: Uint8Array): Withdrawal {
-  new PublicKey(address)
-  const r = new Reader(bytes, 'WithdrawalRequest')
-  const pool = r.key(), id = r.u64()
-  const requester = r.key(), recipient = r.key(), amount = r.u64()
-  const justificationHash = Buffer.from(r.bytes32()).toString('hex')
-  const requiresProposal = r.bool()
-  const status = r.enum(['Pending', 'Spent', 'Cancelled', 'FundingFailed', 'PaymentFailed'] as const)
-  r.u8() // bump
-  return { address, pool, id, requester, recipient, amount, justificationHash, requiresProposal, status }
-}
-
 export function decodeSpenderCycle(address: string, bytes: Uint8Array): SpenderCycle {
   new PublicKey(address)
   const r = new Reader(bytes, 'SpenderCycle')
@@ -195,6 +186,11 @@ export function decodeSpenderCycle(address: string, bytes: Uint8Array): SpenderC
 
 const accountFilter = (name: keyof typeof discriminators) => ({ memcmp: { offset: 0, bytes: toBase58(Uint8Array.from(discriminators[name])) } })
 const poolFilter = (address: string) => ({ memcmp: { offset: 8, bytes: address } })
+
+function failedApprovals(proposals: Proposal[]) {
+  return proposals.flatMap(p => p.action.kind === 'ApproveWithdrawal' && (p.state === 'FundingFailed' || p.state === 'PaymentFailed')
+    ? [{ approval: p.address, request: p.action.request }] : [])
+}
 
 export async function fetchTreasury(connection: Connection, programId: string, address: string): Promise<TreasurySnapshot> {
   const program = new PublicKey(programId), key = new PublicKey(address)
@@ -210,10 +206,12 @@ export async function fetchTreasury(connection: Connection, programId: string, a
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const cycle = observed.pool.currentCycle
-    const [current, memberAccounts, requestAccounts, cycleAccounts] = await Promise.all([
+    const [current, memberAccounts, requestAccounts, progressAccounts, proposalAccounts, cycleAccounts] = await Promise.all([
       readPool(),
       connection.getProgramAccounts(program, { ...config, filters: filters('Member') }),
       connection.getProgramAccounts(program, { ...config, filters: filters('WithdrawalRequest') }),
+      connection.getProgramAccounts(program, { ...config, filters: filters('RolloverProgress') }),
+      connection.getProgramAccounts(program, { ...config, filters: filters('Proposal') }),
       connection.getProgramAccounts(program, { ...config, filters: [
         ...filters('SpenderCycle'), { memcmp: { offset: 72, bytes: toBase58(u64(cycle)) } },
       ] }),
@@ -221,7 +219,7 @@ export async function fetchTreasury(connection: Connection, programId: string, a
     // A shared slot keeps the pool benefit index and member balances consistent
     // across spends and rollovers. The limit filter must target that slot's cycle.
     if (current.slot < observed.slot || current.pool.currentCycle !== cycle
-      || [memberAccounts, requestAccounts, cycleAccounts].some(result => result.context.slot !== current.slot)) {
+      || [memberAccounts, requestAccounts, progressAccounts, proposalAccounts, cycleAccounts].some(result => result.context.slot !== current.slot)) {
       if (current.slot >= observed.slot) observed = current
       continue
     }
@@ -230,12 +228,15 @@ export async function fetchTreasury(connection: Connection, programId: string, a
     const members = memberAccounts.value.map(a => decodeVotingMember(a.pubkey.toBase58(), a.account.data))
     const withdrawals = requestAccounts.value.map(a => decodeWithdrawal(a.pubkey.toBase58(), a.account.data))
       .sort((left, right) => left.id > right.id ? -1 : left.id < right.id ? 1 : 0)
+    const progress = readProgress(program, address, progressAccounts.value)
+    const proposals = proposalAccounts.value.map(a => decodeProposal(a.pubkey.toBase58(), a.account.data))
     const limits = cycleAccounts.value.map(a => decodeSpenderCycle(a.pubkey.toBase58(), a.account.data))
-    if ([...members, ...withdrawals, ...limits].some(account => account.pool !== address)) throw new Error('Treasury account belongs to another pool')
+    if ([...members, ...withdrawals, ...limits, ...proposals].some(account => account.pool !== address)) throw new Error('Treasury account belongs to another pool')
     if (limits.some(limit => limit.cycle !== pool.currentCycle)) throw new Error('Spender authorization belongs to another cycle')
 
+    const outcomes = await fetchOutcomes(connection, program, failedApprovals(proposals), slot)
     const time = await connection.getBlockTime(slot)
-    return { pool, members, withdrawals, limits, now: time === null ? null : BigInt(time) }
+    return { pool, members, withdrawals, limits, progress, outcomes, proposals, now: time === null ? null : BigInt(time) }
   }
 
   throw new Error('RPC did not provide treasury accounts from the same confirmed slot')
@@ -248,7 +249,7 @@ export async function fetchGovernance(connection: Connection, programId: string,
   const decoded = decodePoolAccountData(address, info.data)
   const balance = await fetchVaultBalanceAtomic(connection.rpcEndpoint, decoded.vault, 'confirmed')
   const [lists, installationAccounts, specAccounts] = await Promise.all([
-    Promise.all((['Proposal', 'Member', 'WithdrawalRequest'] as const).map(name => connection.getProgramAccounts(program, { commitment: 'confirmed', filters: [accountFilter(name), poolFilter(address)] }))),
+    Promise.all((['Proposal', 'Member', 'WithdrawalRequest', 'RolloverProgress'] as const).map(name => connection.getProgramAccounts(program, { commitment: 'confirmed', filters: [accountFilter(name), poolFilter(address)] }))),
     connection.getProgramAccounts(program, {
       commitment: 'confirmed',
       filters: [{ memcmp: { offset: 0, bytes: toBase58(AUTOMATION_DISCRIMINATORS.AutomationInstallation) } }, poolFilter(address)],
@@ -287,14 +288,21 @@ export async function fetchGovernance(connection: Connection, programId: string,
   }))
   const members = lists[1].map(a => decodeVotingMember(a.pubkey.toBase58(), a.account.data))
   const withdrawals = lists[2].map(a => decodeWithdrawal(a.pubkey.toBase58(), a.account.data))
+  if ([...proposals, ...members, ...withdrawals].some(record => record.pool !== address)) throw new Error('Governance account belongs to another pool')
+  const progress = readProgress(program, address, lists[3])
+  const outcomes = await fetchOutcomes(connection, program, failedApprovals(proposals))
   const receiptLists = await Promise.all(proposals.map(p => connection.getProgramAccounts(program, { commitment: 'confirmed', filters: [accountFilter('VoteReceipt'), { memcmp: { offset: 8, bytes: p.address } }] })))
   const receipts = receiptLists.flat().map(a => { const r = new Reader(a.account.data, 'VoteReceipt'); const proposal = r.key(), voter = r.key(); r.bool(); r.u8(); return { proposal, voter } })
   const [globalPda] = PublicKey.findProgramAddressSync([Buffer.from('global')], program)
-  const [slot, globalInfo] = await Promise.all([
+  const [currentPool, slot, globalInfo] = await Promise.all([
+    connection.getAccountInfo(key, 'confirmed'),
     connection.getSlot('confirmed'),
     connection.getAccountInfo(globalPda, 'confirmed'),
   ])
   const time = await connection.getBlockTime(slot)
+  if (!currentPool?.owner.equals(program) || !info.data.equals(currentPool.data)) {
+    throw new Error('Pool changed while loading governance. Refresh before signing.')
+  }
   if (time === null) throw new Error('RPC did not provide chain time')
   const usdcMint = globalInfo && globalInfo.data.length >= 72 ? toBase58(globalInfo.data.subarray(40, 72)) : undefined
   return {
@@ -302,6 +310,8 @@ export async function fetchGovernance(connection: Connection, programId: string,
     proposals,
     members,
     withdrawals,
+    progress,
+    outcomes,
     receipts,
     now: BigInt(time),
     usdcMint,
@@ -339,7 +349,7 @@ function requiredVotesForElectorate(p: Proposal, electorate: VotingElectorate): 
 function isGovernanceCycleCurrent(pool: OnChainPool, now: bigint) {
   if (typeof now !== 'bigint' || now < 0n) throw new Error('Invalid chain time')
   const m = metrics(pool)
-  return pool.testingEnabled || m.isClosing || (!m.rolloverCursor && now < pool.cycleStartedAt + pool.cycleDurationSeconds)
+  return !m.scanningWithdrawals && !m.rolloverCursor && (pool.testingEnabled || m.isClosing || now < pool.cycleStartedAt + pool.cycleDurationSeconds)
 }
 export function proposalEligibility(pool: OnChainPool, p: Proposal, now: bigint, deadlineElectorate?: VotingElectorate) {
   if (p.pool !== pool.address) throw new Error('Proposal belongs to another pool')
@@ -353,7 +363,8 @@ export function proposalEligibility(pool: OnChainPool, p: Proposal, now: bigint,
   const allowed = cycleCurrent && (!m.isLocked || p.action.kind === 'ClosePool')
   const pending = p.state === 'Queued' || p.state === 'Open'
   const canFinalize = allowed && !m.rolloverCursor && pending && (deadlineReached || (p.executionMode === 'threshold_met' && passed))
-  const canExecute = p.action.kind !== 'ApproveWithdrawal' && allowed && p.state === 'Executable' && pool.currentCycle >= p.executableCycle && now >= p.executableAfter && (!m.isClosing || p.action.kind === 'ClosePool' || p.action.kind === 'EvictMember')
+  const blockedClose = p.action.kind === 'ClosePool' && (m.pendingApprovals > 0n || m.withdrawalReserve > 0n || m.isClosing)
+  const canExecute = p.action.kind !== 'ApproveWithdrawal' && !blockedClose && allowed && p.state === 'Executable' && pool.currentCycle >= p.executableCycle && now >= p.executableAfter && (!m.isClosing || p.action.kind === 'ClosePool' || p.action.kind === 'EvictMember')
   const canVote = allowed && !m.isClosing && hasElectorate && pending && pool.currentCycle >= p.votingCycle && pool.currentCycle <= p.deadlineCycle
   const status = pending && pool.currentCycle >= p.votingCycle ? 'Open' : p.state
   return { required, passed, cycleCurrent, canFinalize, canExecute, canVote, status }
@@ -452,6 +463,9 @@ export type GovernanceOperation =
   | { kind: 'claim_eviction_refund' }
 export function buildGovernanceTransaction(programId: string, wallet: string, snapshot: GovernanceSnapshot, operation: GovernanceOperation): Transaction {
   const program = new PublicKey(programId), pool = snapshot.pool, signer = new PublicKey(wallet)
+  if (pool.metrics.scanningWithdrawals || pool.metrics.rolloverCursor || snapshot.progress?.active) {
+    throw new Error('Finish cycle rollover before signing another action')
+  }
   const pda = (seed: string, ...parts: Buffer[]) => PublicKey.findProgramAddressSync([Buffer.from(seed), ...parts], program)[0].toBase58()
   const member = pda('member', keyBytes(pool.address), signer.toBuffer()), global = pda('global'), sys = SystemProgram.programId.toBase58()
   const own = snapshot.members.find(m => m.address === member)
@@ -473,8 +487,12 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
     if (!request || request.status !== 'Pending' || request.requiresProposal) {
       throw new Error('Withdrawal is not pending a capped spend')
     }
+    if (request.pool !== pool.address || pool.metrics.isLocked || pool.metrics.isClosing || !isGovernanceCycleCurrent(pool, snapshot.now)) {
+      throw new Error('Capped spending requires an unlocked, current pool')
+    }
     if (!own || own.status !== 'Active' || !own.isFunded || own.fundedCycle !== pool.currentCycle || own.depositedTotal < pool.memberObligationAmountAtomic) throw new Error('A funded active pool member must execute withdrawals')
     const automation = automationAccounts(request.requester)
+    if ((automation?.[0].pubkey.toBase58() ?? null) !== request.installation) throw new Error('Withdrawal installation changed')
     return {
       name: automation ? 'spend_automation' as const : 'spend' as const,
       keys: [
@@ -491,6 +509,12 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
   } else if (operation.kind === 'create') {
     encodeAction(operation.action)
     const action = operation.action
+    if (action.kind === 'ApproveWithdrawal') {
+      const request = snapshot.withdrawals.find(r => r.address === action.request)
+      if (!request?.requiresProposal || request.pool !== pool.address || request.status !== 'Pending' || request.retryProposal !== null) {
+        throw new Error('Select a pending one-time request without an automatic replacement vote')
+      }
+    }
     if (action.kind === 'EvictMember' && (action.member === member || action.member === wallet)) throw new Error('You cannot propose your own eviction')
     if (action.kind === 'AdmitMember') {
       if (metrics(pool).admissionMode === 'Open') throw new Error('Open pools do not admit members through proposals')
@@ -504,6 +528,10 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
     name = 'create_proposal'; data = encodeAction(operation.action)
     keys = [account(wallet,true,true), account(pool.address,true), account(member), account(pda('proposal',keyBytes(pool.address),u64(pool.nextProposalId)),true), account(sys)]
     if (action.kind === 'EvictMember') keys.push(account(action.member))
+    if (action.kind === 'SetSpenderLimit') {
+      const automation = automationAccounts(action.member)
+      if (automation) keys.push(automation[0])
+    }
     if (action.kind === 'InstallAutomation' || action.kind === 'ConfigureAutomation' || action.kind === 'InvokeAutomation') {
       const specAddr = deriveProposalSpecPda(program, new PublicKey(pool.address), hex32Bytes(action.specHashHex)).toBase58()
       keys.push(account(action.installation), account(specAddr))
@@ -574,6 +602,9 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
       switch (a.kind) {
         case 'SetSpenderLimit': {
           const automation = automationAccounts(a.member)
+          if ((automation?.[0].pubkey.toBase58() ?? null) !== (p.actionBinding ?? null)) {
+            throw new Error('Spender limit installation changed')
+          }
           name = automation ? 'execute_automation_spender_limit' : 'execute_spender_limit'
           keys = [
             account(wallet, true, true), account(pool.address, true), account(p.address, true),
@@ -634,6 +665,9 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
         case 'UninstallAutomation': {
           const inst = snapshot.installations?.find(i => i.address === a.installation)
           const dispatch = deriveDispatchAuthorityPda(program, new PublicKey(a.installation)).toBase58()
+          if (inst && p.actionBinding && inst.originatingProposal !== p.actionBinding) {
+            throw new Error('This uninstall vote belongs to an earlier installation.')
+          }
           const invokeHook = operation.invokeProviderHook ?? Boolean(inst)
           if (invokeHook && !inst) throw new Error('Automation installation missing from snapshot; refresh pool state')
           name = 'execute_uninstall_automation'

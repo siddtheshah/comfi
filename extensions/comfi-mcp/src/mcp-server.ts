@@ -90,7 +90,7 @@ export const COMFI_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'comfi_prepare_action_link',
-    description: 'Build a verified ComFi browser signing link for an on-chain governance or treasury action. Never accesses private keys.',
+    description: 'Open ComFi to review a governance or treasury action. roll_cycle opens status only. Approved withdrawals cannot be manually executed. Never accesses private keys.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -216,16 +216,23 @@ export class ComfiMcpServer {
       case 'comfi_prepare_action_link': {
         const action = requireStringArg(args, 'action') as ComfiActionType
         const poolAddress = requireStringArg(args, 'poolAddress')
-        const proposalId = args.proposalId !== undefined ? Number(args.proposalId) : undefined
+        if (args.proposalId !== undefined && (typeof args.proposalId !== 'number' || !Number.isSafeInteger(args.proposalId) || args.proposalId < 0)) {
+          throw new Error('Expected a non-negative integer proposalId.')
+        }
+        const proposalId = args.proposalId
         const voteChoice = args.voteChoice !== undefined ? (String(args.voteChoice) as 'yes' | 'no') : undefined
         const walletAddress = args.walletAddress !== undefined ? requireStringArg(args, 'walletAddress') : undefined
+        const snapshot = action === 'execute_proposal' ? await this.client.getPoolGovernance(poolAddress) : null
+        if (snapshot?.progress?.active || snapshot?.pool.metrics?.scanningWithdrawals || snapshot?.pool.metrics?.rolloverCursor) {
+          throw new Error('Finish rollover before executing a proposal.')
+        }
         result = prepareActionLink(this.client.getConfig().appUrl, {
           action,
           poolAddress,
           proposalId,
           voteChoice,
           walletAddress,
-        })
+        }, snapshot?.proposals.find(p => p.id === String(proposalId)))
         break
       }
       default:
@@ -364,7 +371,7 @@ export class ComfiMcpServer {
                 role: 'user',
                 content: {
                   type: 'text',
-                  text: `Call comfi_get_pool_governance for poolAddress "${poolAddress}". Summarize quorum health, whether the cycle is overdue, any open or executable proposals, and prepare browser signing links with comfi_prepare_action_link for any recommended actions.`,
+                  text: `Call comfi_get_pool_governance for poolAddress "${poolAddress}". Summarize quorum health, whether the cycle is overdue, open votes, withdrawal outcomes and rollover progress. One-time approvals settle only at rollover. Prepare browser review links with comfi_prepare_action_link for any recommended actions.`,
                 },
               },
             ],

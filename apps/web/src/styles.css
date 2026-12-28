@@ -1775,3 +1775,13 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .automation-card dd, .automation-deployer dd { margin: 0; }
 .automation-deployer h3 { font-size: 1rem; }
 .automation-card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.rollover-status { margin: 18px 0 24px; padding: 16px; border: 1px solid #d9ded8; border-radius: 14px; background: #fffefa; }
+.rollover-status h3 { margin: 0; font: 600 20px 'Playfair Display', serif; }
+.rollover-status p, .payment-details p { margin: 10px 0 0; line-height: 1.5; font-size: 13px; color: #43594b; }
+.rollover-status details { margin-top: 12px; font-size: 13px; overflow-wrap: anywhere; }
+.rollover-status summary { cursor: pointer; color: #285e42; }
+.payment-details a { color: #215e3b; text-decoration: underline; }
+.governance-proposal:target, .governance-proposal:focus { outline: 2px solid #41774d; scroll-margin-top: 90px; }
+.governance-proposal .proposal-fundingfailed, .governance-proposal .proposal-paymentfailed { background: #fcece2; color: #873f20; }
+.governance-proposal .proposal-superseded { background: #eeefec; color: #455049; }

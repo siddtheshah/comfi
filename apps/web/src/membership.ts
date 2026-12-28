@@ -28,8 +28,9 @@ function depositCapacity(pool: OnChainPool, member: VotingMember): bigint {
 export function fundingPoolBlocker({ pool, now }: Pick<GovernanceSnapshot, 'pool' | 'now'>, action: FundingAction): string | null {
   if (action !== 'deposit' && action !== 'join') throw new Error('Invalid membership funding action.')
   if (!pool.metrics) return 'Membership funding requires the current pool account layout.'
+  if (pool.metrics.scanningWithdrawals || pool.metrics.rolloverCursor) return 'Finish cycle rollover before funding the pool.'
   if (pool.metrics.isClosing) return 'This pool is closing.'
-  if (!pool.testingEnabled && (pool.metrics.rolloverCursor || now >= pool.cycleStartedAt + pool.cycleDurationSeconds)) {
+  if (!pool.testingEnabled && now >= pool.cycleStartedAt + pool.cycleDurationSeconds) {
     return 'Wait for the overdue cycle to roll before funding the pool.'
   }
   if (action === 'join') {

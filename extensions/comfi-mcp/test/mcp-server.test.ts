@@ -214,7 +214,7 @@ test('Local HTTP bridge serves /health, /tools, /mcp, and /tools/:name', async (
 })
 
 test('pool metrics include active and staged rebates and reject the previous layout', () => {
-  const data = Buffer.alloc(657)
+  const data = Buffer.alloc(665)
   createHash('sha256').update('account:Pool').digest().copy(data, 0, 0, 8)
   // All six optional fields are absent, omitting three keys, one enum and two u64s.
   const offset = 592 - 33 - (3 * 32 + 1 + 2 * 8)
@@ -224,6 +224,7 @@ test('pool metrics include active and staged rebates and reject the previous lay
   data.writeBigUInt64LE(4_000_000n, offset + 24)
   data[offset + 32] = 1
   data.writeBigUInt64LE(2_500_000n, offset + 33)
+  data.writeBigUInt64LE(4n, offset + 41)
   const { metrics } = decodePoolSummary(SAMPLE_POOL_ADDRESS, data, 0n)
   assert.equal(metrics?.rebateRateAtomic, '250000')
   assert.equal(metrics?.rebateCapAtomic, '3000000')
@@ -231,8 +232,9 @@ test('pool metrics include active and staged rebates and reject the previous lay
   assert.equal(metrics?.pendingRebateCapAtomic, '4000000')
   assert.equal(metrics?.scanningWithdrawals, true)
   assert.equal(metrics?.withdrawalReserveAtomic, '2500000')
+  assert.equal(metrics?.pendingApprovals, '4')
   assert.throws(() => decodePoolSummary(SAMPLE_POOL_ADDRESS, data.subarray(0, 649), 0n),
-    { message: 'Invalid pool account data length: 649 bytes (expected 657).' })
+    { message: 'Invalid pool account data length: 649 bytes (expected 665).' })
 })
 
 test('configuration rebates precede vote counts and require both complete amounts', () => {
@@ -252,4 +254,28 @@ test('configuration rebates precede vote counts and require both complete amount
     assert.throws(() => decodeProposal(SAMPLE_POOL_ADDRESS, data.subarray(0, end)),
       { message: 'Truncated governance account.' })
   }
+})
+
+test('execution links bind the live proposal and reject one-time approvals', async () => {
+  const base = 'http://127.0.0.1:5173'
+  const args = { action: 'execute_proposal' as const, poolAddress: SAMPLE_POOL_ADDRESS, proposalId: 1 }
+  const record = { pool: SAMPLE_POOL_ADDRESS, id: '1', kind: 'ApproveWithdrawal' as const, state: 'Executable' as const }
+  assert.throws(() => prepareActionLink(base, args), /matching on-chain proposal/)
+  assert.throws(() => prepareActionLink(base, args, record), /only at rollover/)
+  assert.throws(() => prepareActionLink(base, args, { ...record, id: '2' }), /matching on-chain proposal/)
+  assert.throws(() => prepareActionLink(base, args, { ...record, kind: 'ClosePool', state: 'Executed' }), /no longer executable/)
+  assert.equal(prepareActionLink(base, args, { ...record, kind: 'SetSpenderLimit' }).requiresWalletSignature, true)
+  assert.equal(prepareActionLink(base, { ...args, action: 'roll_cycle' }).requiresWalletSignature, false)
+  const client = createMockClient()
+  const server = new ComfiMcpServer(client)
+  await assert.rejects(server.callTool('comfi_prepare_action_link', { ...args, proposalId: null }), /non-negative integer/)
+  await assert.rejects(server.callTool('comfi_prepare_action_link', args), /matching on-chain proposal/)
+  const get = client.getPoolGovernance.bind(client)
+  client.getPoolGovernance = async address => ({
+    ...await get(address),
+    proposals: [{ ...record, address: SAMPLE_WALLET, proposer: SAMPLE_WALLET, actionDetails: {}, yesVotes: 3,
+      noVotes: 0, votingCycle: '0', deadlineCycle: '1', executableCycle: '2', deadline: '0', executableAfter: '0',
+      executionMode: 'on_deadline', voteThresholdBps: 5001, targetIsVoter: false }],
+  })
+  await assert.rejects(server.callTool('comfi_prepare_action_link', args), /only at rollover/)
 })

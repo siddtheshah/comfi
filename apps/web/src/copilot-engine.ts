@@ -147,6 +147,11 @@ export function isRoutineProposal(actionType: string): boolean {
   return routineActions.includes(actionType)
 }
 
+function canRecommendExecution(proposal: { actionType: string; state: string; isExecutable: boolean }) {
+  return proposal.isExecutable && (proposal.state === 'Executable' || proposal.state === 'Open')
+    && !['ApproveWithdrawal', 'approve_withdrawal'].includes(proposal.actionType)
+}
+
 export function isHighImpactProposal(actionType: string): boolean {
   if (!actionType) throw new Error('Missing actionType in isHighImpactProposal check.')
   const highImpact = ['ClosePool', 'EvictMember', 'ConfigurationModification']
@@ -277,10 +282,7 @@ export function evaluatePoolGovernance(
   // 3. Proposal Lifecycle & Execution Evaluation
   if (pool.proposals && pool.proposals.length > 0) {
     for (const prop of pool.proposals) {
-      const isPassed = prop.isPassed || prop.yesVotes >= prop.voteThreshold
-      const isExecutable = prop.state === 'Executable' || (isPassed && prop.state === 'Open')
-
-      if (isExecutable && prop.state !== 'Executed' && prop.state !== 'Rejected') {
+      if (canRecommendExecution(prop)) {
         const isHighImpact = isHighImpactProposal(prop.actionType)
 
         if (config.tier === 'advisory') {
@@ -499,6 +501,14 @@ export function processCopilotQuery(
     }
   }
 
+  const approvals = pool?.proposals?.filter(p => ['ApproveWithdrawal', 'approve_withdrawal'].includes(p.actionType) && p.state === 'Executable')
+  if (approvals?.length && /withdraw|payment|crank|execute|proposal|pending/.test(query) && !pool?.proposals?.some(canRecommendExecution)) {
+    return {
+      id: `msg-${now}`, sender: 'assistant', timestamp: now,
+      text: `${approvals.length} approved withdrawal(s) await eligible rollover. Check Treasury for confirmed receipts, failures and fresh votes. The requester signs no second payment.`,
+    }
+  }
+
   // 2. Pending Proposals queries
   if (query.includes('proposal') || query.includes('pending') || query.includes('vote')) {
     if (!pool || !pool.proposals || pool.proposals.length === 0) {
@@ -512,7 +522,7 @@ export function processCopilotQuery(
     }
 
     const openProps = pool.proposals.filter(p => p.state === 'Open')
-    const execProps = pool.proposals.filter(p => p.state === 'Executable' || (p.isPassed && p.state === 'Open'))
+    const execProps = pool.proposals.filter(canRecommendExecution)
 
     let text = `Found ${pool.proposals.length} proposal(s): ${openProps.length} open for voting, ${execProps.length} ready for execution.`
     if (execProps.length > 0) {
@@ -553,7 +563,7 @@ export function processCopilotQuery(
       }
     }
 
-    const execProps = pool.proposals.filter(p => p.state === 'Executable' || (p.isPassed && p.state === 'Open'))
+    const execProps = pool.proposals.filter(canRecommendExecution)
     if (execProps.length === 0) {
       return {
         id: `msg-${now}`,

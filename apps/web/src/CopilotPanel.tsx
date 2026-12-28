@@ -124,7 +124,10 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
     const query = trimmed.toLowerCase()
     const metrics = selectedPool?.chain.metrics
     let assistantMsg: CopilotMessage
-    if (/proposal|execute|vote|refund|claim|vouch|invite|pending|crank|run/.test(query)) {
+    if (/withdraw|payment|rebate|crank|rollover/.test(query)) {
+      assistantMsg = { id: `msg-${Date.now()}`, sender: 'assistant', timestamp: Date.now(),
+        text: 'Review Proposals for rollover progress and Treasury for payment receipts or fresh votes. Approved withdrawals settle only at eligible rollover. The cranker pays SOL fees and rent and may receive a USDC rebate at completion. No transaction has been submitted.' }
+    } else if (/proposal|execute|vote|refund|claim|vouch|invite|pending|run/.test(query)) {
       assistantMsg = { id: `msg-${Date.now()}`, sender: 'assistant', timestamp: Date.now(), text: 'Proposals, member refunds, and transaction signing are not connected yet. No transaction has been submitted.' }
     } else if (/quorum|participation|locked/.test(query) && metrics && selectedPool) {
       const health = quorumHealth(metrics, selectedPool.chain.memberCount)

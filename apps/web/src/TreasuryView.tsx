@@ -1,9 +1,11 @@
+import { withdrawalHistory } from './withdrawal-history'
 import { CopyAddress } from './CopyAddress'
 import { useEffect, useState } from 'react'
 import { Connection } from '@solana/web3.js'
 import { fetchTreasury, type TreasurySnapshot, type VotingMember, type Withdrawal } from './governance'
 import { formatExactUsdc as usdc, formatUsdc, type OnChainPool } from './solana'
 import { useWallet } from './wallet'
+import { PaymentDetails, RolloverStatus } from './RolloverStatus'
 import './treasury.css'
 
 // The program keeps one trillion index units per atomic USDC unit.
@@ -90,6 +92,8 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
   const isFunded = (member: VotingMember) => member.isFunded && member.fundedCycle === pool.currentCycle && member.depositedTotal >= pool.memberObligationAmountAtomic
   const pending = withdrawals.filter(request => request.status === 'Pending')
   const spent = withdrawals.filter(request => request.status === 'Spent')
+  const failed = withdrawals.filter(request => request.status === 'FundingFailed' || request.status === 'PaymentFailed')
+  const rolling = Boolean(metrics.scanningWithdrawals || metrics.rolloverCursor || snapshot.progress?.active)
   const directByMember = new Map<string, bigint>()
   for (const request of spent) {
     if (!request.requiresProposal) directByMember.set(request.requester, (directByMember.get(request.requester) ?? 0n) + request.amount)
@@ -98,13 +102,14 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
   let restriction = ''
   if (metrics?.isClosing) restriction = 'The pool is closing and spending is disabled.'
   else if (metrics?.isLocked) restriction = 'The pool is locked and spending is paused.'
+  else if (rolling) restriction = 'Spending resumes after cycle rollover finishes.'
   else if (!pool.testingEnabled) {
-    if (metrics?.rolloverCursor) restriction = 'Spending resumes after cycle rollover finishes.'
-    else if (now === null) restriction = 'The RPC did not report the current cycle time.'
+    if (now === null) restriction = 'The RPC did not report the current cycle time.'
     else if (now >= pool.cycleStartedAt + pool.cycleDurationSeconds) restriction = 'The cycle is overdue. Spending resumes after rollover.'
   }
 
   return <>
+    <RolloverStatus snapshot={snapshot} />
     <section aria-labelledby="treasury-limits">
       <h3 id="treasury-limits">Cycle {pool.currentCycle.toString()} spending limits</h3>
       {restriction && <p className="pool-warning">{restriction}</p>}
@@ -130,13 +135,17 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
     <section aria-labelledby="treasury-pending">
       <h3 id="treasury-pending">Pending withdrawal requests</h3>
       {pending.length ? <p>The chain stores the justification hash for each request.</p> : <p>No withdrawal requests are pending.</p>}
-      {pending.map(request => <RequestCard key={request.address} request={request} requester={membersByAddress.get(request.requester)} />)}
+      {pending.map(request => <RequestCard snapshot={snapshot} key={request.address} request={request} requester={membersByAddress.get(request.requester)} />)}
     </section>
 
+    {failed.length > 0 && <section aria-labelledby="treasury-failures">
+      <h3 id="treasury-failures">Unpaid withdrawals</h3>
+      {failed.map(request => <RequestCard snapshot={snapshot} key={request.address} request={request} requester={membersByAddress.get(request.requester)} />)}
+    </section>}
     <section aria-labelledby="treasury-history">
       <h3 id="treasury-history">Spend history</h3>
       {!spent.length && <p>No withdrawals have been paid.</p>}
-      {spent.map(request => <RequestCard key={request.address} request={request} requester={membersByAddress.get(request.requester)} />)}
+      {spent.map(request => <RequestCard snapshot={snapshot} key={request.address} request={request} requester={membersByAddress.get(request.requester)} />)}
     </section>
 
     <section aria-labelledby="treasury-benefits">
@@ -146,7 +155,7 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
       {members.map(member => {
         // During rollover, some members have moved into the next cycle and their
         // remaining index delta cannot be interpreted from the current pool cycle.
-        const delta = metrics && !metrics.rolloverCursor && isFunded(member)
+        const delta = metrics && !rolling && isFunded(member)
           && metrics.cumulativeBenefitPerMember > member.lastBenefitIndex
           ? metrics.cumulativeBenefitPerMember - member.lastBenefitIndex : 0n
         return <article className="treasury-record" key={member.address}>
@@ -154,7 +163,7 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
             <div className="treasury-address"><dt>Member wallet</dt><dd><CopyAddress address={member.wallet} label="member wallet address" /></dd></div>
             <div><dt>Direct capped withdrawals</dt><dd>{usdc(directByMember.get(member.address) ?? 0n)}</dd></div>
             <div><dt>Settled accounting benefit</dt><dd>{usdc(member.cumulativeBenefitReceived)}</dd></div>
-            <div><dt>Unsettled group benefit</dt><dd>{metrics && !metrics.rolloverCursor ? usdc(delta / BENEFIT_SCALE) : 'Unavailable'}</dd></div>
+            <div><dt>Unsettled group benefit</dt><dd>{metrics && !rolling ? usdc(delta / BENEFIT_SCALE) : 'Unavailable'}</dd></div>
           </dl>
         </article>
       })}
@@ -162,13 +171,13 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
   </>
 }
 
-function RequestCard({ request, requester }: { request: Withdrawal; requester?: VotingMember }) {
+function RequestCard({ request, requester, snapshot }: { snapshot: TreasurySnapshot; request: Withdrawal; requester?: VotingMember }) {
   const spent = request.status === 'Spent'
   const authorization = request.requiresProposal ? 'Governance proposal' : 'Cycle limit'
   return <article className="treasury-record">
     <div className="treasury-record-heading">
       <strong>Request #{request.id.toString()} · {usdc(request.amount)}</strong>
-      <span className={`tag${spent ? '' : ' warning'}`}>{spent ? 'Paid' : 'Pending'}</span>
+      <span className={`tag${spent ? '' : ' warning'}`}>{spent ? 'Paid' : request.status === 'Pending' ? 'Pending' : 'Unpaid'}</span>
     </div>
     <dl className="treasury-record-details">
       <div><dt>Authorization</dt><dd>{authorization}</dd></div>
@@ -177,5 +186,38 @@ function RequestCard({ request, requester }: { request: Withdrawal; requester?: 
       {!spent && <div className="treasury-address"><dt>Justification hash</dt><dd>{request.justificationHash}</dd></div>}
       {spent && !request.requiresProposal && <div><dt>{requester ? 'Direct member benefit' : 'Direct payment'}</dt><dd>{usdc(request.amount)} paid to requester</dd></div>}
     </dl>
+    <PaymentDetails snapshot={snapshot} request={request} />
+    <WithdrawalCosts key={request.status} request={request} vault={snapshot.pool.vault} />
   </article>
+}
+
+function WithdrawalCosts({ request, vault }: { request: Withdrawal; vault: string }) {
+  const { endpoint, programId } = useWallet()
+  const [history, setHistory] = useState<Awaited<ReturnType<typeof withdrawalHistory>>>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const load = async () => {
+    setBusy(true)
+    setError('')
+    try {
+      setHistory(await withdrawalHistory(new Connection(endpoint, 'confirmed'), programId, request, vault))
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <div className="payment-details">
+    <button className="text-button" disabled={busy} onClick={() => void load()}>{busy ? 'Reading fees…' : 'Check SOL fees and receipts'}</button>
+    {error && <p role="alert">{error}</p>}
+    {history && <>
+      {([['Request', history.request], ['Rollover', history.rollover]] as const).map(([label, cost]) => cost &&
+        <p key={label}>{label} transaction · {cost.fee.toLocaleString()} lamports in fees
+          {cost.rent !== undefined && ` · ${cost.rent.toLocaleString()} lamports in request rent`}
+          {' '}· Fee payer <CopyAddress address={cost.payer} label={`${label} fee payer`} />
+          {' '}· Signature <CopyAddress address={cost.signature} label={`${label} transaction`} />
+        </p>)}
+      <p>Fees cover each entire transaction. The RPC lookup checks the 30 most recent request transactions. Missing receipts may be outside that history.</p>
+    </>}
+  </div>
 }

@@ -1,5 +1,6 @@
 import { CopyAddress, CopyAddressButton } from './CopyAddress'
 import { useEffect, useRef, useState } from 'react'
+import { PaymentDetails, RolloverStatus } from './RolloverStatus'
 import { Connection } from '@solana/web3.js'
 import { AutomationProposalContextDetails, AutomationProposalDetails, useAutomationProposalContext } from './AutomationPanel'
 import { useWallet } from './wallet'
@@ -64,6 +65,20 @@ export function GovernanceView({ address }: { address: string }) {
     return () => { disposed = true; clearInterval(timer) }
   }, [source, refresh, wallet.endpoint, wallet.programId, address])
   useEffect(() => { setMessage('') }, [source])
+  const rolling = Boolean(snapshot?.progress?.active || snapshot?.pool.metrics.scanningWithdrawals || snapshot?.pool.metrics.rolloverCursor)
+  const opened = useRef(false)
+  useEffect(() => {
+    if (opened.current || !snapshot) return
+    const params = new URLSearchParams(window.location.search)
+    if (address !== params.get('pool') || !params.has('proposalId')) return
+    opened.current = true
+    const p = snapshot.proposals.find(p => p.id.toString() === params.get('proposalId'))
+    if (!p) return setError('Linked proposal is unavailable. Refresh to check its status.')
+    if (params.get('comfiAction') === 'execute_proposal' && p.action.kind === 'ApproveWithdrawal') {
+      setMessage('Approved withdrawals settle only at rollover. No manual execution is available.')
+    }
+    document.getElementById(`proposal-${p.id}`)?.focus()
+  }, [address, snapshot])
   const own = snapshot?.members.find(m => m.wallet === wallet.publicKey)
   const canSign = wallet.connected && wallet.walletMode !== 'mock'
   const transact = async (operation: Parameters<typeof buildGovernanceTransaction>[3]) => {
@@ -73,6 +88,7 @@ export function GovernanceView({ address }: { address: string }) {
       // Re-read chain state before requesting the wallet signature.
       const fresh = await fetchGovernance(new Connection(wallet.endpoint, 'confirmed'), wallet.programId, address)
       if (sourceRef.current !== source) throw new Error('Wallet or network changed; retry.')
+      if (fresh.pool.currentCycle !== snapshot.pool.currentCycle) throw new Error('Cycle changed. Refresh and review the action again.')
       const op = 'proposal' in operation ? { ...operation, proposal: fresh.proposals.find(p => p.address === operation.proposal.address)! } : operation
       if ('proposal' in op && !op.proposal) throw new Error('Proposal no longer exists; refresh.')
       const tx = buildGovernanceTransaction(wallet.programId, wallet.publicKey, fresh, op)
@@ -86,17 +102,18 @@ export function GovernanceView({ address }: { address: string }) {
     vote && isAutomationProposalKind(vote.action.kind) && (voteAutomationContext?.loading || voteAutomationContext?.error),
   )
   return <section className="governance-view" aria-label="Governance and proposals">
-    <div className="section-head"><div><h2>Governance & proposals</h2><p>Live chain state · refreshes every 10 seconds</p></div><button className="primary" disabled={!snapshot || !snapshot.pool.metrics || !canSign || busy} onClick={() => setCreating(true)}>Create Proposal</button></div>
+    <div className="section-head"><div><h2>Governance & proposals</h2><p>Live chain state · refreshes every 10 seconds</p></div><button className="primary" disabled={!snapshot || !snapshot.pool.metrics || !canSign || busy || rolling || snapshot.pool.metrics.isClosing} onClick={() => setCreating(true)}>Create Proposal</button></div>
     {!canSign && <p>Select and connect ComFi Wallet, Phantom or Backpack to sign governance transactions.</p>}
     {error && <p className="pool-error" role="alert">{error}<button className="outline" onClick={() => setRefresh(n => n + 1)}>Retry</button></p>}
     {message && <p role="status" className="transaction-result">{message}</p>}
     {!snapshot && !error && <p role="status">Loading governance…</p>}
     {snapshot?.pool.metrics && <>
+      <RolloverStatus snapshot={snapshot} />
       {snapshot.withdrawals.filter(r => r.status === 'Pending' && !r.requiresProposal).map(r =>
         <article key={r.address} className="governance-proposal">
           <strong>Pending capped withdrawal · {formatUsdc(r.amount)}</strong>
           <p>Spender <CopyAddress address={r.requester} label="spender address" /> · Recipient <CopyAddress address={r.recipient} label="recipient account" /></p>
-          <button className="outline" disabled={busy || !canSign || !own} onClick={() => void transact({ kind: 'spend', request: r.address })}>Execute withdrawal</button>
+          <button className="outline" disabled={busy || !canSign || !own || rolling || snapshot.pool.metrics.isLocked || snapshot.pool.metrics.isClosing} onClick={() => void transact({ kind: 'spend', request: r.address })}>Execute withdrawal</button>
         </article>)}
       {proposalSections.map(({ origin, heading, empty }) => {
         const proposals = snapshot.proposals.filter(proposal => proposal.origin === origin)
@@ -104,22 +121,27 @@ export function GovernanceView({ address }: { address: string }) {
           <h3>{heading}</h3>
           {proposals.length === 0 ? <p>{empty}</p> : proposals.map(p => {
             const eligibility = proposalEligibility(snapshot.pool, p, snapshot.now, snapshot.cycleElectorates?.[p.deadlineCycle.toString()])
+            const action = p.action
+            const request = action.kind === 'ApproveWithdrawal' ? snapshot.withdrawals.find(r => r.address === action.request) : null
             const power = votingPower(snapshot.pool, own, p.action)
             const voted = snapshot.receipts.some(r => r.proposal === p.address && r.voter === own?.address)
-            return <article className="governance-proposal" key={p.address}>
+            return <article className="governance-proposal" id={`proposal-${p.id}`} tabIndex={-1} key={p.address}>
               <div className="section-head compact"><h4>#{p.id.toString()} · {p.action.kind}</h4><span className={`tag proposal-${p.state.toLowerCase()}`}>{eligibility.status}</span></div>
               <p>{actionDetails(p.action, snapshot, wallet.programId)}</p>
+              {request && <PaymentDetails snapshot={snapshot} request={request} proposal={p} />}
+              {p.action.kind === 'SetSpenderLimit' && p.state === 'Executable' && <p>Manual execution applies this cycle. Rollover execution sets the limit for the next cycle.</p>}
+              {p.action.kind === 'ClosePool' && p.state === 'Executable' && snapshot.pool.metrics.pendingApprovals > 0n && <p>Rollover must resolve outstanding approvals before closure.</p>}
               {isAutomationProposalKind(p.action.kind) && <AutomationProposalDetails pool={address} action={p.action} />}
               <p>Proposal <CopyAddress address={p.address} label="proposal address" /></p>
               <p>YES {p.yesVotes} · NO {p.noVotes}{eligibility.required !== undefined && ` · ${eligibility.required} YES required, with more YES than NO`}</p>
               {eligibility.required === undefined && eligibility.status === 'Open' && <p>The deadline cycle’s electorate was unavailable.</p>}
               <p>Voting cycles {p.votingCycle.toString()}–{p.deadlineCycle.toString()} · Current cycle {snapshot.pool.currentCycle.toString()} · {p.executionMode === 'threshold_met' ? 'Finalize when threshold is met or after deadline' : 'Finalize after deadline cycle'}</p>
-              {p.state === 'Executable' && <p>Execution from cycle {p.executableCycle.toString()} and {new Date(Number(p.executableAfter) * 1000).toLocaleString()} · {eligibility.canExecute ? 'Ready' : 'Waiting for delay or pool eligibility'}</p>}
+              {p.action.kind !== 'ApproveWithdrawal' && p.state === 'Executable' && <p>Execution from cycle {p.executableCycle.toString()} and {new Date(Number(p.executableAfter) * 1000).toLocaleString()} · {eligibility.canExecute ? 'Ready' : 'Waiting for delay or pool eligibility'}</p>}
               {!eligibility.cycleCurrent && <p className="pool-warning">Cycle rollover is required before governance transactions.</p>}
               <div className="governance-actions">
                 <button className="outline" disabled={busy || !canSign || !eligibility.canVote || !power.eligible || voted} onClick={() => setVote(p)}>{voted ? 'Already voted' : 'Vote'}</button>
                 <button className="outline" disabled={busy || !canSign || !eligibility.canFinalize} onClick={() => void transact({ kind: 'finalize', proposal: p })}>Finalize result</button>
-                <button className="primary" disabled={busy || !canSign || !eligibility.canExecute || (p.action.kind === 'ApproveWithdrawal' && !own)} onClick={() => void transact({ kind: 'execute', proposal: p })}>Execute proposal</button>
+                {p.action.kind !== 'ApproveWithdrawal' && <button className="primary" disabled={busy || !canSign || !eligibility.canExecute} onClick={() => void transact({ kind: 'execute', proposal: p })}>Execute proposal</button>}
               </div>
               {!power.eligible && <small>{power.reason}</small>}
             </article>
@@ -172,10 +194,10 @@ function CreateProposal({ snapshot, ownAddress, busy, transactionError, close, s
         <p>Target wallet <CopyAddress address={selectedMember.wallet} label="target wallet address" /></p>}
       {kind === 'SetSpenderLimit' && selectedInstallation && <p>
         Installation <CopyAddress address={selectedInstallation.address} label="installation address" />
-        This limit expires at the next rollover after execution and grants no voting rights.
+        A manual grant applies this cycle. A rollover grant applies next cycle. A spending limit grants no voting rights.
       </p>}
       {kind === 'SetSpenderLimit' && <label>USDC limit per cycle<input required inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></label>}
-      {kind === 'ApproveWithdrawal' && <label>Pending request<select required value={target} onChange={e => setTarget(e.target.value)}><option value="">Select request</option>{snapshot.withdrawals.filter(r => r.status === 'Pending' && r.requiresProposal).map(r => <option key={r.address} value={r.address}>{short(r.address)} · {formatUsdc(r.amount)} → {short(r.recipient)}</option>)}</select></label>}
+      {kind === 'ApproveWithdrawal' && <label>Pending request<select required value={target} onChange={e => setTarget(e.target.value)}><option value="">Select request</option>{snapshot.withdrawals.filter(r => r.status === 'Pending' && r.requiresProposal && r.retryProposal === null).map(r => <option key={r.address} value={r.address}>{short(r.address)} · {formatUsdc(r.amount)} → {short(r.recipient)}</option>)}</select></label>}
       {kind === 'ApproveWithdrawal' && selectedRequest && <>
         <p>Request account <CopyAddress address={selectedRequest.address} label="withdrawal request address" /></p>
         <p>Recipient account <CopyAddress address={selectedRequest.recipient} label="recipient account address" /></p>

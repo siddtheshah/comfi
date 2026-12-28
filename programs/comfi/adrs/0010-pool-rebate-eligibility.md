@@ -305,9 +305,14 @@ and provider-funded automation rewards retain their separate budgets.
 
 ## Implementation References
 
-[Pool logic](../src/pool.rs) already resolves some proposals at rollover.
-It still handles proposal execution and withdrawal settlement separately.
-`tally_closure_claims` runs after closure, when ordinary rollover is blocked.
-The [backlog](../../../TASKLIST.md) tracks moving these operations into
-rollover and removing standalone settlement for one-time withdrawals.
-Existing standalone calls pay no rebate.
+[Inventory and payment processing](../src/rollover.rs) freezes the boundary,
+resolves votes, settles approved withdrawals and links verified failures to
+their outcomes. [Settlement](../src/settlement.rs) executes the remaining
+[governance actions](0010-governance.md), plans the rebate, tallies closure
+claims and pays the completing wallet. [Pool logic](../src/pool.rs) applies
+member updates and handles standalone closure between boundaries. Standalone
+calls earn no rebate.
+
+The [shared planner](../../../apps/shared/rollover-inventory.ts) resumes from
+confirmed cursors. See the [program guide](../README.md#rollover-funding-and-proposal-inventory)
+for account order and the [task list](../../../TASKLIST.md) for verification.
