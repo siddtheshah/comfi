@@ -1,5 +1,7 @@
 # ComFi task list
 
+- [ ] [Claimed: Codex-ADR11 | Deadline: 2026-12-29T23:23:45Z] Draft ADR 0011 for rollover failure isolation, proposal conditions, deferral, re-proposal timing and independent voted closure.
+
 ## Execution and fees
 
 Follow [ADR 0010](programs/comfi/adrs/0010-pool-rebate-eligibility.md) for eligibility and [ADR 0009](programs/comfi/adrs/0009-execution-and-fee-payers.md) for payment. Completed entries record earlier work, including designs since replaced.
