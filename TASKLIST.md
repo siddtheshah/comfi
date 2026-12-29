@@ -1,6 +1,6 @@
 # ComFi task list
 
-- [ ] [Claimed: Codex-Closure | Deadline: 2026-12-29T23:41:00Z] Revise ADR 0011 for cycle-independent closure and type-based proposal grouping with mandatory budget grouping.
+- [x] [Completed: Codex-Closure] Revise ADR 0011 for cycle-independent closure and type-based proposal grouping with mandatory budget grouping.
 
 - [x] [Completed: Codex-ADR11] Draft [ADR 0011](programs/comfi/adrs/0011-rollover-liveness.md) for rollover failure isolation, proposal conditions, deferral, re-proposal timing and independent voted closure.
 

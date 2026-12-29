@@ -19,7 +19,7 @@ make it impossible to fund a voter who could repair them.
 - Unrelated work must progress even if an external program never cooperates.
 - Voters must know which actions depend on one another, how long approval
   lasts and whether a failure can hold the boundary open.
-- A valid decision to close must take effect even if the cycle never advances.
+- Members must be able to open and finish a closure vote even if the cycle never advances.
 - Preserve committed transfers, protected capital and fair closure accounting.
 
 ## Considered Options
@@ -28,7 +28,7 @@ A single ordered queue gives every provider a veto. Letting a cranker skip
 any failed transaction gives the cranker a veto instead. Counting failed
 transactions cannot establish failure because a reverted transaction leaves
 no durable counter. Use explicit execution terms, independent work records
-and a separate instruction for voted closure.
+and a separate voting and settlement process for closure.
 
 ## Decision Outcome
 
@@ -41,7 +41,7 @@ approval. No caller may change policy after a vote.
 
 | Field | Meaning | Default |
 | --- | --- | --- |
-| `requires` | Bounded list of earlier proposal IDs in this pool that must all have succeeded | Empty |
+| Merge group | Derived from the action and the state it changes | Assigned by the program |
 | `blocking` | Whether unresolved execution can hold normal cycle completion | False |
 | `defer_until` | Last eligible cycle for the same approval, or absent for a non-deferrable action | Absent |
 | `repropose_after` | Positive number of cycles after terminal failure before a fresh vote may open, or `Never` | One for withdrawals, `Never` otherwise |
@@ -49,32 +49,66 @@ approval. No caller may change policy after a vote.
 All numeric windows have finite protocol bounds. Reject unsupported
 combinations before voting. Only action types expressly allowed by the
 program may block, and voters must approve that flag at the pool's critical
-configuration threshold or higher. Initially allow only configuration changes
+configuration threshold or higher. Initially allow only nonfinancial configuration changes
 to block. A blocking action has a finite on-chain deadline and cannot defer
 to a future cycle while holding the current one open. Closure has fixed
 rules below and cannot be made conditional, deferrable or subject to a veto.
 
-### Antecedents and ordering
+### Which changes must merge together?
 
-Require distinct, lower IDs and validate pool identity, account address
-and execution phase at creation. Reject forward references and dependencies
-on closure. A later phase cannot supply a prerequisite for an earlier phase
-at the same boundary. For example, a withdrawal can require an installation
-completed before the payment phase. It cannot require an installation first
-scheduled after that payment.
+The program derives the group. Voters see the affected state and base
+version. There is no user-defined dependency graph or condition language.
+The only prerequisites are the action's own checks and, for a grouped
+change, acceptance of the complete group.
 
-Evaluate once at each eligible decision point using committed receipts in
-phase order, then ascending proposal ID within a phase. Only `Executed`
-satisfies a requirement. A passed vote, a deferred action and a replacement
-proposal do not. For a configuration, distinguish staging from activation.
-An action requiring active rules must name the applied configuration version
-and wait until that version is live. Superseded versions fail that condition.
+| Change | Merge rule |
+| --- | --- |
+| Admission, eviction, automation lifecycle or nonfinancial configuration | Apply independently when targets are disjoint. Recheck the expected target version and ordinary eligibility at commit. |
+| Competing edits to the same member, installation or configuration field | In ascending proposal ID order, the first valid edit advances the version. A conflicting edit fails as stale. Unrelated edits continue. |
+| One-time withdrawals, member and automation spending limits, contribution obligations and rebate terms | Merge all approved changes due at the same pool boundary as one budget. |
+| Voted closure | Always outside every group and queue. |
 
-A rejected, failed, expired or superseded antecedent fails its dependent
-immediately. A still-pending antecedent is unmet. Fail the dependent unless
-it can defer under the table below. Record the reason and antecedent ID.
-Never silently substitute a successor. A permanently impossible condition
-requires a new proposal with revised terms and cannot auto-repeat.
+Apply only the fields that changed from the approved base. A full configuration
+payload cannot overwrite unrelated edits. A proposal touching any budget
+field goes into the budget in its entirety. Validate its other fields there too.
+Process independent edits before budget validation in a staged view, preserving
+the ending electorate and withdrawal authorization. For example, two edits to
+different installations can succeed independently. A new limit for an
+installation being revoked must fail validation against the staged state.
+
+#### One budget decision per pool and boundary
+
+1. Keep individual votes and thresholds. Freeze the complete set of approved,
+   due budget edits at cutoff, including eligible deferrals. Exclude rejected
+   and still timelocked items. Deduplicate identical payment requests.
+   No caller can split the set, execute a budget edit standalone or choose
+   winners by transaction order. Existing discretionary draws against already
+   active limits retain their ordinary spending checks.
+2. Stage the changes in bounded batches against the same snapshot. Validate
+   every target, reject incompatible writes within the budget, and check all
+   due payments together against ADR 0010 spendable funds. Keep time periods
+   separate. A future contribution cannot fund a current payment. A cap
+   authorizes future spending and reserves no cash. Rebate policy changes
+   apply next cycle. The current optional rebate remains subordinate to
+   payments.
+3. Publish one acceptance record only after proving completeness and validity.
+   No staged entry has effect without that record. A conflict, unmet
+   prerequisite or shortfall prevents **every** change in that budget from
+   taking effect. Keep prior rules, release provisional holds and continue
+   unrelated work. A shortfall fails the group. For temporary unavailability
+   defer the whole group only if every item allows another cycle. Otherwise
+   fail the group. Budget proposals cannot block rollover. A fresh vote
+   re-enters the budget for its next eligible boundary.
+4. Acceptance commits the plan together. Pay from the reserved total in
+   resumable batches and activate future terms at their approved boundary.
+   An individual transfer that fails after acceptance follows ADR 0010's
+   payment failure rules. It cannot undo a settled transfer or reopen the
+   merge. Closure can still cancel outstanding work.
+
+For example, with 100 USDC available, approved payments of 60 and 50 and
+a new spending limit all fail the same budget check. An unrelated admission
+can proceed. With 110 available the budget fits, even if the new limit is
+200, because that limit creates no payment or guaranteed balance.
 
 ### What happens at the boundary
 
@@ -140,56 +174,71 @@ A failed validation must not require a corrective vote to finish rollover.
 For a retryable terminal failure in cycle N with delay D, store a unique
 successor entitlement due at N+D. Anyone may materialize it once, outside
 mandatory rollover, when the pool is open and the vote can start. If late,
-use the first available full voting window. Preserve the action, conditions
+use the first available full voting window. Preserve the action, base versions
 and retry policy, link the predecessor, issue a new ID and zero votes, and
 apply current voting rules and fresh execution delays. Express deferral
 duration relative to the new eligibility window. Never extend an expired
 provider authorization. A revised authorization requires a new submission.
 
 Repeat the schedule after each approved attempt fails. No automatic successor
-for a rejection, stale authority, impossible dependency, pending deferral,
+for a rejection, stale authority, obsolete base version, pending deferral,
 ambiguous transaction or closing pool. Scheduling and retries earn no
 execution rebate. Failure to fund successor rent cannot stall rollover.
 
-For example, an invocation requires successful installation #41. With
-eligibility in cycle 8 and deferral through 9, it waits in 8 if #41 is still
-pending. If #41 succeeds but invocation remains unavailable through 9,
-a delay of three opens a fresh vote no earlier than cycle 12. If #41 was
-rejected, the invocation fails and requires revised terms.
+For example, an invocation eligible in cycle 8 can defer through 9 if the
+provider is unavailable. If it fails in 9, a delay of three opens a fresh
+vote no earlier than cycle 12. Revocation invalidates the old authorization.
 
-### Voted closure always takes effect
+### Voted closure runs on its own clock
 
-Provide a permissionless `actuate_voted_close` instruction valid in every
-phase, including before indexing, during partial member processing and
-while locked. It takes the pool, canonical close proposal and the bounded
-vote evidence required for that proposal. It never traverses the work queue,
-calls a provider, transfers tokens or requires a new vote.
+Opening, voting, deciding, sealing, tallying and claiming must work with
+normal cycle processing stopped. No step requires proof of a stall, a
+current cycle, quorum unlock, a proposal inventory scan, a provider call or
+a successful rollover. Use a separate pool-scoped ballot sequence so a
+closure vote cannot change the frozen ordinary proposal count.
 
-1. Verify pool binding and a valid passed close vote. Accept an existing
-   approval or finalize the vote directly under its original threshold,
-   electorate and voting mode. Persist the required electorate before any
-   member mutation. If rollover never started, derive it from the unchanged
-   ending pool when due. Preserve historical snapshots for delayed votes.
-   A frozen cycle must not prevent a deadline vote from ending. Bind a
-   wall-clock fallback deadline at creation and stop accepting votes at
-   that deadline if advancement stalls. Never infer approval from inactivity.
-2. **Immediately latch the decision irreversibly.** Seal the pool against
-   new spending, governance, retries and further normal rollover writes.
-   Record the winning proposal and committed progress atomically. Duplicate
-   calls and other passed close votes converge on the same closure. Every
-   competing instruction checks the seal before committing.
-3. Preserve the approved notice period before distributions. At approval
-   fix a finite timestamp for the remaining cycle delay using the frozen
-   cycle duration and take the later of that time and the ordinary timelock.
-   Credit time already served. No further cycle increments are required.
-   The pool is already closing while this clock runs.
+1. **Open.** Any eligible member can open a closure ballot immediately,
+   including during partial funding or a lock. Maintain a versioned snapshot
+   of the last fully committed membership, funding and closure rules from
+   pool creation onward. Publish changes atomically with the corresponding
+   roster commit. Until then use the previous version, including historical
+   voter records for members already processed. Pin that version for the
+   ballot. No scan of a partially rewritten roster is required.
+2. **Vote.** Funded members may vote regardless of maturation. When nobody
+   is funded, use active contributors with positive lifetime contributions.
+   Use the same eligible set for proposing, voting and the denominator.
+   Each eligible member has one vote per ballot, with one receipt. Freeze
+   the pool threshold with a 5,001 bps floor and round required yes votes
+   up. A new ballot uses a bounded duration in seconds from the chain clock.
+   Voting opens at creation and ends at the exclusive deadline. Cycle
+   changes cannot alter eligibility, weights or deadlines. Opening a ballot
+   alone freezes no funds. Allow one live ballot per pool. Anyone can
+   finalize an expired ballot and a loss permits a fresh one immediately.
+3. **Decide and seal.** At the deadline anyone can finalize. If the
+   threshold is met, seal the pool irreversibly in the same transaction.
+   Every ordinary mutation must check for a winning expired ballot before
+   writing, so delaying finalization cannot buy extra spending time. A loss
+   leaves ordinary operations available. Honor existing approved closures
+   immediately through `actuate_voted_close`, even during another ballot.
+   Preserve the original electorate, weights, thresholds and voting mode
+   for outstanding legacy votes with a finite chain-time fallback deadline.
+   All successful paths converge on one seal and one accounting checkpoint.
+   Reject subsequent ordinary writes, including retries and stale batches.
+   No token transfer is required to seal. Notice delays distribution only.
+   Freeze a bounded notice in seconds at ballot creation, measured from
+   approval. For legacy approvals honor the later of the original timelock
+   and the remaining cycle delay converted at the frozen cycle duration,
+   crediting time already served. No cycle advance is required.
 4. Reconcile in permissionless batches from committed receipts and saved
-   member state. Keep paid withdrawals final. Cancel uncommitted effects,
+   member state. Use a closure cursor over the committed roster and liability
+   journal. The seal invalidates all outstanding authorizations at once,
+   so a missing proposal page cannot hold up refunds. Keep paid withdrawals
+   final. Cancel uncommitted effects,
    mark unpaid approvals `PoolClosed`, release their holds once and suppress
    successors. Preserve escrow, surplus and committed benefits. Journal
    member changes before each batch so a partial transition can be reconciled
    to one ending-cycle basis without consuming obligations twice. Discard
-   unpublished next-cycle changes. A mere rebate plan earns no payout.
+   next-cycle changes that have not activated. A mere rebate plan earns no payout.
    Reverse any provisional rebate benefit before tallying. Preserve already
    earned liabilities.
 5. Publish a single verified closure snapshot under [ADR 0001](0001-fair-closure-algorithm.md).
@@ -198,8 +247,10 @@ calls a provider, transfers tokens or requires a new vote.
    or damaged ledger may delay distribution but cannot veto the decision
    to close.
 
-This overrides ADR 0010's requirement to finish a due boundary before
-standalone voted closure. Automatic closure retains its ordinary checks.
+This replaces cycle-based closure voting and ADR 0010's requirement to
+finish a due boundary before voted closure. Automatic closure retains its
+ordinary triggers and uses the same seal. Budget grouping replaces standalone
+budget execution and last-write-wins configuration and allowance updates.
 It also changes [automation failure handling](0010-governance.md), mandatory
 rebate transfer at publication and fixed next-cycle re-proposal timing.
 Existing votes must not acquire new discretionary blocking powers. Migration
@@ -212,9 +263,9 @@ A cranker can withhold work until a deadline. Publish pending work and
 deadlines on chain so another cranker can act. Timeouts record non-execution
 only. Neither bogus accounts nor retries shorten a window. Bind receipts to
 pool, proposal and attempt, and serialize payment, timeout and closure against
-the same state. Reject stale cursors after the seal. Bound dependency fan-in
-and store compact final receipts so checking one item never requires replaying
-its ancestry.
+the same state. Reject stale cursors after the seal. Derive budget membership
+from canonical inventory and verify the complete set before publication.
+Keep the ballot tally and pinned voter records independent of that inventory.
 
 ## Invariants and Properties
 
@@ -223,8 +274,14 @@ Verify on localnet with interrupted batches and competing crankers.
 - A provider that always reverts cannot stop an unrelated configuration,
   payment or next cycle. Only an approved blocker holds completion, and
   expiry releases it without a provider transaction.
-- Test rejected, pending and successful antecedents, cross-pool references,
-  cycles, deadline edges and both deferral choices. No dependent executes early.
+- Test independent and conflicting edits, mixed configuration payloads,
+  omitted budget entries, duplicate requests, shortfalls and both deferral
+  choices. Interrupt staging and prove that no partial budget becomes live.
+- Stop rollover before opening a ballot and leave it stopped through voting,
+  finalization, tally and claims. Repeat while locked, with no funded members
+  and midway through roster changes. Test duplicate votes, pinned eligibility,
+  rejected ballots, deadline races and spending before a winning vote is sealed.
+
 - Fail three successive approved attempts. Check each configured delay,
   one successor per failure, fresh votes, no double payment and no retry
   after rejection or closure.
@@ -239,9 +296,9 @@ Verify on localnet with interrupted batches and competing crankers.
 
 Independent execution adds accounts, rent, monitoring and reconciliation
 work. Deadlines bound waiting but cannot guarantee execution without a
-willing fee payer and a live chain. Voters gain control over dependencies
-and repeated votes without granting an external program indefinite control
-over pool closure.
+willing fee payer and a live chain. A budget conflict can delay otherwise valid
+financial changes. Members retain control over closure and repeated votes
+without granting an external program indefinite control over pool closure.
 
 ## Implementation References
 
