@@ -278,6 +278,8 @@ pub struct IndexRolloverProposals<'info> {
         seeds = [RolloverProgress::SEED, pool.key().as_ref()], bump
     )]
     pub progress: Box<Account<'info, RolloverProgress>>,
+    #[account(mut, has_one = pool, seeds = [crate::Control::SEED, pool.key().as_ref()], bump = control.bump)]
+    pub control: Box<Account<'info, crate::Control>>,
     #[account(
         init_if_needed, payer = cranker,
         space = 8 + RolloverInventory::INIT_SPACE,
@@ -294,11 +296,11 @@ pub(crate) fn index_batch(ctx: Context<IndexRolloverProposals>, page: u64) -> Re
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
     let progress = &mut ctx.accounts.progress;
     progress.bind(pool.key())?;
-    let bound = if progress.active {
-        progress.upper_bound
-    } else {
-        pool.next_proposal_id
-    };
+    pool.ensure_idle()?;
+    require!(!progress.active && ctx.accounts.control.schema == 1
+        && ctx.accounts.control.owner == crate::TransitionOwner::Open,
+        ComfiError::InvalidRolloverProgress);
+    let bound = pool.next_proposal_id;
     let inventory = &mut ctx.accounts.inventory;
     let capacity = RolloverInventory::CAPACITY;
     require!(
@@ -381,6 +383,8 @@ pub struct ScanRolloverWithdrawals<'info> {
     pub vault: Box<Account<'info, TokenAccount>>,
     #[account(mut, has_one = pool, seeds = [RolloverProgress::SEED, pool.key().as_ref()], bump)]
     pub progress: Box<Account<'info, RolloverProgress>>,
+    #[account(mut, has_one = pool, seeds = [crate::Control::SEED, pool.key().as_ref()], bump = control.bump)]
+    pub control: Box<Account<'info, crate::Control>>,
     #[account(mut, has_one = pool, seeds = [b"rollover-inventory", pool.key().as_ref(), &page.to_le_bytes()], bump)]
     pub inventory: Box<Account<'info, RolloverInventory>>,
     pub cranker: Signer<'info>,
@@ -542,7 +546,7 @@ pub(crate) fn scan_batch(
     ctx: Context<ScanRolloverWithdrawals>,
     page: u64,
     cursor: u64,
-    cycle: u64,
+    expected: crate::Checkpoint,
     phase: RolloverPhase,
 ) -> Result<()> {
     let pool = &mut ctx.accounts.pool;
@@ -555,10 +559,11 @@ pub(crate) fn scan_batch(
         ComfiError::CycleNotReady
     );
     require!(
-        pool.rollover_cursor.is_none() && pool.current_cycle == cycle,
+        pool.rollover_cursor.is_none() && pool.current_cycle == expected.cycle,
         ComfiError::InvalidRolloverProgress
     );
-    progress.begin_or_resume(pool.key(), pool, ctx.accounts.vault.amount, now)?;
+    require!(pool.to_account_info().data_len() >= Pool::SPACE, ComfiError::ClosureClaimsMigrationRequired);
+    ctx.accounts.control.enter(pool.key(), pool, progress, expected, ctx.accounts.vault.amount, now)?;
     require!(
         progress.phase == phase
             && cursor == progress.scan_cursor
@@ -672,7 +677,7 @@ pub(crate) fn scan_batch(
     if let Some((info, output)) = earlier {
         output.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
     }
-    Ok(())
+    ctx.accounts.control.checkpoint(pool, progress)
 }
 
 fn read_proposal(info: &AccountInfo, pool: Pubkey) -> Result<Proposal> {
@@ -1179,6 +1184,8 @@ pub struct RecordWithdrawalFailure<'info> {
     pub pool: Box<Account<'info, Pool>>,
     #[account(mut, has_one = pool, seeds = [RolloverProgress::SEED, pool.key().as_ref()], bump)]
     pub progress: Box<Account<'info, RolloverProgress>>,
+    #[account(mut, has_one = pool, seeds = [crate::Control::SEED, pool.key().as_ref()], bump = control.bump)]
+    pub control: Box<Account<'info, crate::Control>>,
     #[account(has_one = pool, seeds = [Proposal::SEED, pool.key().as_ref(), &approval.id.to_le_bytes()], bump = approval.bump)]
     pub approval: Box<Account<'info, Proposal>>,
     #[account(mut, has_one = pool, seeds = [b"request", pool.key().as_ref(), &request.id.to_le_bytes()], bump = request.bump)]
@@ -1196,9 +1203,11 @@ pub struct RecordWithdrawalFailure<'info> {
 
 // Drain one committed failure at a time after the quorum decision. The same
 // instruction records a terminal failure without creating a vote on closure.
-pub(crate) fn record_failure(ctx: Context<RecordWithdrawalFailure>) -> Result<()> {
+pub(crate) fn record_failure(ctx: Context<RecordWithdrawalFailure>, expected: crate::Checkpoint) -> Result<()> {
     let pool = &mut ctx.accounts.pool;
     let progress = &mut ctx.accounts.progress;
+    require!(expected.phase == RolloverPhase::Outcomes, ComfiError::InvalidRolloverProgress);
+    ctx.accounts.control.enter(pool.key(), pool, progress, expected, 0, Clock::get()?.unix_timestamp)?;
     let approval = &ctx.accounts.approval;
     let request = &mut ctx.accounts.request;
     require!(
@@ -1257,7 +1266,7 @@ pub(crate) fn record_failure(ctx: Context<RecordWithdrawalFailure>) -> Result<()
     if progress.next_failure.is_none() {
         progress.after_outcomes(pool)?;
     }
-    Ok(())
+    ctx.accounts.control.checkpoint(pool, progress)
 }
 
 fn fresh_vote(pool: &Pool, approval: &Proposal, bump: u8) -> Result<Proposal> {

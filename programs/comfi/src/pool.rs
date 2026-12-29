@@ -199,6 +199,8 @@ pub struct RollCycle<'info> {
         seeds = [RolloverProgress::SEED, pool.key().as_ref()], bump
     )]
     pub progress: Box<Account<'info, RolloverProgress>>,
+    #[account(mut, has_one = pool, seeds = [crate::Control::SEED, pool.key().as_ref()], bump = control.bump)]
+    pub control: Box<Account<'info, crate::Control>>,
     #[account(mut, address = pool.vault @ ComfiError::InvalidVault)]
     pub vault: Box<Account<'info, TokenAccount>>,
     pub system_program: Program<'info, System>,
@@ -998,11 +1000,8 @@ impl Pool {
     }
 
     pub fn ensure_cycle_current_at(&self, current_timestamp: i64) -> Result<()> {
+        self.ensure_idle()?;
         if !self.is_closing {
-            require!(
-                self.rollover_cursor.is_none(),
-                ComfiError::CycleRollRequired
-            );
             let next_start = self.next_cycle_start()?;
             require!(
                 current_timestamp < next_start,
@@ -1012,8 +1011,13 @@ impl Pool {
         Ok(())
     }
 
-    pub fn ensure_cycle_current(&self) -> Result<()> {
+    pub(crate) fn ensure_idle(&self) -> Result<()> {
         require!(!self.scanning_withdrawals && self.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
+        Ok(())
+    }
+
+    pub fn ensure_cycle_current(&self) -> Result<()> {
+        self.ensure_idle()?;
         if !self.is_closing && !self.testing_enabled {
             let now = Clock::get()?.unix_timestamp;
             self.ensure_cycle_current_at(now)?;
@@ -2199,11 +2203,20 @@ pub(super) fn process_cycle_members<'info>(
     Ok((exited_claims, processed_members))
 }
 
-pub fn roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>) -> Result<()> {
-    roll_batch(ctx, None, false)
+pub fn roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>, expected: crate::Checkpoint) -> Result<()> {
+    roll_batch(ctx, expected, None, false)
 }
 
-fn roll_batch<'info>(ctx: Context<'info, RollCycle<'info>>, atomic_advance: Option<u64>, testing: bool) -> Result<()> {
+fn roll_batch<'info>(mut ctx: Context<'info, RollCycle<'info>>, expected: crate::Checkpoint, atomic_advance: Option<u64>, testing: bool) -> Result<()> {
+    let accounts = &mut ctx.accounts;
+    require!(accounts.pool.to_account_info().data_len() >= Pool::SPACE, ComfiError::ClosureClaimsMigrationRequired);
+    accounts.control.enter(accounts.pool.key(), &mut accounts.pool, &mut accounts.progress,
+        expected, accounts.vault.amount, Clock::get()?.unix_timestamp)?;
+    apply_batch(&mut ctx, atomic_advance, testing)?;
+    ctx.accounts.control.checkpoint(&ctx.accounts.pool, &ctx.accounts.progress)
+}
+
+fn apply_batch<'info>(ctx: &mut Context<'info, RollCycle<'info>>, atomic_advance: Option<u64>, testing: bool) -> Result<()> {
     let pool_info = ctx.accounts.pool.to_account_info();
     let pool_key = ctx.accounts.pool.key();
     let pool = &mut ctx.accounts.pool;
@@ -2215,10 +2228,6 @@ fn roll_batch<'info>(ctx: Context<'info, RollCycle<'info>>, atomic_advance: Opti
         return RolloverProgress::finish_batch(ctx);
     }
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
-    if !progress.active {
-        require!(pool.testing_enabled || now >= pool.next_cycle_start()?, ComfiError::CycleNotReady);
-    }
-    progress.begin_or_resume(pool_key, pool, ctx.accounts.vault.amount, now)?;
     if progress.phase == crate::RolloverPhase::Payments {
         require!(atomic_advance.is_none(), ComfiError::IncompleteWithdrawalScan);
         return progress.pay_next(pool, &ctx.accounts.vault, ctx.remaining_accounts);
@@ -2321,17 +2330,17 @@ pub(super) fn finish_cycle_rollover<'info>(
 }
 
 #[cfg(any(test, feature = "testing"))]
-pub fn test_roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>) -> Result<()> {
+pub fn test_roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>, expected: crate::Checkpoint) -> Result<()> {
     ctx.accounts.pool.ensure_testing_enabled()?;
-    roll_batch(ctx, None, true)
+    roll_batch(ctx, expected, None, true)
 }
 
 #[cfg(any(test, feature = "testing"))]
-pub fn test_advance_cycles<'info>(ctx: Context<'info, RollCycle<'info>>, count: u64) -> Result<()> {
+pub fn test_advance_cycles<'info>(ctx: Context<'info, RollCycle<'info>>, count: u64, expected: crate::Checkpoint) -> Result<()> {
     require!(count > 0, ComfiError::InvalidAmount);
     ctx.accounts.pool.ensure_testing_enabled()?;
     require!(ctx.accounts.pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
-    roll_batch(ctx, Some(count), true)
+    roll_batch(ctx, expected, Some(count), true)
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -2339,7 +2348,7 @@ pub fn test_set_cycle(ctx: Context<TestPoolOnly>, cycle: u64) -> Result<()> {
     let pool = &mut ctx.accounts.pool;
     pool.ensure_testing_enabled()?;
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
-    require!(!pool.scanning_withdrawals && pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
+    pool.ensure_idle()?;
     pool.current_cycle = cycle;
     pool.cycle_started_at = Clock::get()?.unix_timestamp;
     pool.apply_pending_config();
@@ -3083,6 +3092,7 @@ fn settle_withdrawal<'info>(
 }
 
 pub fn migrate_closure_claims(ctx: Context<MigrateClosureClaims>, exited_claims: u128) -> Result<()> {
+    ctx.accounts.pool.ensure_idle()?;
     let authority = &ctx.accounts.upgrade_authority;
     crate::deployer::authenticate_program_upgrade_authority(
         &authority.key(),
@@ -3110,7 +3120,7 @@ pub fn migrate_closure_claims(ctx: Context<MigrateClosureClaims>, exited_claims:
 pub fn tally_closure_claims(ctx: Context<TallyClosureClaims>) -> Result<()> {
     let pool_info = ctx.accounts.pool.to_account_info();
     let pool = &mut ctx.accounts.pool;
-    require!(!pool.scanning_withdrawals, ComfiError::CycleRollRequired);
+    pool.ensure_idle()?;
     require!(pool.is_closing, ComfiError::PoolNotClosing);
     require!(pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
     tally_batch(pool, &pool_info, ctx.accounts.vault.amount, ctx.remaining_accounts)?;
@@ -3182,7 +3192,7 @@ pub(super) fn closure_conferred_refund(
 
 pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
     let pool = &mut ctx.accounts.pool;
-    require!(!pool.scanning_withdrawals, ComfiError::CycleRollRequired);
+    pool.ensure_idle()?;
     require!(pool.is_closing, ComfiError::PoolNotClosing);
     let member = &mut ctx.accounts.member;
     require!(!member.closure_claimed, ComfiError::ClosureRefundAlreadyClaimed);
@@ -3401,7 +3411,7 @@ pub fn execute_evict_member(ctx: Context<ExecuteEvictMember>) -> Result<()> {
 }
 
 pub fn claim_eviction_refund(ctx: Context<ClaimEvictionRefund>) -> Result<()> {
-    require!(!ctx.accounts.pool.scanning_withdrawals && ctx.accounts.pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
+    ctx.accounts.pool.ensure_idle()?;
     let amount = ctx.accounts.pool.settle_eviction_escrow(
         &mut ctx.accounts.member,
         ctx.accounts.vault.amount,
@@ -3749,6 +3759,69 @@ mod tests {
             scanning_withdrawals: false,
             withdrawal_reserve: 0,
             pending_approvals: 0,
+        }
+    }
+
+    #[test]
+    fn exclusive_control_rejects_stale_batches_and_freezes_boundary() {
+        use crate::{Checkpoint, Control, RolloverPhase, TransitionOwner};
+        assert!(8 + Control::INIT_SPACE <= Control::SPACE);
+        let mut pool = create_test_pool();
+        pool.testing_enabled = false;
+        pool.is_locked = true;
+        pool.next_proposal_id = 4;
+        let mut p = RolloverProgress { next_unindexed: 4, unresolved_count: 3, ..Default::default() };
+        let key = Pubkey::new_unique();
+        let mut control = Control::default();
+        control.initialize(key, 255);
+        let start = Checkpoint { owner: TransitionOwner::Open, phase: RolloverPhase::Idle,
+            cycle: 0, transition: 0, batch: 0 };
+        assert_eq!(control.enter(key, &mut pool, &mut p, start, 0, 999).unwrap_err(),
+            ComfiError::CycleNotReady.into());
+        control.enter(key, &mut pool, &mut p, start, 0, 5000).unwrap();
+        assert!(pool.scanning_withdrawals && p.active && p.locked);
+        assert_eq!((p.ending_cycle, p.cutoff, p.upper_bound, p.scan_bound), (0, 1000, 4, 3));
+        p.scan_cursor = 1;
+        control.checkpoint(&pool, &p).unwrap();
+        let resume = Checkpoint { owner: TransitionOwner::Rollover, phase: RolloverPhase::Proposals,
+            cycle: 0, transition: 1, batch: 1 };
+        for stale in [start, Checkpoint { owner: TransitionOwner::Closure, ..resume },
+            Checkpoint { phase: RolloverPhase::Shortfall, ..resume },
+            Checkpoint { cycle: 1, ..resume }, Checkpoint { transition: 2, ..resume },
+            Checkpoint { batch: 2, ..resume }] {
+            assert_eq!(control.enter(key, &mut pool, &mut p, stale, 1, 6000).unwrap_err(),
+                ComfiError::InvalidRolloverProgress.into());
+        }
+        assert_eq!(control.enter(Pubkey::new_unique(), &mut pool, &mut p, resume, 1, 6000).unwrap_err(),
+            ComfiError::InvalidRolloverProgress.into());
+        pool.is_locked = false;
+        assert_eq!(control.enter(key, &mut pool, &mut p, resume, 1, 6000).unwrap_err(),
+            ComfiError::InvalidRolloverProgress.into());
+        pool.is_locked = true;
+        let mut saved = Vec::new();
+        control.try_serialize(&mut saved).unwrap();
+        let mut restored = Control::try_deserialize(&mut &saved[..]).unwrap();
+        restored.enter(key, &mut pool, &mut p, resume, 1, 6000).unwrap();
+        assert_eq!((restored.batch, p.cutoff, p.upper_bound), (2, 1000, 4));
+        assert_eq!(restored.enter(key, &mut pool, &mut p, resume, 1, 6000).unwrap_err(),
+            ComfiError::InvalidRolloverProgress.into());
+    }
+
+    #[test]
+    fn lock_guards_apply_even_to_testing_and_closing_pools() {
+        let mut pool = create_test_pool();
+        for closing in [false, true] {
+            pool.is_closing = closing;
+            for scanning in [false, true] {
+                pool.scanning_withdrawals = scanning;
+                pool.rollover_cursor = (!scanning).then(Pubkey::new_unique);
+                assert_eq!(pool.ensure_idle().unwrap_err(), ComfiError::CycleRollRequired.into());
+                assert_eq!(pool.ensure_cycle_current().unwrap_err(), ComfiError::CycleRollRequired.into());
+                assert_eq!(pool.ensure_cycle_current_at(1).unwrap_err(), ComfiError::CycleRollRequired.into());
+                if !closing {
+                    assert_eq!(pool.ensure_spending_open().unwrap_err(), ComfiError::CycleRollRequired.into());
+                }
+            }
         }
     }
 

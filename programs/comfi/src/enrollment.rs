@@ -88,6 +88,7 @@ pub struct FundEnrollment<'info> {
 
 pub fn fund(ctx: Context<FundEnrollment>, slots: u32, reward_usdc: u64) -> Result<()> {
     let pool = &ctx.accounts.pool;
+    pool.ensure_idle()?;
     pool.ensure_not_closing()?;
     let remaining_capacity = pool.member_cap.saturating_sub(pool.member_count);
     let total_usdc = compute_enrollment_budget_usdc(slots, remaining_capacity, reward_usdc)?;
@@ -144,6 +145,7 @@ pub struct CancelEnrollment<'info> {
 }
 
 pub fn cancel(ctx: Context<CancelEnrollment>) -> Result<()> {
+    ctx.accounts.pool.ensure_idle()?;
     let pool_key = ctx.accounts.pool.key();
     let seeds: &[&[u8]] = &[
         ENROLLMENT_BUDGET_SEED,

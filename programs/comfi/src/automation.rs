@@ -856,10 +856,7 @@ pub fn prepare_installation(ctx: Context<PrepareAutomationInstallation>) -> Resu
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
     pool.ensure_not_locked()?;
 
-    require!(
-        !pool.scanning_withdrawals && pool.rollover_cursor.is_none(),
-        ComfiError::CycleRollRequired
-    );
+    pool.ensure_idle()?;
     let deployer_header = AutomationDeployerHeader::read_from_account(
         &ctx.accounts.deployer.to_account_info(),
         &ctx.accounts.deployer_program.to_account_info(),
@@ -932,6 +929,7 @@ pub fn stage_spec(
     let pool = &ctx.accounts.pool;
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
     pool.ensure_not_locked()?;
+    pool.ensure_idle()?;
     args.validate(spec_hash)?;
     if ctx.accounts.proposal_spec.pool != Pubkey::default() {
         require_keys_eq!(

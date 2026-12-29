@@ -338,7 +338,7 @@ impl RolloverProgress {
     }
 
     #[inline(never)]
-    pub(crate) fn finish_batch<'info>(ctx: Context<'info, RollCycle<'info>>) -> Result<()> {
+    pub(crate) fn finish_batch<'info>(ctx: &mut Context<'info, RollCycle<'info>>) -> Result<()> {
         let progress = &mut ctx.accounts.progress;
         let pool = &mut ctx.accounts.pool;
         let vault = &ctx.accounts.vault;

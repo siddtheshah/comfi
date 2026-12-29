@@ -183,6 +183,9 @@ pub struct CreatePool<'info> {
         bump
     )]
     pub pool: Box<Account<'info, Pool>>,
+    #[account(init, payer = creator, space = crate::Control::SPACE,
+        seeds = [crate::Control::SEED, pool.key().as_ref()], bump)]
+    pub control: Box<Account<'info, crate::Control>>,
     #[account(
         init_if_needed,
         payer = creator,
@@ -266,6 +269,7 @@ pub mod deployer_handlers {
         )?;
 
         let pool = &mut ctx.accounts.pool;
+        ctx.accounts.control.initialize(pool.key(), ctx.bumps.control);
         pool.global = ctx.accounts.global.key();
         pool.id = ctx.accounts.global.next_pool_id;
         pool.creator = ctx.accounts.creator.key();

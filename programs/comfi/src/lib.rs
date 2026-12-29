@@ -5,6 +5,8 @@ pub mod deployer;
 pub mod enrollment;
 pub mod pool;
 pub mod rollover;
+mod control;
+pub use control::*;
 mod settlement;
 pub mod governance;
 pub use rollover::*;
@@ -110,31 +112,31 @@ pub mod comfi {
     /// Scan the next indexed proposal prefix before member rollover. Supply
     /// the earlier output page when compacting across pages, then writable
     /// proposals with their governed installations or withdrawal requests.
-    pub fn scan_rollover_withdrawals(ctx: Context<ScanRolloverWithdrawals>, page: u64, cursor: u64, cycle: u64) -> Result<()> {
-        rollover::scan_batch(ctx, page, cursor, cycle, RolloverPhase::Proposals)
+    pub fn scan_rollover_withdrawals(ctx: Context<ScanRolloverWithdrawals>, page: u64, cursor: u64, expected: Checkpoint) -> Result<()> {
+        rollover::scan_batch(ctx, page, cursor, expected, RolloverPhase::Proposals)
     }
 
     /// Retire the complete due set after a verified collective shortfall.
-    pub fn fail_rollover_withdrawals(ctx: Context<ScanRolloverWithdrawals>, page: u64, cursor: u64, cycle: u64) -> Result<()> {
-        rollover::scan_batch(ctx, page, cursor, cycle, RolloverPhase::Shortfall)
+    pub fn fail_rollover_withdrawals(ctx: Context<ScanRolloverWithdrawals>, page: u64, cursor: u64, expected: Checkpoint) -> Result<()> {
+        rollover::scan_batch(ctx, page, cursor, expected, RolloverPhase::Shortfall)
     }
 
-    pub fn record_withdrawal_failure(ctx: Context<RecordWithdrawalFailure>) -> Result<()> {
-        rollover::record_failure(ctx)
+    pub fn record_withdrawal_failure(ctx: Context<RecordWithdrawalFailure>, expected: Checkpoint) -> Result<()> {
+        rollover::record_failure(ctx, expected)
     }
 
-    pub fn roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>) -> Result<()> {
-        pool::pool_handlers::roll_cycle(ctx)
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn test_roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>) -> Result<()> {
-        pool::pool_handlers::test_roll_cycle(ctx)
+    pub fn roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>, expected: crate::Checkpoint) -> Result<()> {
+        pool::pool_handlers::roll_cycle(ctx, expected)
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn test_advance_cycles<'info>(ctx: Context<'info, RollCycle<'info>>, count: u64) -> Result<()> {
-        pool::pool_handlers::test_advance_cycles(ctx, count)
+    pub fn test_roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>, expected: crate::Checkpoint) -> Result<()> {
+        pool::pool_handlers::test_roll_cycle(ctx, expected)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_advance_cycles<'info>(ctx: Context<'info, RollCycle<'info>>, count: u64, expected: crate::Checkpoint) -> Result<()> {
+        pool::pool_handlers::test_advance_cycles(ctx, count, expected)
     }
 
     #[cfg(any(test, feature = "testing"))]
