@@ -1,5 +1,7 @@
 # ComFi task list
 
+- [ ] [Claimed: Codex-RolloverLock | Deadline: 2026-12-29T23:53:00Z] Specify a locked multi-transaction rollover with one cycle publication point and independent voted closure in ADR 0011.
+
 - [x] [Completed: Codex-Closure] Revise ADR 0011 for cycle-independent closure and type-based proposal grouping with mandatory budget grouping.
 
 - [x] [Completed: Codex-ADR11] Draft [ADR 0011](programs/comfi/adrs/0011-rollover-liveness.md) for rollover failure isolation, proposal conditions, deferral, re-proposal timing and independent voted closure.
