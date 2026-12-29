@@ -1,5 +1,7 @@
 # ComFi task list
 
+- [ ] [Claimed: Codex-ADR11-Plan | Deadline: 2026-12-30T00:15:00Z] Organize the ADR 0011 implementation backlog, dependencies and verification criteria.
+
 - [x] [Completed: Codex-Settlement] Revise ADR 0011 for a full rollover attempt before closure, committed withdrawal liabilities at budget acceptance and deferred auto-closure rules.
 
 - [x] [Completed: Codex-Retry] Specify atomic batch rollback and approved closure priority between rollover attempts in ADR 0011.
