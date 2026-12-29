@@ -1,6 +1,6 @@
 # ComFi task list
 
-- [ ] [Claimed: Codex-Retry | Deadline: 2026-12-29T23:57:00Z] Specify atomic batch rollback and approved closure priority between rollover attempts in ADR 0011.
+- [x] [Completed: Codex-Retry] Specify atomic batch rollback and approved closure priority between rollover attempts in ADR 0011.
 
 - [x] [Completed: Codex-RolloverLock] Specify a locked multi-transaction rollover with one cycle publication point and voted closure waiting for the same lock in ADR 0011.
 
