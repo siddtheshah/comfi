@@ -1,6 +1,6 @@
 # ComFi task list
 
-- [ ] [Claimed: Codex-Settlement | Deadline: 2026-12-30T00:12:00Z] Revise ADR 0011 for a full rollover attempt before closure, committed withdrawal liabilities at budget acceptance and deferred auto-closure rules.
+- [x] [Completed: Codex-Settlement] Revise ADR 0011 for a full rollover attempt before closure, committed withdrawal liabilities at budget acceptance and deferred auto-closure rules.
 
 - [x] [Completed: Codex-Retry] Specify atomic batch rollback and approved closure priority between rollover attempts in ADR 0011.
 

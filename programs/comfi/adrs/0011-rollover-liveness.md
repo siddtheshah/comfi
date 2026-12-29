@@ -38,12 +38,10 @@ The first rollover transaction takes an exclusive pool lock **before any
 boundary effects**. Every subsequent batch belongs to that same transition.
 
 ```text
-Open or quorum locked → RollingOver(N) → publish N+1
-                              │
-                   approved closure at a
-                    transaction boundary
-                              ↓
-                          Closing(N)
+Rollover due or active when closure wins
+    → finish the frozen boundary → publish N+1 directly into Closing
+    → cannot finish by recovery deadline → Closing at checkpoint N
+No rollover due or active when closure wins → Closing immediately
 ```
 
 Quorum lock restricts governance. Rollover lock protects a transition and
@@ -56,7 +54,7 @@ work. No timeout, failed transaction or change of cranker reopens the pool.
 | Read pool state | Report N, the rollover phase and progress. Expose staged values separately. |
 | Deposit, join, leave, pause, spend, vote on ordinary proposals, execute standalone actions or start another rollover | Reject at every entry point, including automation calls. |
 | Resume a batch or resolve an expired operation | Allow only work bound to this pool, ending cycle, phase and expected cursor or outstanding item. Reject stale and duplicate effects. |
-| Open, vote on or finalize closure | Always available under the independent ballot rules below. Approval takes priority at the next transaction boundary. |
+| Open, vote on or finalize closure | Always available under the independent ballot rules below. Approval queues closure immediately after this rollover. |
 
 Keep `current_cycle`, the cycle start, active configuration, roster and
 funding counts at N. Stage N+1 changes in versioned records. A reader must
@@ -72,9 +70,10 @@ disposition, reservations balance and required accounting and rebate work
 is complete. A permitted failure or deferral closes that item's work for N.
 A reverted transaction leaves it outstanding. Atomically select the completed
 state version, advance the cycle by one, set its start and quorum status,
-record completion and release the lock, or hand it directly to automatic
-closure if due. Check voted closure **before** publishing. If publication
-reverts, N remains locked. Never infer completion from elapsed time.
+record completion and either release the lock or transfer it directly to
+closure if voted or automatically triggered. Never expose an open N+1
+between owners. If publication reverts, N remains locked. Never infer
+completion from elapsed time.
 
 ### Atomic failure and retry
 
@@ -86,24 +85,14 @@ Once acquired, the lock survives a later failed batch. A verified business
 outcome such as a budget shortfall is recorded by a successful transaction.
 A revert alone cannot mark a proposal failed or schedule another vote.
 
-Every rollover entry point, including acquisition, payment, provider dispatch,
-timeout handling, retries and publication, must first check the canonical
-closure decision under the same writable pool lock. Do this before requiring
-the accounts or invoking the code for the next work item.
-
-1. If closure has won, transfer ownership and seal at the last committed
-   checkpoint. Return success immediately without attempting the batch.
-2. Otherwise validate the expected transition and cursor, then execute the
-   batch atomically. Propagate execution errors so the transaction reverts.
-3. After an error or uncertain confirmation, reload the committed state.
-   If closure has won, submit the standalone handoff. Otherwise resume only
-   outstanding work. The on-chain check still applies to stale clients.
-
-A reverted attempt leaves no durable signal that distinguishes a retry
-from the next ordinary batch. Check both. Closure waits only for the transaction
-in flight, even when the preceding batch succeeded. No grace period, failure
-counter or proof of a failed call is required. Submit the handoff separately
-from any fallible settlement work so a later error cannot roll it back.
+At acquisition, before each batch or retry, and before publication, check
+the canonical closure decision under the writable pool lock. A winning vote
+reserves the next lock acquisition for closure after the boundary owed at
+the vote deadline. It does not interrupt that boundary. Block ordinary
+operations and any further rollover. After an error or uncertain confirmation,
+reload the checkpoint. Resume remaining work if the attempt window is open,
+or use the recovery handoff below if it has expired. Enforce the same check
+on chain for stale clients. No single revert authorizes skipping work.
 
 ### What voters approve
 
@@ -172,11 +161,24 @@ installation being revoked must fail validation against the staged state.
    defer the whole group only if every item allows another cycle. Otherwise
    fail the group. Budget proposals cannot block rollover. A fresh vote
    re-enters the budget for its next eligible boundary.
-4. Acceptance commits the plan together. Pay from the reserved total in
-   resumable batches and activate future terms at their approved boundary.
-   An individual transfer that fails after acceptance follows ADR 0010's
-   payment failure rules. It cannot undo a settled transfer or reopen the
-   merge. Voted closure cancels any remaining work.
+4. **Acceptance makes each withdrawal an irrevocable pool liability.**
+   Stage the complete list of distinct requests, their fixed amounts and
+   destinations, the full reserve and the ending-cycle benefit charges.
+   One acceptance record activates them together before the first transfer.
+   Future configuration and limits still require cycle publication. They
+   create no payment entitlement.
+
+Settle each liability once, during rollover or later through the same
+permissionless payment instruction. A successful transfer atomically marks
+the request paid and reduces the outstanding reserve. A reverted transfer
+changes neither. If its window ends, record the item as outstanding and
+continue rollover. The claim remains payable through closure, even if its
+destination is temporarily unusable. No retry may redirect it, create a new
+vote or charge its benefit a second time. Exclude the outstanding reserve
+from spendable funds, rebates and member refunds exactly once. In every
+checkpoint, accepted amount equals paid amount plus outstanding amount.
+This supersedes ADR 0010's fresh vote and rollover-only transfer rules for
+accepted liabilities. Pre-acceptance failures retain the retry policy.
 
 For example, with 100 USDC available, approved payments of 60 and 50 and
 a new spending limit all fail the same budget check. An unrelated admission
@@ -189,6 +191,8 @@ First apply the existing vote, lock, execution-cycle and timelock rules.
 Waiting for initial eligibility is not an execution failure. Freeze the
 eligible work set and its deadlines. Advancing the scan cursor records
 the disposition of each item independently of executing its effect.
+The table governs uncommitted actions. Accepted withdrawals remain due
+until paid, even if the transfer fails or the execution window expires.
 
 | Observation | Required disposition |
 | --- | --- |
@@ -227,8 +231,9 @@ be visible to voters. No administrator or failed-transaction proof is needed.
 **Preserve settlement.** Evaluate withdrawal conditions before admission
 to the collective funding check. Keep ADR 0010's all-or-none shortfall,
 full payments, ending electorate and benefit basis. A shortfall fails the
-whole due set. Release unpaid reservations exactly once on failure or
-deferral and reserve afresh on re-entry. Count only committed eligible work.
+whole due set. Release only provisional holds on pre-acceptance failure
+or deferral. Accepted withdrawals follow the liability rules above.
+Count only committed eligible work.
 Keep the rebate zero if unfundable. Once included in claim weights, protect
 a funded rebate as a separate liability payable once to the recorded
 completing cranker. A failed payout must not prevent publication or reduce
@@ -244,7 +249,7 @@ A failed validation must not require a corrective vote to finish rollover.
 
 ### Re-proposal is a new decision
 
-For a retryable terminal failure in cycle N with delay D, store a unique
+For a retryable terminal failure before commitment in cycle N with delay D, store a unique
 successor entitlement due at N+D. Anyone may materialize it once, outside
 mandatory rollover, when the pool is open and the vote can start. If late,
 use the first available full voting window. Preserve the action, base versions
@@ -291,24 +296,43 @@ proposal count. Closure settlement waits until closure owns the lock.
    A win creates one irreversible closure request. A loss changes nothing.
    Treat a winning expired ballot as pending even before explicit finalization.
    Check it on every mutation, including rollover start and completion. No
-   ordinary write, new ballot or second rollover may overtake the request.
+   ordinary write, new ballot or subsequent boundary may overtake the request.
    Route existing approved closures through the same request, preserving
    legacy vote rules and a finite chain-time fallback for unfinished ballots.
 
-   | Lock state when closure wins | Required action |
-   | --- | --- |
-   | Free | Acquire it and seal the pool in the same transaction. |
-   | Rollover owns it | Record the request. At the first transaction boundary, hand the lock directly to closure at N. Do not retry an action, pay another withdrawal or publish N+1. |
-   | Closure owns it | Resume the same settlement. Duplicate requests have no effect. |
+   **Finish the rollover attempt first.** Determine the single boundary
+   owed when the ballot wins using its deadline and committed pool state.
+   Record that choice once. Late finalization cannot add more boundaries.
 
-   **Permissionless handoff.** Anyone can submit the handoff directly,
-   even if the original cranker disappears. Use only the pool and bounded
-   canonical ballot evidence. Atomically invalidate the rollover cursor and
-   staged version, retain the committed ledger, give closure the lock and seal
-   the pool. No ordinary operation can run between owners. Check the lock
-   owner and transition ID on every batch. No provider, inventory page,
-   payment or claim tally is required. A failed handoff can itself be retried.
-   Without an approved closure, a failed batch never authorizes an abort.
+   | State when closure wins | Required action |
+   | --- | --- |
+   | No rollover active or due | Acquire the lock and seal the committed pool immediately. |
+   | Boundary due but unstarted | Start that boundary under the lock with closure queued. |
+   | Rollover in progress | Resume its checkpoint. Keep the lock through the full attempt. |
+   | Closure already owns the lock | Resume the same settlement. Duplicate requests have no effect. |
+
+   A full attempt processes the entire frozen inventory through all phases,
+   including independent work after a failure, settlement, member processing
+   and final publication. Every due item must have a committed result, a
+   permitted deferral, an outstanding liability or a protocol-defined failure.
+   Honor existing execution windows and blocker deadlines. A vote, a failed
+   transfer or a caller claiming to have tried cannot end the attempt early.
+   On success publish N+1 and seal in one transaction.
+
+   **Recovery if completion is impossible.** A reverted transaction leaves
+   no on-chain proof of an attempt. To prevent a permanent lock, fix a finite
+   recovery deadline from the winning vote deadline and the protocol's
+   maximum time for a full boundary, including all execution and blocker
+   windows. Freeze this schedule even if indexing or acquisition fails.
+   Retries and late finalization cannot reset it. Expiry proves only that
+   the opportunity to finish elapsed. It cannot prove every call ran.
+
+   At expiry, if still incomplete, stop further batches. Anyone may submit
+   a standalone transaction using the pool and canonical ballot evidence to
+   invalidate the transition ID and unpublished state, preserve the committed
+   ledger and seal at N. It requires no failing work accounts or provider
+   calls. Check ownership and transition ID on every write. Never unlock
+   for ordinary use. Without a winning vote this fallback is unavailable.
 
    Notice delays distribution only.
    Freeze a bounded notice in seconds at ballot creation, measured from
@@ -317,16 +341,14 @@ proposal count. Closure settlement waits until closure owns the lock.
    crediting time already served. No cycle advance is required.
 4. Reconcile in permissionless batches from committed receipts and saved
    member state. Use a closure cursor over the committed roster and liability
-   journal. The seal invalidates all outstanding authorizations at once,
-   so a missing proposal page cannot hold up refunds. Keep paid withdrawals
-   final. Cancel uncommitted effects,
-   mark unpaid approvals `PoolClosed`, release their holds once and suppress
-   successors. Preserve escrow, surplus and committed benefits. Journal
-   member changes before each batch so a partial transition can be reconciled
-   to one ending-cycle basis without consuming obligations twice. If closure
-   won before publication, discard the unpublished N+1 version, including
-   staged obligation deductions. If publication committed before closure
-   won, use the published N+1 ledger.
+   journal. Invalidate uncommitted spending authority and suppress successor
+   votes. Mark only unaccepted approvals `PoolClosed` and release provisional
+   holds once. Preserve accepted withdrawal liabilities, paid receipts,
+   ending benefits, escrow and surplus. The liability journal must be
+   sufficient even if a proposal page is missing. On normal handoff use the
+   published ledger. On recovery discard only staged N+1 changes, including
+   provisional obligation deductions. A payment racing the seal must update
+   cash and the matching liability together so the residual balance is unchanged.
    A mere rebate plan earns no payout.
    Reverse any provisional rebate benefit before tallying. Preserve already
    earned liabilities.
@@ -336,10 +358,14 @@ proposal count. Closure settlement waits until closure owns the lock.
    or damaged ledger may delay distribution but cannot veto the decision
    to close.
 
-This replaces cycle-based closure voting and ADR 0010's requirement to
-complete rollover before voted closure. Automatic closure retains its
-ordinary triggers and uses the same seal. Budget grouping replaces standalone
-budget execution and last-write-wins configuration and allowance updates.
+This replaces cycle-based closure voting and adds a bounded recovery
+exception to ADR 0010's completion requirement. Existing automatic closure
+triggers retain their behavior. **Deferred decision:** empty or unreachable
+electorates and other degenerate cases belong to a future auto-closure
+specification. This ADR grants no new authority to close without a vote.
+
+Budget grouping replaces standalone budget execution and last-write-wins
+configuration and allowance updates.
 It also changes [automation failure handling](0010-governance.md), mandatory
 rebate transfer at publication and fixed next-cycle re-proposal timing.
 Existing votes must not acquire new discretionary blocking powers. Migration
@@ -367,13 +393,17 @@ Verify on localnet with interrupted batches and competing crankers.
 - Force a revert after a transfer and before cursor advancement. Compare the
   ledger, recipient balance, receipts, rewards and progress to the preceding
   checkpoint. Retry without approval and verify exactly one payment.
-- Fail a provider call, approve closure, then retry with the provider still
-  failing. Verify the retry seals at N without invoking the provider. Repeat
-  with a successful preceding batch, a stale client and a standalone handoff
-  without provider accounts. A losing vote must never authorize diversion.
-- Race closure with final publication. Verify that the first committed decision
-  determines the ledger, no handoff reopens the pool and committed payments
-  survive exactly once.
+- Approve closure during a failing batch. Verify the retry continues the
+  boundary, unrelated work completes and publication transfers the lock
+  directly to closure. Repeat with a due but unstarted boundary. Verify that
+  no second boundary can start.
+- Force a mandatory phase to remain incomplete. Reject early recovery.
+  At expiry race handoff with a stale retry. Verify one seal, no partial
+  publication and no diversion on a losing vote.
+- Interrupt before acceptance and after every transfer in an accepted
+  budget. Verify that every accepted recipient is paid or fully reserved
+  exactly once, and closure refunds are invariant under payment order.
+  Retry a frozen destination after closure without a new vote.
 - A provider that always reverts cannot stop an unrelated configuration,
   payment or next cycle. Only an approved blocker holds completion, and
   expiry releases it without a provider transaction.
@@ -381,7 +411,8 @@ Verify on localnet with interrupted batches and competing crankers.
   omitted budget entries, duplicate requests, shortfalls and both deferral
   choices. Interrupt staging and prove that no partial budget becomes live.
 - Stop rollover before opening a ballot and leave it stopped through voting,
-  finalization, tally and claims. Repeat while locked, with no funded members
+  finalization and recovery expiry, then tally and claim. Repeat while
+  locked, with no funded members
   and midway through roster changes. Test duplicate votes, pinned eligibility,
   rejected ballots, deadline races and spending before a winning vote is sealed.
 
