@@ -32,6 +32,8 @@ and a separate voting and settlement process for closure.
 
 ## Decision Outcome
 
+See the [proposed timing and account specification](0011-bounds.md) for task 11.01.
+
 ### One cycle transition across multiple transactions
 
 The first rollover transaction takes an exclusive pool lock **before any

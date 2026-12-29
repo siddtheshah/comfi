@@ -1,0 +1,135 @@
+# ADR 0011 implementation specification · Timing and accounts
+
+Proposed for [ADR 0011](0011-rollover-liveness.md), task 11.01. These are
+design limits for new pools. The current program and IDL still use ADR 0010.
+
+## Chain clock and recovery
+
+Use Clock.unix_timestamp in seconds. Freeze B = ending cycle start + duration
+as the scheduled boundary. Eligibility uses the frozen cutoff B. A newly
+eligible item after B first gets a full window at the next boundary.
+Publish the schedule with the cycle, even if acquisition never runs.
+Use half-open intervals. The following offsets are cumulative from B.
+
+| Work | Allowance | End offset |
+| --- | ---: | ---: |
+| Acquire, scan and index | 15 min | 900 |
+| Independent attempts, including blockers | 60 min | 4,500 |
+| Additional time for approved nonfinancial blockers only | 120 min | 11,700 |
+| Budget decision and payment attempts | 30 min | 13,500 |
+| Member accounting, rebate and publication | 15 min | 14,400 |
+
+These are shared allowances, with no per-item extension. Start ready work
+early and advance immediately when resolved. Give ordinary effects through
+B+4500 and blockers through B+11700 (exclusive), even if discovered late.
+After cutoff record elapsed dispositions without CPI. Outstanding payments
+can always settle after acceptance. A late acceptance past B+13500 can go
+straight to outstanding. Scan and accounting targets grant no skip rights.
+Without winning closure, mandatory batches remain resumable indefinitely.
+
+Pin ballot duration 3,600–604,800 seconds (default 86,400) and notice
+0–2,592,000 seconds (default 86,400) at opening. W = open + duration.
+Vote only before W. At or after W check the tally before every mutation,
+including replacement ballots. A win fixes refund eligibility no earlier
+than W + notice and only after reconciliation. For legacy wins retain the
+later absolute timelock or cycle equivalent under ADR 0011, credit elapsed
+time once and never truncate to the new notice cap.
+
+At W select the active boundary, else the earliest unpublished B <= W,
+else seal immediately. For either owed case R = W + 14,400. Since B <= W,
+even an unstarted attempt has its entire scheduled allowance by R.
+For example, B = W = 12:00 UTC gives recovery at 16:00, including when
+first observed at 15:59. Acquisition and retries never move these clocks.
+Before R publish directly into closure if complete. At or after R forbid
+further rollover writes and seal the committed checkpoint on demand.
+Four hours bounds waiting for recovery eligibility. It cannot bound
+transaction inclusion, inventory processing or refund completion.
+
+Use checked u64 increments for cycles, IDs and cursors, checked i64
+conversions, multiplication and addition for timestamps and checked u128
+intermediates for totals and ceiling division. Reject negative timestamps,
+overflow, out-of-range values and narrowing loss before effects. Validate
+at creation and activation, including the latest derived deadline, and
+preflight both W + notice and R before opening. Keep cycle duration
+1–31,622,400 seconds, ordinary voting length 1–366 cycles, optional
+deferral and successor offsets 1–366 cycles each. Absence disables an
+offset. Reject unsupported legacy conversions during migration.
+
+## Version 1 storage
+
+Use fixed Anchor accounts with an 8-byte discriminator, u8 schema (=1),
+u8 bump and pool pubkey. PDA seeds are the ASCII kind below, pool key,
+then listed suffixes in order (little-endian u64 or raw pubkey). Verify
+program owner, discriminator, schema, seeds, pool and links before writes.
+Use packed Borsh fields in listed order, zero unused bytes. Unless marked,
+numbers occupy eight bytes, timestamps signed. K denotes a public key,
+T a u128 total and F a u8 flag or enum. Allocations include the 42-byte header.
+
+| Kind and suffix | Payload | Bytes allocated |
+| --- | --- | ---: |
+| control | owner F, phase F, transition, N, B, cutoff, inventory bound, scan cursor, work cursor, member cursor, closure cursor, roster version, staged version, ballot sequence, queued boundary ID, R, operation count, liability tail, liability cursor, config version, staged config version, quorum flags, funded count, contributor count, notice end, rebate rate, cash T, escrow T, surplus T, outstanding T, benefits T, rebate reserve T | 512 |
+| roster(version) | version, length, funded, contributors, threshold bps (u16) | 256 |
+| voter(version, wallet K) | wallet K, next wallet K, version, ordinal, lifetime contributions, funding, obligation, benefit, withdrawal charge, escrow, surplus, active F, funded F | 256 |
+| ballot(sequence) | sequence, roster version, denominator, yes, no, W, notice seconds, threshold bps (u16), result F | 256 |
+| vote(sequence, wallet K) | sequence, wallet K, choice F | 128 |
+| budget(transition) | transition, N, expected, scanned, distinct, first liability index, end exclusive, config version, requested T, reserved T, paid T, charges T, decision F | 256 |
+| entry(transition, proposal) | transition, proposal, ordinal, base version, target K, request K, destination K, mint K, group F | 256 |
+| receipt(transition, proposal) | transition, proposal, N, expiry, operation count, successor due, effect target K, disposition F, reason F | 256 |
+| liability(index) | index, transition, amount, charge, request K, beneficiary K, destination K, mint K, status F | 256 |
+
+Initialize control and roster with the pool. Reserve sequence and transition
+zero for absence. Store the roster head in the corresponding versioned pool
+configuration alongside existing rule fields. Keep versions immutable once
+published and pin ballot versions through finalization. Traverse by head,
+next and ordinal, checking length and terminal null. Build a complete
+successor before swapping pointers. Initialize each staged voter’s withdrawal charge to zero, including for
+departing members. Accumulate only ending withdrawal charges there.
+On recovery apply this field once to the committed benefit only if the
+budget was accepted. Discard staged benefit and provisional rebate changes.
+Preserve existing proposal payloads,
+request accounts, inventory pages and configuration data separately.
+Use a request's canonical account to bind its unique liability index.
+Append contiguous liability ranges per budget. Activate the range and
+aggregate charges with one accepted decision. Ignore rejected or abandoned
+ranges and preserve accepted ranges across recovery. Keep a dedicated
+rebate liability at publication with the transition's unique rebate request
+and completing cranker, independent of budget acceptance. Never reclaim
+evidence still needed for settlement, closure or a pinned ballot.
+
+## Canonical instruction inputs
+
+Every mutation takes the signer, writable pool and control plus current
+ballot when sequence is nonzero (retain latest result). Read Clock via
+sysvar. Require expected transition, owner, phase and cursor or exact item
+for locked work. Add System Program and writable funding signer for PDA
+creation. Reject missing, reordered, duplicate or substituted records.
+
+| Transition | Additional required evidence |
+| --- | --- |
+| Open / vote / finalize | Open uses committed roster, opener voter and next ballot. Vote uses pinned roster, voter and fresh vote. Finalize uses stored ballot counts alone. |
+| Acquire / queue / recover | Use common inputs alone, including canonical winning ballot for queue or recovery. Keep legacy approval evidence normalized there before enabling writes. |
+| Scan / disposition / successor | Expected inventory page and proposal, receipt, affected target and request if applicable. Successor also needs new proposal and append page. Preallocate receipts during scan. |
+| Execute | Proposal, receipt and canonical target. Automation uses the action's [validated accounts](../src/automation.rs), including deployment evidence, dispatch authority and exact spec roles. Timeout omits provider inputs. |
+| Stage budget / decide | Stage uses page, proposal, receipt, entry, budget, versioned target and for withdrawals request, ending voter, staged voter and liability. Decide uses budget, vault and mint against control's complete counts and totals. |
+| Pay | Accepted budget and liability or earned rebate liability, bound vault, mint, authority, destination and SPL Token program. Match token owners and mint. Update receipt status in liability and totals atomically. |
+| Stage members / publish | Committed and staged roster and configuration, current voter pair and member for staging, ending benefit charges accumulated in the staged voter during budget staging where applicable. Publish uses roots, budget, vault, mint and earned rebate record when funded. |
+| Reconcile / refund | Sealed roster, next voter, accepted charge evidence and claim or indexed liability and its decision record. Refund uses verified claim and the same validated token path. |
+
+## Capacity check
+
+Run `node --test apps/testing/test/adr11-bounds.test.ts` or `npm test`.
+At the reference rent schedule of 6,960 lamports per byte including 128
+overhead bytes, 128/256/512 bytes require 1,781,760/2,672,640/4,454,400
+lamports respectively. Fund actual rent via Rent.minimum_balance at
+creation. Each voter costs another 2,672,640 per retained version. Split
+allocations across permissionless steps, each below 10 KiB growth.
+
+Require a one-item path with at most 26 instruction metas and 64 bytes
+of data including discriminator. The install case allows 11 existing
+accounts plus control, ballot, receipt and 12 provider roles. Read staged
+payloads by key. With separate payer, executor, two compute budget
+instructions and distinct keys the [legacy packet](https://solana.com/developers/docs/core/transactions/transaction-structure)
+uses 1,207 of 1,232 bytes. Another distinct meta costs 33 bytes and fails.
+Reject unsupported shapes before voting. Recheck real IDL serialization,
+cluster rent, compute and CPI depth during rollout. This synthetic packet
+checks wire capacity only.
