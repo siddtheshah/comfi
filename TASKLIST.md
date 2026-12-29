@@ -1,15 +1,46 @@
 # ComFi task list
 
-- [ ] [Claimed: Codex-ADR11-Plan | Deadline: 2026-12-30T00:15:00Z] Organize the ADR 0011 implementation backlog, dependencies and verification criteria.
+## ADR 0011 implementation scope
 
+[ADR 0011 — Rollover liveness and conditional proposals](programs/comfi/adrs/0011-rollover-liveness.md) is **proposed**. The tasks below describe intended changes. [ADR 0010 implementation history](#adr-0010-implementation-scope) records the current baseline. The latest settlement revision supersedes the earlier instruction to divert immediately on retry.
+
+**Settlement rule.** A winning closure vote queues behind one active or already-due rollover. Give that boundary its full attempt. Hand the lock directly to closure on completion or recover at the last committed checkpoint after the bounded deadline. Accepted withdrawals remain payable in either case.
+
+### 1. Define the transition and protect committed state
+
+- [ ] **11.01 — Protocol bounds and account layout.** Specify bounded phase, blocker, ballot, notice and recovery windows, checked time arithmetic and the canonical accounts required for each transition. Document the maximum full attempt duration, including an unstarted boundary. Define versioned roster, ballot, budget, receipt and liability storage. Check rent, account size and worst-case transaction fit.
+- [ ] **11.02 — Exclusive rollover lock** (after 11.01). In [pool.rs](programs/comfi/src/pool.rs) and [rollover.rs](programs/comfi/src/rollover.rs), freeze N, the inventory cutoff and the quorum decision before effects. Enforce owner, transition ID, phase and cursor on every write, including automation and standalone paths. Reject ordinary writes and concurrent starts. Allow a different cranker to resume.
+- [ ] **11.03 — Staging and publication** (after 11.02). Keep N authoritative while staging N+1 configuration, roster, obligations, electorate and counters. Journal committed effects separately. Publish exactly once after all dispositions and accounting checks pass. Interrupt each batch and fail final publication to verify that only the failed transaction reverts and N stays locked.
+
+### 2. Resolve proposals and settle the budget
+
+- [ ] **11.04 — Proposal terms and merge rules** (after 11.01). Bind base versions, program-derived groups, blocking, deferral and re-proposal terms before voting. Restrict bounded blockers to eligible nonfinancial configuration votes. Merge disjoint fields, resolve conflicts in proposal ID order and validate the resulting configuration. Reject zero obligations, stale targets and standalone budget edits. Test mixed financial and nonfinancial changes.
+- [ ] **11.05 — Isolated execution and retries** (after 11.02, 11.04). Separate [provider execution](programs/comfi/src/automation.rs) from mandatory cursor progress. Verify deployment and authority, enforce fixed windows and distinguish reverted transactions from committed failure, deferral and expiry. Schedule one fresh vote at N+D for each eligible failure, with no inherited votes. Test repeated failures, stale approvals, missing accounts and unrelated progress.
+- [ ] **11.06 — Collective budget acceptance** (after 11.03, 11.04). Freeze all due approved financial edits, including eligible deferrals. Deduplicate requests, validate the complete staged budget and reject partial acceptance. Exclude future income and unspent limits from cash commitments. Activate fixed withdrawal liabilities, full reserves and ending-cycle benefit charges together before any transfer. Test conflicts, group deferral, a one-unit shortfall and interrupted staging.
+- [ ] **11.07 — Outstanding withdrawals** (after 11.06). Implement one permissionless settlement path during and after rollover, including closure. Bind the original amount, destination, request and mint. Reduce the liability exactly once with a successful transfer. A failed transfer leaves the claim reserved without another vote or benefit charge. Assert accepted amount equals paid plus outstanding after every checkpoint.
+- [ ] **11.08 — Rebate and accounting** (after 11.05, 11.07). In [settlement.rs](programs/comfi/src/settlement.rs), exclude outstanding liabilities once from spendable funds. Count committed work once, protect earned rebates and allow a completing cranker to collect a failed payout later. Verify zero and capped rebates, split batches, duplicate retries and provisional versus earned amounts on recovery.
+
+### 3. Vote independently and transfer the lock
+
+- [ ] **11.09 — Closure ballots** (after 11.03). Maintain the last committed electorate and separate ballot sequence. Permit opening, voting and finalizing under quorum or rollover lock. Pin eligible contributors, threshold, chain-time deadline and notice. Test duplicate votes, a changed roster, no funded members with eligible contributors, losing ballots and an unfinalized winning ballot.
+- [ ] **11.10 — Complete the owed boundary** (after 11.05, 11.08, 11.09). Check closure before acquisition, each batch, retries and publication. Queue exactly the boundary active or due at the winning deadline. If none is owed, seal immediately. Otherwise finish the full attempt and publish directly into closure. Test a failure followed by successful retry, late finalization and no intervening spend or second rollover.
+- [ ] **11.11 — Recovery and refunds** (after 11.10). Provide a permissionless handoff after the immutable recovery deadline without provider calls or proposal scans. Reject premature recovery, a losing vote and stale writes. Discard only unpublished changes. Reconcile committed benefits, escrow, surplus, payments and rebates against [ADR 0001](programs/comfi/adrs/0001-fair-closure-algorithm.md). Protect unpaid liabilities once and enforce notice before refunds. Race payment, publication and recovery in both orders.
+
+**Deferred.** Specify additional auto-closure rules for empty or unreachable electorates and other degenerate cases separately. Preserve existing automatic triggers. A permanently unusable recipient remains reserved under ADR 0011. No redirection or forfeiture policy is implied.
+
+### 4. Integrate and verify
+
+- [ ] **11.12 — Rollout and compatibility** (after 11.11). Regenerate the Anchor IDL, account decoders and fixtures. Identify existing deployments and document initialization or migration for each. Preserve legacy approvals, ballot evidence, committed receipts and balances. Test fresh and applicable legacy states before enabling the new paths.
+- [ ] **11.13 — Callers and operator visibility** (after 11.12). Update the [shared planner](apps/shared/rollover-inventory.ts), [keeper](scripts/crank-keeper.mjs), console, web, Copilot and MCP. Show effective vote terms, committed versus staged state, outstanding payments, closure queue and recovery deadline. Reconcile uncertain confirmations from chain state. Verify another wallet can resume without duplicate effects.
+- [ ] **11.14 — Release verification** (after 11.13). Run Rust tests and Anchor builds in production and testing configurations, workspace tests, type checks and browser tests. Extend [settlement](scripts/test-rollover-settlement.mjs), [closure](scripts/test-closure-claims.mjs) and [automation](scripts/verify-automation-localnet.mjs) localnet coverage. Interrupt every phase, exercise persistent provider failure and frozen transfers, and compare final balances, reserves, claims and operation counts across batch sizes and payment orders. Record evidence and outstanding failures before marking implementation complete.
+
+### ADR 0011 design history
+
+- [x] [Completed: Codex-ADR11-Plan] Organize the ADR 0011 implementation backlog, dependencies and verification criteria.
 - [x] [Completed: Codex-Settlement] Revise ADR 0011 for a full rollover attempt before closure, committed withdrawal liabilities at budget acceptance and deferred auto-closure rules.
-
 - [x] [Completed: Codex-Retry] Specify atomic batch rollback and approved closure priority between rollover attempts in ADR 0011.
-
 - [x] [Completed: Codex-RolloverLock] Specify a locked multi-transaction rollover with one cycle publication point and voted closure waiting for the same lock in ADR 0011.
-
 - [x] [Completed: Codex-Closure] Revise ADR 0011 for cycle-independent closure and type-based proposal grouping with mandatory budget grouping.
-
 - [x] [Completed: Codex-ADR11] Draft [ADR 0011](programs/comfi/adrs/0011-rollover-liveness.md) for rollover failure isolation, proposal conditions, deferral, re-proposal timing and independent voted closure.
 
 ## Execution and fees
