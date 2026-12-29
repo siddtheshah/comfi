@@ -28,6 +28,7 @@ Architecture Decision Records (ADRs) capture important architectural decisions a
 | [0008](0008-wallet-funding-and-onboarding.md) | Member Wallet Funding and Onboarding | Accepted | 2026-12-21 |
 | [0009](0009-execution-and-fee-payers.md) | Execution, Fee Payers and Crank Rewards | Accepted | 2026-12-21 |
 | [0010](0010-pool-rebate-eligibility.md) | Pool Rebate Eligibility | Accepted | 2026-12-23 |
+| [0011](0011-rollover-liveness.md) | Rollover Liveness and Conditional Proposals | Proposed | 2026-12-29 |
 
 ## ADR Template
 

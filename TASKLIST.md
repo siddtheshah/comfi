@@ -1,6 +1,6 @@
 # ComFi task list
 
-- [ ] [Claimed: Codex-ADR11 | Deadline: 2026-12-29T23:23:45Z] Draft ADR 0011 for rollover failure isolation, proposal conditions, deferral, re-proposal timing and independent voted closure.
+- [x] [Completed: Codex-ADR11] Draft [ADR 0011](programs/comfi/adrs/0011-rollover-liveness.md) for rollover failure isolation, proposal conditions, deferral, re-proposal timing and independent voted closure.
 
 ## Execution and fees
 
