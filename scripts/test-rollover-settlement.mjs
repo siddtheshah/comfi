@@ -68,7 +68,7 @@ async function run(split, affordable) {
   await program.methods.createPool({
     ...settings, memberCap: 3, minimumDeposit: new BN(1_000_000), initialDeposit: amount(obligation),
     enrollmentFee: new BN(1_000_000), votingPeriodSeconds: new BN(60), timelockSeconds: new BN(0),
-    creatorAliasHash: zeros, creatorEncryptionPublicKey: zeros, testingEnabled: true,
+    creatorAliasHash: zeros, creatorEncryptionPublicKey: zeros, closureTiming: null, testingEnabled: true,
   }).accounts({
     global, pool, vault, usdcMint: mint, creator: founder.publicKey, creatorMember: member(founder),
     creatorUsdc: ata(founder), treasuryUsdc,

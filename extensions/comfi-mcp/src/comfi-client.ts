@@ -1,4 +1,4 @@
-import { AccountReader, DISCRIMINATORS, decodeWithdrawal, readProgress, fetchOutcomes, failureReasons, type RolloverProgress, type Withdrawal, type WithdrawalOutcome } from './rollover.js'
+import { AccountReader, readProposalTerms, selectMemberImage, DISCRIMINATORS, decodeWithdrawal, readProgress, fetchOutcomes, failureReasons, type RolloverProgress, type Withdrawal, type WithdrawalOutcome } from './rollover.js'
 import { Connection, PublicKey } from '@solana/web3.js'
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
@@ -19,7 +19,7 @@ const PROPOSAL_KINDS = [
 
 export type ExecutionMode = 'on_deadline' | 'threshold_met'
 export type ProposalKind = (typeof PROPOSAL_KINDS)[number]
-export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed' | 'PaymentFailed' | 'Superseded'
+export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed' | 'PaymentFailed' | 'Superseded' | 'Failed'
 
 export interface ComfiClientConfig {
   rpcUrl: string
@@ -51,6 +51,9 @@ export interface DecodedPoolMetrics {
   withdrawalReserveAtomic: string
   pendingApprovals: string
   rolloverCursor: string | null
+  electorate: { version: string; funded: number; contributors: number }
+  ballot: { sequence: string; rosterVersion: string; winningDeadline: string; noticeSeconds: string }
+  closureTiming: { duration: string; notice: string }
 }
 
 export interface DecodedPoolSummary {
@@ -94,6 +97,11 @@ export interface DecodedProposal {
   executionMode: ExecutionMode
   voteThresholdBps: number
   targetIsVoter: boolean
+  terms: Omit<ReturnType<typeof readProposalTerms>, 'runtime' | 'baseCycle' | 'targetVersion'> & {
+    baseCycle: string
+    targetVersion: string
+    runtime: JsonFields<ReturnType<typeof readProposalTerms>['runtime']>
+  }
 }
 
 export interface DecodedMember {
@@ -280,6 +288,7 @@ function decodePoolMetrics(bytes: Uint8Array): DecodedPoolMetrics | null {
   const u8 = () => view.getUint8(take(1))
   const u32 = () => view.getUint32(take(4), true)
   const u64 = () => view.getBigUint64(take(8), true)
+  const i64 = () => view.getBigInt64(take(8), true)
   const u128 = () => {
     const low = u64()
     return low + (u64() << 64n)
@@ -355,6 +364,12 @@ function decodePoolMetrics(bytes: Uint8Array): DecodedPoolMetrics | null {
     withdrawalReserveAtomic: u64().toString(),
     pendingApprovals: u64().toString(),
     rolloverCursor,
+    electorate: { version: u64().toString(), funded: u32(), contributors: u32() },
+    ballot: {
+      sequence: u64().toString(), rosterVersion: u64().toString(),
+      winningDeadline: i64().toString(), noticeSeconds: i64().toString(),
+    },
+    closureTiming: { duration: i64().toString(), notice: i64().toString() },
   }
 }
 
@@ -364,8 +379,8 @@ export function decodePoolSummary(
   vaultBalanceAtomic: bigint,
   nowSeconds = Math.floor(Date.now() / 1000)
 ): DecodedPoolSummary {
-  if (dataBytes.length !== 665) {
-    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 665).`)
+  if (dataBytes.length !== 825) {
+    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 825).`)
   }
   assertValidPublicKey(address, 'poolAddress')
   if (toBase58(dataBytes.subarray(0, 8)) !== POOL_DISCRIMINATOR_BS58) {
@@ -473,12 +488,13 @@ export function decodeProposal(address: string, bytes: Uint8Array): DecodedPropo
   const executableCycle = r.u64()
   const deadline = r.i64()
   const executableAfter = r.i64()
-  const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected', 'FundingFailed', 'PaymentFailed', 'Superseded'] as const)
+  const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected', 'FundingFailed', 'PaymentFailed', 'Superseded', 'Failed'] as const)
   r.u8() // bump
   const executionMode = r.mode()
   const voteThresholdBps = r.u32()
-  const targetIsVoter = r.remaining() > 0 ? r.bool() : false
-  const binding = r.remaining() > 0 ? r.optionKey() : null
+  const targetIsVoter = r.bool()
+  const binding = r.optionKey()
+  const terms = readProposalTerms(r)
   if (binding && kind === 'SetSpenderLimit') actionDetails.limitInstallation = binding
   if (binding && kind === 'UninstallAutomation') actionDetails.originatingProposal = binding
   if (kind === 'ApproveWithdrawal') actionDetails.settlement = 'roll_cycle only'
@@ -501,13 +517,13 @@ export function decodeProposal(address: string, bytes: Uint8Array): DecodedPropo
     executionMode,
     voteThresholdBps,
     targetIsVoter,
+    terms: { ...jsonFields(terms), runtime: jsonFields(terms.runtime) },
   }
 }
 
-export function decodeMember(address: string, bytes: Uint8Array): DecodedMember {
+export function decodeMember(address: string, bytes: Uint8Array, cycle: bigint): DecodedMember {
   assertValidPublicKey(address, 'memberAddress')
-  if (bytes.length !== 317) throw new Error('Truncated or unsupported Member account')
-  const r = new AccountReader(bytes, 'Member')
+  const r = new AccountReader(selectMemberImage(bytes, cycle), 'Member')
   const pool = r.key()
   const wallet = r.key()
   const role = r.enum(['Member', 'Spender', 'Admin'] as const)
@@ -577,7 +593,7 @@ export interface ComfiRpcClient {
     pool: DecodedPoolSummary
     proposals: DecodedProposal[]
     members: DecodedMember[]
-    progress?: JsonFields<RolloverProgress> | null
+    progress?: JsonFields<Omit<RolloverProgress, 'stagedPool'>> & { stagedPool: string } | null
     withdrawals?: JsonFields<Withdrawal>[]
     outcomes?: (JsonFields<WithdrawalOutcome> & { explanation: string })[]
   }>
@@ -672,7 +688,7 @@ export function createSolanaComfiClient(rawConfig: ComfiClientConfig): ComfiRpcC
       const proposals = proposalAccounts
         .map(a => decodeProposal(a.pubkey.toBase58(), a.account.data))
         .sort((a, b) => Number(BigInt(b.id) - BigInt(a.id)))
-      const members = memberAccounts.map(a => decodeMember(a.pubkey.toBase58(), a.account.data))
+      const members = memberAccounts.map(a => decodeMember(a.pubkey.toBase58(), a.account.data, BigInt(pool.currentCycle)))
 
       const progress = readProgress(programKey, pool.address, progressAccounts)
       const withdrawals = requestAccounts.map(a => decodeWithdrawal(a.pubkey.toBase58(), a.account.data))
@@ -687,7 +703,7 @@ export function createSolanaComfiClient(rawConfig: ComfiClientConfig): ComfiRpcC
         throw new Error('Pool changed during governance lookup. Refresh before preparing an action.')
       }
       return {
-        pool, proposals, members, progress: progress && jsonFields(progress),
+        pool, proposals, members, progress: progress && { ...jsonFields(progress), stagedPool: Buffer.from(progress.stagedPool).toString('base64') },
         withdrawals: withdrawals.map(jsonFields),
         outcomes: outcomes.map(o => ({ ...jsonFields(o), explanation: failureReasons[o.reason] })),
         paymentPolicy: 'Requesters and voters fund their own submissions. Approved withdrawals settle in full at rollover without a second requester signature. Only Spent confirms receipt. The cranker pays SOL fees and rent. Only lastRebatePaid confirms a USDC rebate for lastCompletedCycle. Amounts are atomic USDC.',
@@ -695,25 +711,21 @@ export function createSolanaComfiClient(rawConfig: ComfiClientConfig): ComfiRpcC
     },
 
     async getMemberStatus(poolAddress: string, walletAddress: string) {
-      const poolKey = assertValidPublicKey(poolAddress, 'poolAddress').toBase58()
-      const walletKey = assertValidPublicKey(walletAddress, 'walletAddress').toBase58()
-      const memberAccounts = await connection.getProgramAccounts(programKey, {
-        commitment: 'confirmed',
-        filters: [
-          { memcmp: { offset: 0, bytes: toBase58(Uint8Array.from(DISCRIMINATORS.Member)) } },
-          { memcmp: { offset: 8, bytes: poolKey } },
-          { memcmp: { offset: 40, bytes: walletKey } },
-        ],
-      })
-      const member =
-        memberAccounts.length > 0
-          ? decodeMember(memberAccounts[0].pubkey.toBase58(), memberAccounts[0].account.data)
-          : null
-      return {
-        poolAddress: poolKey,
-        walletAddress: walletKey,
-        member,
+      const pool = assertValidPublicKey(poolAddress, 'poolAddress')
+      const wallet = assertValidPublicKey(walletAddress, 'walletAddress')
+      const [key] = PublicKey.findProgramAddressSync([
+        new TextEncoder().encode('member'), pool.toBytes(), wallet.toBytes(),
+      ], programKey)
+      // Read both at one slot so a rollover cannot advance the selector between reads.
+      const [root, account] = await connection.getMultipleAccountsInfo([pool, key], 'confirmed')
+      if (!root?.owner.equals(programKey)) throw new Error('Invalid pool account owner')
+      const { currentCycle } = decodePoolSummary(pool.toBase58(), root.data, 0n)
+      if (account && !account.owner.equals(programKey)) throw new Error('Invalid member account owner')
+      const member = account ? decodeMember(key.toBase58(), account.data, BigInt(currentCycle)) : null
+      if (member && (member.pool !== pool.toBase58() || member.wallet !== wallet.toBase58())) {
+        throw new Error('Member does not match pool and wallet')
       }
+      return { poolAddress: pool.toBase58(), walletAddress: wallet.toBase58(), member }
     },
   }
 }

@@ -337,7 +337,7 @@ test('tracking matches only the inviter’s Member PDA and the exact on-chain Ad
   const pool = { ...decodePoolAccountData(VALID_POOL_ADDR, poolBytes({ locked: false })), currentCycle: 11n, vaultBalanceAtomic: '0', balanceUsdc: '$0.00' }
   const proposal = decodeProposal(proposalAddress, proposalBytes(5, 2))
   const admittedAction = { kind: 'AdmitMember' as const, candidateWallet: VALID_CANDIDATE_ADDR, vouchedBy: VALID_INVITER_ADDR }
-  const inviter = decodeVotingMember(memberAddress, memberBytes())
+  const inviter = decodeVotingMember(memberAddress, memberBytes(), 9n)
   const snapshot = { pool, now: 1_790_000_000n, proposals: [proposal], members: [inviter], withdrawals: [], receipts: [] }
   assert.throws(() => invitationGovernance({ ...record, poolAddress: VALID_CANDIDATE_ADDR }, snapshot), /Invitation belongs to another pool/)
   assert.equal(invitationGovernance(record, snapshot).status, 'wallet_submitted')

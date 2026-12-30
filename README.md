@@ -30,9 +30,9 @@ This monorepo is organized into the following packages and services:
 
 ---
 
-**Pre-mainnet development.** No ComFi pools have been deployed on mainnet. Use fresh deployments and regenerate localnet or devnet fixtures when pool account layouts change. ADR 0010 requires no pool migrations or legacy layout support. See [ADR 0010 rollout](programs/comfi/adrs/0010-pool-rebate-eligibility.md#rollover-storage-and-rollout).
+**Pre-mainnet development.** No ComFi pools have been deployed on mainnet. Use fresh deployments and regenerate localnet or devnet fixtures when pool account layouts change. See the [ADR 0011 deployment inventory and compatibility checks](fixtures/adr11/README.md) before upgrading any program.
 
-The [existing devnet contracts](fixtures/devnet/README.md) are obsolete. Use a fresh localnet deployment for ADR 0008.
+The [existing devnet contracts](fixtures/devnet/README.md) are obsolete. Use a fresh localnet deployment for ADR 0011.
 
 ## Installation & Setup
 

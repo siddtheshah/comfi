@@ -1,4 +1,4 @@
-import { decodeWithdrawal, DISCRIMINATORS, fetchOutcomes, readProgress, type RolloverProgress, type Withdrawal, type WithdrawalOutcome } from '../../../extensions/comfi-mcp/src/rollover.ts'
+import { AccountReader, readProposalTerms, selectMemberImage, decodeWithdrawal, DISCRIMINATORS, fetchOutcomes, readProgress, type RolloverProgress, type Withdrawal, type WithdrawalOutcome } from '../../../extensions/comfi-mcp/src/rollover.ts'
 export { decodeWithdrawal, type Withdrawal }
 import { Buffer } from 'buffer'
 import { Connection, PublicKey, SystemProgram, Transaction, TransactionInstruction, type AccountMeta } from '@solana/web3.js'
@@ -36,9 +36,9 @@ export type ProposalAction =
   | { kind: 'ConfigureAutomation'; installation: string; specHashHex: string }
   | { kind: 'InvokeAutomation'; installation: string; specHashHex: string }
   | { kind: 'UninstallAutomation'; installation: string }
-export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed' | 'PaymentFailed' | 'Superseded'
+export type ProposalState = 'Queued' | 'Open' | 'Executable' | 'Executed' | 'Rejected' | 'FundingFailed' | 'PaymentFailed' | 'Superseded' | 'Failed'
 export type ProposalOrigin = 'member' | 'automation'
-export type Proposal = { address: string; pool: string; id: bigint; proposer: string; origin: ProposalOrigin; action: ProposalAction; yesVotes: number; noVotes: number; votingCycle: bigint; deadlineCycle: bigint; executableCycle: bigint; deadline: bigint; executableAfter: bigint; state: ProposalState; executionMode: ExecutionMode; voteThreshold: number; targetIsVoter?: boolean; actionBinding?: string | null }
+export type Proposal = { address: string; pool: string; id: bigint; proposer: string; origin: ProposalOrigin; action: ProposalAction; yesVotes: number; noVotes: number; votingCycle: bigint; deadlineCycle: bigint; executableCycle: bigint; deadline: bigint; executableAfter: bigint; state: ProposalState; executionMode: ExecutionMode; voteThreshold: number; targetIsVoter?: boolean; actionBinding: string | null; terms: ReturnType<typeof readProposalTerms> }
 export type VotingMember = {
   address: string
   pool: string
@@ -123,7 +123,7 @@ class Reader {
 }
 export function decodeProposal(address: string, bytes: Uint8Array, automationProposers?: ReadonlySet<string>): Proposal {
   new PublicKey(address)
-  const r = new Reader(bytes, 'Proposal')
+  const r = new AccountReader(bytes, 'Proposal')
   const pool = r.key(), id = r.u64(), proposer = r.key(), kind = r.enum(proposalKinds)
   let action: ProposalAction
   switch (kind) {
@@ -143,19 +143,17 @@ export function decodeProposal(address: string, bytes: Uint8Array, automationPro
     case 'ConfigurationModification': action = { kind, voteThreshold: r.u32(), cycleDurationSeconds: r.i64(), memberObligationAmount: r.u64(), spenderLimitDeadlineCycles: r.u64(), withdrawalDeadlineCycles: r.u64(), configModificationDeadlineCycles: r.u64(), spenderLimitExecutionMode: r.mode(), withdrawalExecutionMode: r.mode(), configModificationExecutionMode: r.mode(), rebateRate: r.u64(), rebateCap: r.u64() }; break
   }
   const yesVotes = r.u32(), noVotes = r.u32(), votingCycle = r.u64(), deadlineCycle = r.u64(), executableCycle = r.u64(), deadline = r.i64(), executableAfter = r.i64()
-  const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected', 'FundingFailed', 'PaymentFailed', 'Superseded'] as const)
+  const state = r.enum(['Queued', 'Open', 'Executable', 'Executed', 'Rejected', 'FundingFailed', 'PaymentFailed', 'Superseded', 'Failed'] as const)
   r.u8() // bump
   const executionMode = r.mode(), voteThreshold = r.u32()
   if (voteThreshold < 100 || voteThreshold > 10_000) throw new Error('Invalid proposal vote threshold')
-  const targetIsVoter = r.remaining() > 0 ? r.bool() : false
-  const actionBinding = r.remaining() > 0 ? r.optionKey() : null
+  const targetIsVoter = r.bool(), actionBinding = r.optionKey(), terms = readProposalTerms(r)
   const origin: ProposalOrigin = automationProposers?.has(proposer) ? 'automation' : 'member'
-  return { address, pool, id, proposer, origin, action, yesVotes, noVotes, votingCycle, deadlineCycle, executableCycle, deadline, executableAfter, state, executionMode, voteThreshold, targetIsVoter, actionBinding }
+  return { address, pool, id, proposer, origin, action, yesVotes, noVotes, votingCycle, deadlineCycle, executableCycle, deadline, executableAfter, state, executionMode, voteThreshold, targetIsVoter, actionBinding, terms }
 }
-export function decodeVotingMember(address: string, bytes: Uint8Array): VotingMember {
+export function decodeVotingMember(address: string, bytes: Uint8Array, committedCycle: bigint): VotingMember {
   new PublicKey(address)
-  if (bytes.length !== 317) throw new Error('Truncated or unsupported Member account')
-  const r = new Reader(bytes, 'Member')
+  const r = new Reader(selectMemberImage(bytes, committedCycle), 'Member')
   const pool = r.key(), wallet = r.key(), role = r.enum(['Member', 'Spender', 'Admin']), isFunded = r.bool(), depositedTotal = r.u64()
   r.take(32 + 32 + 4 + 1)
   const surplusAmount = r.u64()
@@ -225,7 +223,7 @@ export async function fetchTreasury(connection: Connection, programId: string, a
     }
 
     const { pool, slot } = current
-    const members = memberAccounts.value.map(a => decodeVotingMember(a.pubkey.toBase58(), a.account.data))
+    const members = memberAccounts.value.map(a => decodeVotingMember(a.pubkey.toBase58(), a.account.data, cycle))
     const withdrawals = requestAccounts.value.map(a => decodeWithdrawal(a.pubkey.toBase58(), a.account.data))
       .sort((left, right) => left.id > right.id ? -1 : left.id < right.id ? 1 : 0)
     const progress = readProgress(program, address, progressAccounts.value)
@@ -286,7 +284,7 @@ export async function fetchGovernance(connection: Connection, programId: string,
     const reader = new Reader(account.data, 'CycleElectorate')
     if (reader.bool()) cycleElectorates[cycle.toString()] = { governanceVoters: reader.u32(), closureVoters: reader.u32() }
   }))
-  const members = lists[1].map(a => decodeVotingMember(a.pubkey.toBase58(), a.account.data))
+  const members = lists[1].map(a => decodeVotingMember(a.pubkey.toBase58(), a.account.data, decoded.currentCycle))
   const withdrawals = lists[2].map(a => decodeWithdrawal(a.pubkey.toBase58(), a.account.data))
   if ([...proposals, ...members, ...withdrawals].some(record => record.pool !== address)) throw new Error('Governance account belongs to another pool')
   const progress = readProgress(program, address, lists[3])
@@ -613,7 +611,7 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
           break
         }
         case 'ConfigurationModification': name = 'execute_configuration_modification'; keys = [account(wallet,true,true),account(pool.address,true),account(p.address,true)]; break
-        case 'ClosePool': name = 'execute_close_pool'; keys = [account(wallet,false,true),account(global),account(pool.address,true),account(p.address,true),account(pool.vault,true)]; break
+        case 'ClosePool': name = 'execute_close_pool'; keys = [account(wallet,false,true),account(global),account(pool.address,true),account(p.address,true),account(pda('control',keyBytes(pool.address)),true),account(pool.vault,true)]; break
         case 'InstallAutomation':
         case 'ConfigureAutomation': {
           const inst = findInst(a.installation)

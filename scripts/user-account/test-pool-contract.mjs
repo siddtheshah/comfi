@@ -68,7 +68,7 @@ async function createPool(initialDeposit, cycleDuration = 15) {
   await program.methods.createPool({
     memberCap: 3, minimumDeposit: new BN(enrollmentOnly ? 0 : 1_000_000), memberObligationAmount: new BN(10_000_000), initialDeposit: new BN(initialDeposit), enrollmentFee: new BN(1_000_000),
     voteThreshold: 5001, votingPeriodSeconds: new BN(cycleDuration), timelockSeconds: new BN(0), cycleDurationSeconds: new BN(cycleDuration),
-    creatorAliasHash: Array(32).fill(0), creatorEncryptionPublicKey: Array(32).fill(0), testingEnabled: false,
+    creatorAliasHash: Array(32).fill(0), creatorEncryptionPublicKey: Array(32).fill(0), closureTiming: null, testingEnabled: false,
     spenderLimitDeadlineCycles: new BN(1), withdrawalDeadlineCycles: new BN(1), configModificationDeadlineCycles: new BN(2),
     spenderLimitExecutionMode: { thresholdMet: {} }, withdrawalExecutionMode: enrollmentOnly ? { thresholdMet: {} } : { onDeadline: {} }, configModificationExecutionMode: { onDeadline: {} },
   }).accounts({ creator: creator.publicKey, global, creatorUsdc: source.address, treasuryUsdc: config.treasuryUsdc, pool, vault, usdcMint: config.usdcMint, creatorMember: member }).rpc();

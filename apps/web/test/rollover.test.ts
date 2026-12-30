@@ -19,7 +19,7 @@ test('all progress phases decode with frozen and completed amounts kept separate
   w.byte(1); w.byte(1); w.byte(0); w.byte(1); w.u64(5n)
   w.byte(1); w.u64(6n); w.u64(6n); w.u64(0n); w.byte(1); w.key(creator)
   w.u32(3); w.u32(2); w.byte(0); w.byte(1)
-  const data = w.result()
+  const data = Buffer.concat([w.result()], 1452)
   const owner = new PublicKey(programId)
   const pubkey = PublicKey.findProgramAddressSync([Buffer.from('rollover'), new PublicKey(poolAddress).toBuffer()], owner)[0]
   const account = { owner, data }
@@ -71,7 +71,7 @@ test('next rollover forecast deduplicates, honors funding priority, and stops du
   const pool = poolFromAccount(poolAddress, poolBytes({ locked: false }).toString('base64'), '35000000')
   const request = decodeWithdrawal(proposalAddress, withdrawalBytes())
   const approval = { ...decodeProposal(proposalAddress, proposalBytes(1, 2)), executableCycle: 9n }
-  const snapshot = { pool, proposals: [approval, { ...approval, id: 1n }], members: [decodeVotingMember(memberAddress, memberBytes())],
+  const snapshot = { pool, proposals: [approval, { ...approval, id: 1n }], members: [decodeVotingMember(memberAddress, memberBytes(), 9n)],
     withdrawals: [request], receipts: [], now: 1790000000n }
   assert.equal(forecastRollover(snapshot)?.operations, 3n)
   assert.equal(forecastRollover(snapshot)?.rebate, 0n)
@@ -103,7 +103,7 @@ test('SOL history separates request rent and fee from the matching rollover tran
   })
   const txs = [
     transaction('one', 'request_withdrawal', [creator, poolAddress, memberAddress, proposalAddress]),
-    transaction('two', 'roll_cycle', [poolAddress, creator, creator, creator, memberAddress, creator, creator, proposalAddress, memberAddress, creator]),
+    transaction('two', 'settle_withdrawal', [poolAddress, creator, creator, creator, creator, proposalAddress, creator, memberAddress, creator, creator, creator]),
   ]
   const rpc = { getSignaturesForAddress: async () => [{ signature: 'one' }, { signature: 'two' }], getParsedTransactions: async () => txs }
   const history = await withdrawalHistory(rpc as never, programId, request, memberAddress)

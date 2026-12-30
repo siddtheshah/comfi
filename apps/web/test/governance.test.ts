@@ -12,13 +12,13 @@ function snapshot(): GovernanceSnapshot {
   const pool = poolFromAccount(poolAddress,poolBytes({ locked:false }).toString('base64'),'100000000')
   pool.metrics.withdrawalReserve = 0n
   pool.voteThreshold=5001;pool.metrics!.fundedMemberCount=3;pool.metrics!.votingMemberCount=3
-  return { pool, now:1_790_000_000n, members:[decodeVotingMember(memberAddress,memberBytes())],proposals:[decodeProposal(proposalAddress,proposalBytes())], withdrawals:[], receipts:[] }
+  return { pool, now:1_790_000_000n, members:[decodeVotingMember(memberAddress,memberBytes(), 9n)],proposals:[decodeProposal(proposalAddress,proposalBytes())], withdrawals:[], receipts:[] }
 }
 test('closure preparation rejects an incomplete member chain before sending a transaction', async () => {
   const owner = new PublicKey(programId)
   const pool = new PublicKey(poolAddress)
   const vault = new PublicKey(snapshot().pool.vault)
-  const data = Buffer.alloc(665)
+  const data = Buffer.alloc(825)
   const connection = {
     getAccountInfo: async () => ({ owner, data, executable: false, lamports: 1, rentEpoch: 0 }),
   }
@@ -50,8 +50,8 @@ for (const [tag, kind] of proposalKinds.entries()) test(`decodes ${kind} in inde
   const corrupted=Buffer.from(bytes);corrupted[80]=255;assert.throws(()=>decodeProposal(proposalAddress,corrupted),/Invalid governance enum/)
 })
 for(const next of [false,true])for(const vouch of [false,true])test(`member optional pointers ${next}/${vouch}`,()=>{
-  const m=decodeVotingMember(memberAddress,memberBytes({next,vouch}));assert.equal(m.status,'Active');assert.equal(m.fundedCycleStreak,3n);assert.equal(m.totalContributions,27_000_000n);assert.equal(m.isMaturedVoter,true);assert.equal(m.nextMember,next?proposalAddress:null)
-  assert.throws(()=>decodeVotingMember(memberAddress,memberBytes({next,vouch}).subarray(0,20)),/Truncated/)
+  const m=decodeVotingMember(memberAddress,memberBytes({next,vouch}), 9n);assert.equal(m.status,'Active');assert.equal(m.fundedCycleStreak,3n);assert.equal(m.totalContributions,27_000_000n);assert.equal(m.isMaturedVoter,true);assert.equal(m.nextMember,next?proposalAddress:null)
+  assert.throws(()=>decodeVotingMember(memberAddress,memberBytes({next,vouch}).subarray(0,20), 9n),/Truncated/)
 })
 test('withdrawal and discriminators reject malformed data',()=>{
  const withdrawal = decodeWithdrawal(proposalAddress, withdrawalBytes({ id: 42n, justification: 0xab }))
@@ -62,11 +62,11 @@ test('withdrawal and discriminators reject malformed data',()=>{
  assert.throws(()=>decodeWithdrawal(proposalAddress,withdrawalBytes().subarray(0,50)),/Truncated/)
  assert.equal(decodeWithdrawal(proposalAddress, withdrawalBytes({ status: 3 })).status, 'FundingFailed')
  assert.equal(decodeProposal(proposalAddress, proposalBytes(1, 5)).state, 'FundingFailed')
- assert.throws(() => decodeWithdrawal(proposalAddress, withdrawalBytes({ status: 5 })), /Invalid governance enum/)
- assert.throws(() => decodeProposal(proposalAddress, proposalBytes(1, 8)), /Invalid governance enum/)
+ assert.throws(() => decodeWithdrawal(proposalAddress, withdrawalBytes({ status: 6 })), /Invalid governance enum/)
+ assert.throws(() => decodeProposal(proposalAddress, proposalBytes(1, 9)), /Invalid governance enum/)
  assert.throws(()=>decodeProposal(proposalAddress,memberBytes()),/Invalid Proposal discriminator/)
- assert.throws(()=>decodeVotingMember('invalid',memberBytes()),/Non-base58 character/)
- const b=memberBytes();b[72]=9;assert.throws(()=>decodeVotingMember(memberAddress,b),/Invalid governance enum/)
+ assert.throws(()=>decodeVotingMember('invalid',memberBytes(), 9n),/Non-base58 character/)
+ const b=memberBytes();b[72]=9;assert.throws(()=>decodeVotingMember(memberAddress,b, 9n),/Invalid governance enum/)
 })
 test('USDC parsing retains precision and rejects invalid/range inputs',()=>{
  assert.equal(parseUsdc('9007199254.740993'),9_007_199_254_740_993n)
@@ -114,7 +114,7 @@ test('automation installation, invoke, uninstall, and vault actions bind specs, 
       pendingProposals: 1,
       proposalRentPayer: creator,
     },
-    originatingProposal: proposalAddress,
+    originatingProposal: proposalAddress, editRevision: 0n, queueTransition: 0n, enqueued: 0n, resolved: 0n,
   }]
   s.programDataByProgram = { [implProgram]: null }
 
@@ -278,6 +278,11 @@ test('standalone execution builders match contract accounts and reject approved 
   assert.deepEqual(ix.data,createHash('sha256').update(`global:${names[tag]}`).digest().subarray(0,8))
   assert.equal(ix.keys[0].isSigner,true)
   assert.equal(ix.keys[tag===0||tag===2?1:2].pubkey.toBase58(),poolAddress)
+  if (tag === 3) {
+    const [control] = PublicKey.findProgramAddressSync([Buffer.from('control'), new PublicKey(poolAddress).toBuffer()], new PublicKey(programId))
+    assert(ix.keys[4].pubkey.equals(control) && ix.keys[4].isWritable)
+    assert.equal(ix.keys[5].pubkey.toBase58(), s.pool.vault)
+  }
   if(tag===4){assert.equal(ix.keys[5].pubkey.toBase58(),programId);assert.equal(ix.keys[7].pubkey.toBase58(),programId);assert.equal(ix.keys[5].isWritable,false)}
   if(tag===5){assert.equal(ix.keys[4].pubkey.toBase58(),memberAddress)}
  }
@@ -415,7 +420,7 @@ test('self eviction proposals reject before signing',()=>{
 })
 
 test('decodeVotingMember decodes extended fields and enforces invariant validation',()=>{
- const m=decodeVotingMember(memberAddress,memberBytes({next:true,vouch:true,lastBenefitIndex:(1n << 64n) + 23n,cumulativeBenefitReceived:5_000_000n}))
+ const m=decodeVotingMember(memberAddress,memberBytes({next:true,vouch:true,lastBenefitIndex:(1n << 64n) + 23n,cumulativeBenefitReceived:5_000_000n}), 9n)
  assert.equal(m.lastBenefitIndex,(1n << 64n) + 23n)
  assert.equal(m.cumulativeBenefitReceived,5_000_000n)
  assert.equal(m.surplusAmount,2_000_000n)
@@ -430,7 +435,7 @@ test('decodeVotingMember decodes extended fields and enforces invariant validati
 
  const corrupted=Buffer.from(memberBytes())
  corrupted[72]=99 // invalid role enum tag
- assert.throws(()=>decodeVotingMember(memberAddress,corrupted),/Invalid governance enum/)
+ assert.throws(()=>decodeVotingMember(memberAddress,corrupted, 9n),/Invalid governance enum/)
 })
 
 test('member lifecycle actions build valid instructions and escalate invalid parameters',()=>{
@@ -494,4 +499,27 @@ test('only capped requests can be spent manually and scans block changes even in
   s.withdrawals = [{ ...capped, requiresProposal: true, retryProposal: 7n }]
   assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'create',
     action: { kind: 'ApproveWithdrawal', request: capped.address } }), /automatic replacement vote/)
+})
+
+test('member publication follows the committed cycle and checks immutable identity', () => {
+  const bytes = memberBytes()
+  bytes.writeBigUInt64LE(10n, 317)
+  memberBytes({ paused: true }).copy(bytes, 325, 0, 317)
+  assert.equal(decodeVotingMember(memberAddress, bytes, 9n).isPaused, false)
+  assert.equal(decodeVotingMember(memberAddress, bytes, 10n).isPaused, true)
+  assert.equal(decodeVotingMember(memberAddress, bytes, 11n).isPaused, true)
+  bytes[325 + 40] ^= 1
+  assert.throws(() => decodeVotingMember(memberAddress, bytes, 10n), { message: 'Member image identity mismatch' })
+  assert.throws(() => decodeVotingMember(memberAddress, bytes.subarray(0, 317), 10n), { message: 'Truncated or unsupported Member account' })
+})
+
+test('proposal and withdrawal decoders require current allocations and retain ADR 11 states', () => {
+  const bytes = proposalBytes(1, 8)
+  const p = decodeProposal(proposalAddress, bytes)
+  assert.equal(p.state, 'Failed')
+  assert.equal(p.terms.group, 'Budget')
+  assert.equal(p.terms.baseCycle, 8n)
+  assert.equal(decodeWithdrawal(proposalAddress, withdrawalBytes({ status: 5 })).status, 'Outstanding')
+  assert.throws(() => decodeProposal(proposalAddress, bytes.subarray(0, 234)), { message: 'Truncated or unsupported Proposal account' })
+  assert.throws(() => decodeWithdrawal(proposalAddress, withdrawalBytes().subarray(0, 217)), { message: 'Truncated or unsupported WithdrawalRequest account' })
 })

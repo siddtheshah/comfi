@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as anchor from '@coral-xyz/anchor';
@@ -16,7 +16,7 @@ import { requireLocalnet } from '../user-account/client.mjs';
 
 const [, , endpoint, testDir] = process.argv;
 const rpc = requireLocalnet(endpoint);
-const connection = new Connection(rpc, 'confirmed');
+const connection = new Connection(rpc, { commitment: 'confirmed', disableBlockhashCaching: true });
 const payerFile = join(testDir, 'payer.json');
 const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(await readFile(payerFile, 'utf8'))));
 const provider = new anchor.AnchorProvider(connection, new anchor.Wallet(payer), { commitment: 'confirmed' });
@@ -43,7 +43,11 @@ async function installPrograms(phase, initial = false) {
     const previous = initial ? undefined : (await readAccount(programData)).data.readBigUInt64LE(4);
     const selector = initial ? join(sourceDir, 'deploy', `${name}-keypair.json`) : id.toBase58();
     const args = ['--url', rpc, '--keypair', payerFile, 'program', 'deploy', '--use-rpc', '--program-id', selector];
-    if (initial) args.push('--max-len', '1200000');
+    if (initial) {
+      const variants = await Promise.all(['baseline', 'instruction', 'field'].map(async variant =>
+        (await stat(join(testDir, variant, `${name}.so`))).size));
+      args.push('--max-len', String(Math.max(...variants)));
+    }
     execFileSync('solana', [...args, binaryPath], { stdio: 'inherit' });
 
     const program = await readAccount(id);
@@ -75,7 +79,7 @@ async function probe(program, state, expected) {
   const transaction = new Transaction().add(localInstruction(program, 'upgrade_probe', [readonly(state)]));
   if (expected instanceof RegExp) {
     transaction.feePayer = payer.publicKey;
-    const { value } = await connection.simulateTransaction(transaction);
+    const { value } = await connection.simulateTransaction(transaction, [payer]);
     assert(value.err, 'Expected the upgrade probe to fail');
     assert.match(value.logs.join('\n'), expected);
     return;
@@ -112,6 +116,7 @@ await comfi.methods.initializeGlobalConfig().accounts({
 async function createPool(id) {
   const pool = pda(comfi.programId, Buffer.from('pool'), number(id).toArrayLike(Buffer, 'le', 8));
   const member = pda(comfi.programId, Buffer.from('member'), pool.toBuffer(), creator.toBuffer());
+  const control = pda(comfi.programId, Buffer.from('control'), pool.toBuffer());
   const vault = getAssociatedTokenAddressSync(mint, pool, true);
   await comfi.methods.createPool({
     memberCap: 3, minimumDeposit: number(1_000_000), memberObligationAmount: number(10_000_000),
@@ -120,11 +125,11 @@ async function createPool(id) {
     creatorAliasHash: Array(32).fill(0), creatorEncryptionPublicKey: Array(32).fill(0), testingEnabled: false,
     spenderLimitDeadlineCycles: number(1), withdrawalDeadlineCycles: number(1), configModificationDeadlineCycles: number(2),
     spenderLimitExecutionMode: { thresholdMet: {} }, withdrawalExecutionMode: { onDeadline: {} },
-    configModificationExecutionMode: { onDeadline: {} },
-  }).accounts({ creator, global, creatorUsdc: source.address, treasuryUsdc: treasury.address, pool, vault, usdcMint: mint, creatorMember: member }).rpc();
-  return { pool, member, vault };
+    configModificationExecutionMode: { onDeadline: {} }, closureTiming: null,
+  }).accounts({ creator, global, creatorUsdc: source.address, treasuryUsdc: treasury.address, pool, control, vault, usdcMint: mint, creatorMember: member }).rpc();
+  return { pool, member, vault, control };
 }
-const { pool, member, vault } = await createPool(0);
+const { pool, member, vault, control } = await createPool(0);
 const deposit = () => comfi.methods.deposit(number(1_000_000)).accounts({
   memberWallet: creator, global, pool, member, sourceUsdc: source.address, vault,
 }).rpc();
@@ -141,7 +146,16 @@ async function updateProfile(label) {
 }
 
 const records = [[comfi.programId, pool], [userProgram, user]];
-const related = [global, member, vault, walletLink, passkey];
+const le = value => number(value).toArrayLike(Buffer, 'le', 8);
+const derive = (label, ...seeds) => pda(comfi.programId, Buffer.from(label), ...seeds);
+const ballot = derive('ballot', pool.toBuffer(), le(1));
+const closureVote = derive('vote', pool.toBuffer(), le(1), creator.toBuffer());
+const voting = { signer: creator, pool, control, voter: member, ballot };
+await comfi.methods.openClosureBallot(number(1)).accounts({ ...voting, previous: null }).rpc();
+await comfi.methods.voteClosure(true).accounts({ ...voting, receipt: closureVote }).rpc();
+assert.equal((await comfi.account.closureBallot.fetch(ballot)).yes.toString(), '1');
+assert.equal((await comfi.account.closureVote.fetch(closureVote)).approve, true);
+const related = [global, member, vault, source.address, treasury.address, walletLink, passkey, control, ballot, closureVote];
 const snapshots = addresses => Promise.all(addresses.map(readAccount));
 const initialState = await snapshots([pool, user, ...related]);
 for (const [program, state] of records) await probe(program, state, /InstructionFallbackNotFound/);
@@ -150,6 +164,34 @@ await installPrograms('instruction');
 assert.deepEqual(await snapshots([pool, user, ...related]), initialState, 'Adding instructions must leave existing accounts intact');
 await probe(comfi.programId, pool, 0n);
 await probe(userProgram, user, 1n);
+
+// Seed a synthetic legacy closure approval and a distinct committed execution.
+const approval = derive('proposal', pool.toBuffer(), le(0));
+const vote = derive('vote', approval.toBuffer(), member.toBuffer());
+const executed = derive('proposal', pool.toBuffer(), le(1));
+const receipt = derive('receipt', pool.toBuffer(), le(1), le(1));
+const writable = pubkey => ({ ...readonly(pubkey), isWritable: true });
+await send(new Transaction().add(localInstruction(comfi.programId, 'seed_upgrade_fixture', [
+  { ...writable(creator), isSigner: true }, writable(pool), readonly(member),
+  writable(approval), writable(vote), writable(executed), writable(receipt), readonly(SystemProgram.programId),
+])));
+const approved = await comfi.account.proposal.fetch(approval);
+assert.deepEqual(approved.action, { closePool: {} });
+assert.deepEqual(approved.state, { executable: {} });
+assert.equal(approved.yesVotes, 1);
+assert.equal((await comfi.account.voteReceipt.fetch(vote)).approve, true);
+assert.equal((await comfi.account.executionReceipt.fetch(receipt)).operations.toString(), '1');
+related.push(approval, vote, executed, receipt);
+const evidence = [ballot, closureVote, approval, vote, executed, receipt];
+const committed = await snapshots(evidence);
+// Fixed tails after the variable Pool fields, independent of prefix size.
+const tallyBytes = 57;
+const historyBytes = 96;
+const extensions = data => data.subarray(-(tallyBytes + historyBytes));
+const originalExtensions = extensions((await readAccount(pool)).data);
+assert.equal(originalExtensions.readBigUInt64LE(1), 19n);
+assert.equal(originalExtensions.readBigUInt64LE(tallyBytes), 7n);
+
 await deposit();
 await updateProfile('instruction upgrade');
 assert.deepEqual(await fetchUserAccount(connection, auth, creator), profile);
@@ -180,6 +222,7 @@ for (const [index, account] of migrated.entries()) {
   assert.equal(account.data.length, beforeMigration[index].data.length + 8);
   assert(account.lamports >= await connection.getMinimumBalanceForRentExemption(account.data.length));
 }
+assert.deepEqual(extensions(migrated[0].data), originalExtensions, 'Migration must relocate the closure tally and edit history');
 assert.deepEqual(await comfi.account.pool.fetch(pool), poolBefore, 'Migration must preserve all original pool fields');
 assert.deepEqual(migrated[1].data.subarray(0, beforeMigration[1].data.length), beforeMigration[1].data,
   'Migration must preserve all original UserAccount fields');
@@ -200,8 +243,29 @@ assert.equal((await comfi.account.member.fetch(member)).depositedTotal.toString(
 const vaultAfter = await getAccount(connection, vault);
 assert(vaultAfter.owner.equals(pool));
 assert.equal(vaultAfter.amount, 13_000_000n);
+assert.equal((await getAccount(connection, source.address)).amount, 86_000_000n);
+assert.equal((await getAccount(connection, treasury.address)).amount, 1_000_000n);
 await probe(comfi.programId, pool, 42n);
 await probe(userProgram, user, 42n);
+
+assert.deepEqual(await snapshots(evidence), committed, 'Rollback, migration and deposits must preserve vote evidence and execution receipts');
+assert.deepEqual(extensions((await readAccount(pool)).data), originalExtensions);
+// Exercise the real legacy approval path on the migrated synthetic record.
+// Only the status changes. The recorded approval and remaining notice survive.
+const preserved = [ballot, closureVote, vote, executed, receipt, member, vault, source.address, treasury.address];
+const beforeClosure = await snapshots(preserved);
+await comfi.methods.executeClosePool().accounts({ caller: creator, global, pool, proposal: approval, control, vault }).rpc();
+assert.deepEqual(await comfi.account.proposal.fetch(approval), { ...approved, state: { executed: {} } });
+const closing = await comfi.account.pool.fetch(pool);
+const closingControl = await comfi.account.control.fetch(control);
+assert.equal(closing.isClosing, true);
+assert.deepEqual(closingControl.owner, { closure: {} });
+assert.equal(closing.ballot.winningDeadline.toString(), approved.executableAfter.toString());
+assert.equal(closingControl.noticeEnd.toString(), approved.executableAfter.add(number(3600)).toString());
+await assert.rejects(deposit, /PoolIsClosing/);
+assert.deepEqual(await snapshots(preserved), beforeClosure);
+assert.deepEqual(extensions((await readAccount(pool)).data), originalExtensions);
+console.log('Synthetic legacy approval entered closure, retained notice and blocked deposits.');
 
 const newPool = await createPool(1);
 const newAuth = await authenticator(await newCredential(creator));
@@ -209,4 +273,4 @@ const newAddresses = await accountAddresses(newAuth, creator);
 await send(await creationTransaction(newAuth, creator, await approvalExpiry(connection)));
 await probe(comfi.programId, newPool.pool, 42n);
 await probe(userProgram, newAddresses.user, 42n);
-console.log('Field upgrade preserved both PDAs, vault, membership and links. Migration and original instructions passed.');
+console.log('Field upgrade preserved legacy approval, ballot evidence, execution receipt, closure tally, edit history, balances and account links.');

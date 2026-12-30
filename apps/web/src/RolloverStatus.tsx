@@ -9,6 +9,7 @@ const phases = {
   Members: 'Updating members', Completed: 'Completed', Payments: 'Paying approved requests',
   Outcomes: 'Recording outcomes', Actions: 'Executing approvals', Planning: 'Counting remaining work',
   Closure: 'Tallying refunds', Completion: 'Awaiting completion', Terminal: 'Closing pending approvals',
+  Budget: 'Checking the budget', Effects: 'Applying approved changes', BudgetResults: 'Recording budget results',
 } satisfies Record<RolloverProgress['phase'], string>
 
 export function RolloverStatus({ snapshot }: { snapshot: GovernanceSnapshot | TreasurySnapshot }) {

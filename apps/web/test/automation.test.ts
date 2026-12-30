@@ -321,3 +321,17 @@ test('automation RPC clients surface malformed and foreign-owner responses witho
   await assert.rejects(fetchPoolInstallations(connection, program, signer), /Invalid automation installation/)
   assert.equal(createHash('sha256').update('account:AutomationDeployer').digest().subarray(0, 8).equals(AUTOMATION_DISCRIMINATORS.AutomationDeployer), true)
 })
+
+test('automation installations decode edit and queue counters after the optional authority', () => {
+  const address = Keypair.generate().publicKey.toBase58()
+  for (const hasAuthority of [false, true]) {
+    const data = Buffer.alloc(413)
+    AUTOMATION_DISCRIMINATORS.AutomationInstallation.copy(data)
+    data[210] = Number(hasAuthority)
+    const start = hasAuthority ? 381 : 349
+    for (let i = 0; i < 4; i++) data.writeBigUInt64LE(BigInt(10 + i), start + i * 8)
+    const inst = decodeAutomationInstallation(address, data)
+    assert.deepEqual([inst.editRevision, inst.queueTransition, inst.enqueued, inst.resolved], [10n, 11n, 12n, 13n])
+    assert.throws(() => decodeAutomationInstallation(address, data.subarray(0, 381)), { message: 'Invalid automation installation account size.' })
+  }
+})

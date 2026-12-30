@@ -95,6 +95,10 @@ export type AutomationInstallation = {
   configHashHex: string
   governance: AutomationGovernanceConfig
   originatingProposal: string
+  editRevision: bigint
+  queueTransition: bigint
+  enqueued: bigint
+  resolved: bigint
 }
 
 export type AutomationSpecKind = 'Install' | 'Configure' | 'Invoke'
@@ -349,6 +353,7 @@ export function decodeRegisteredDeployer(address: string, data: Uint8Array): Reg
 
 export function decodeAutomationInstallation(address: string, data: Uint8Array): AutomationInstallation {
   new PublicKey(address)
+  if (data.length !== 413) throw new Error('Invalid automation installation account size.')
   const r = new BinaryReader(data, AUTOMATION_DISCRIMINATORS.AutomationInstallation, 'automation installation')
   const pool = r.key()
   const parentDeployer = r.key()
@@ -391,6 +396,10 @@ export function decodeAutomationInstallation(address: string, data: Uint8Array):
     configHashHex,
     governance,
     originatingProposal,
+    editRevision: r.u64(),
+    queueTransition: r.u64(),
+    enqueued: r.u64(),
+    resolved: r.u64(),
   }
 }
 

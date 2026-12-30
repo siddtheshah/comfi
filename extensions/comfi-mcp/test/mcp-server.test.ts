@@ -1,9 +1,12 @@
 import test from 'node:test'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
+import { decodeControl, decodeExecutionReceipt, decodeRebate, decodeRolloverProgress, decodeWithdrawal, DISCRIMINATORS } from '../src/rollover.js'
 import type { AddressInfo } from 'node:net'
-import { PublicKey } from '@solana/web3.js'
+import { Connection, PublicKey } from '@solana/web3.js'
 import {
+  createSolanaComfiClient,
+  decodeMember,
   decodePoolSummary,
   decodeProposal,
   formatUsdc,
@@ -214,7 +217,7 @@ test('Local HTTP bridge serves /health, /tools, /mcp, and /tools/:name', async (
 })
 
 test('pool metrics include active and staged rebates and reject the previous layout', () => {
-  const data = Buffer.alloc(665)
+  const data = Buffer.alloc(825)
   createHash('sha256').update('account:Pool').digest().copy(data, 0, 0, 8)
   // All six optional fields are absent, omitting three keys, one enum and two u64s.
   const offset = 592 - 33 - (3 * 32 + 1 + 2 * 8)
@@ -234,11 +237,11 @@ test('pool metrics include active and staged rebates and reject the previous lay
   assert.equal(metrics?.withdrawalReserveAtomic, '2500000')
   assert.equal(metrics?.pendingApprovals, '4')
   assert.throws(() => decodePoolSummary(SAMPLE_POOL_ADDRESS, data.subarray(0, 649), 0n),
-    { message: 'Invalid pool account data length: 649 bytes (expected 665).' })
+    { message: 'Invalid pool account data length: 649 bytes (expected 825).' })
 })
 
 test('configuration rebates precede vote counts and require both complete amounts', () => {
-  const data = Buffer.alloc(200)
+  const data = Buffer.alloc(314)
   createHash('sha256').update('account:Proposal').digest().copy(data, 0, 0, 8)
   data[80] = 2
   data.writeBigUInt64LE(250_001n, 128)
@@ -252,7 +255,7 @@ test('configuration rebates precede vote counts and require both complete amount
   assert.equal(proposal.noVotes, 2)
   for (const end of [135, 143]) {
     assert.throws(() => decodeProposal(SAMPLE_POOL_ADDRESS, data.subarray(0, end)),
-      { message: 'Truncated governance account.' })
+      { message: 'Truncated or unsupported Proposal account' })
   }
 })
 
@@ -273,9 +276,119 @@ test('execution links bind the live proposal and reject one-time approvals', asy
   const get = client.getPoolGovernance.bind(client)
   client.getPoolGovernance = async address => ({
     ...await get(address),
-    proposals: [{ ...record, address: SAMPLE_WALLET, proposer: SAMPLE_WALLET, actionDetails: {}, yesVotes: 3,
-      noVotes: 0, votingCycle: '0', deadlineCycle: '1', executableCycle: '2', deadline: '0', executableAfter: '0',
-      executionMode: 'on_deadline', voteThresholdBps: 5001, targetIsVoter: false }],
+    proposals: [{ ...decodeProposal(SAMPLE_WALLET, account('Proposal', 314)), ...record }],
   })
   await assert.rejects(server.callTool('comfi_prepare_action_link', args), /only at rollover/)
+})
+
+function account(name: keyof typeof DISCRIMINATORS, size: number) {
+  const data = Buffer.alloc(size)
+  data.set(DISCRIMINATORS[name])
+  return data
+}
+
+test('published member images follow the committed cycle and preserve identity', () => {
+  const bytes = account('Member', 662)
+  bytes.copy(bytes, 325, 0, 317)
+  bytes.writeBigUInt64LE(5n, 317)
+  bytes[325 + 73] = 1
+  const member = (cycle: bigint) => decodeMember(SAMPLE_POOL_ADDRESS, bytes, cycle)
+  for (const cycle of [undefined, -1n, 1n << 64n]) {
+    assert.throws(() => member(cycle as bigint), { message: 'Expected a committed pool cycle in the u64 range' })
+  }
+  assert.equal(member(4n).isFunded, false)
+  assert.equal(member(5n).isFunded, true)
+  assert.equal(member(9n).isFunded, true)
+  for (const offset of [8, 40, 150]) {
+    bytes[325 + offset] = 1
+    assert.throws(() => member(5n), { message: 'Member image identity mismatch' })
+    bytes[325 + offset] = 0
+  }
+  assert.throws(() => decodeMember(SAMPLE_POOL_ADDRESS, bytes.subarray(0, 317), 5n),
+    { message: 'Truncated or unsupported Member account' })
+})
+
+test('execution policy options precede the record and preserve u64 precision in MCP JSON', () => {
+  const bytes = account('Proposal', 314)
+  bytes[80] = 3 // ClosePool
+  bytes[129] = 8 // Failed
+  bytes.set([2, 1, 1, 0, 1, 0], 138) // Closure, blocking, Some(256), None
+  bytes.writeBigUInt64LE(1n << 63n, 144)
+  bytes[179] = 4 // Failed
+  bytes[180] = 1 // WindowElapsed
+  const proposal = decodeProposal(SAMPLE_POOL_ADDRESS, bytes)
+  assert.equal(proposal.state, 'Failed')
+  assert.equal(proposal.terms.group, 'Closure')
+  assert.equal(proposal.terms.policy.deferCycles, 256)
+  assert.equal(proposal.terms.baseCycle, '9223372036854775808')
+  assert.equal(proposal.terms.runtime.disposition, 'Failed')
+  assert.equal(proposal.terms.runtime.reason, 'WindowElapsed')
+  assert.doesNotThrow(() => JSON.stringify(proposal))
+  bytes[179] = 5
+  assert.throws(() => decodeProposal(SAMPLE_POOL_ADDRESS, bytes), { message: 'Invalid governance enum tag.' })
+})
+
+test('versioned accounts reject mismatched pools, unknown schemas and invalid receipt tags', () => {
+  const control = account('Control', 512)
+  const pool = new PublicKey(SAMPLE_POOL_ADDRESS).toBytes()
+  control.set(pool, 10)
+  assert.throws(() => decodeControl(control, SAMPLE_POOL_ADDRESS), { message: 'Unsupported Control schema' })
+  control[8] = 1
+  assert.throws(() => decodeControl(control, SAMPLE_WALLET), { message: 'Control belongs to another pool' })
+  const receipt = account('ExecutionReceipt', 256)
+  receipt.set(pool, 10)
+  receipt[8] = 1
+  receipt[122] = 5
+  assert.throws(() => decodeExecutionReceipt(receipt, SAMPLE_POOL_ADDRESS), { message: 'Invalid governance enum tag.' })
+  const rebate = account('Rebate', 129)
+  rebate.set(pool, 8)
+  rebate.writeBigUInt64LE(125n, 120)
+  assert.equal(decodeRebate(rebate, SAMPLE_POOL_ADDRESS).amount, 125n)
+  assert.throws(() => decodeRebate(rebate, SAMPLE_WALLET), { message: 'Rebate belongs to another pool' })
+  assert.throws(() => decodeRebate(rebate.subarray(0, -1), SAMPLE_POOL_ADDRESS),
+    { message: 'Truncated or unsupported Rebate account' })
+})
+
+test('outstanding withdrawals identify the liability separately from failure evidence', () => {
+  const data = account('WithdrawalRequest', 226)
+  data[153] = 5
+  data[159] = 1
+  data[160] = 5
+  data[161] = 1
+  data.writeBigUInt64LE(42n, 162)
+  const request = decodeWithdrawal(SAMPLE_POOL_ADDRESS, data)
+  assert.equal(request.status, 'Outstanding')
+  assert.equal(request.failure, 'BudgetRejected')
+  assert.equal(request.liabilityIndex, 42n)
+})
+
+test('rollover rejects partial staged pools even with sufficient trailing padding', () => {
+  const bytes = account('RolloverProgress', 1452)
+  bytes.set(new PublicKey(SAMPLE_POOL_ADDRESS).toBytes(), 8)
+  bytes.writeUInt32LE(824, 303) // All preceding optional fields absent
+  assert.throws(() => decodeRolloverProgress(bytes, SAMPLE_POOL_ADDRESS), { message: 'Invalid staged pool size' })
+})
+
+test('member status checks both owners and wallet identity in the same RPC snapshot', async t => {
+  const client = createSolanaComfiClient(createMockClient().getConfig())
+  const program = new PublicKey(SAMPLE_PROGRAM_ID)
+  const pool = new PublicKey(SAMPLE_POOL_ADDRESS)
+  const wallet = new PublicKey(SAMPLE_WALLET)
+  const [key] = PublicKey.findProgramAddressSync([Buffer.from('member'), pool.toBytes(), wallet.toBytes()], program)
+  const root = { owner: wallet, data: Buffer.alloc(825) }
+  createHash('sha256').update('account:Pool').digest().copy(root.data, 0, 0, 8)
+  const member = { owner: wallet, data: account('Member', 662) }
+  member.data.set(pool.toBytes(), 8)
+  t.mock.method(Connection.prototype, 'getMultipleAccountsInfo', async (keys: PublicKey[]) => {
+    assert.deepEqual(keys, [pool, key])
+    return [root, member]
+  })
+  const lookup = () => client.getMemberStatus(SAMPLE_POOL_ADDRESS, SAMPLE_WALLET)
+  await assert.rejects(lookup, { message: 'Invalid pool account owner' })
+  root.owner = program
+  await assert.rejects(lookup, { message: 'Invalid member account owner' })
+  member.owner = program
+  await assert.rejects(lookup, { message: 'Member does not match pool and wallet' })
+  member.data.set(wallet.toBytes(), 40)
+  assert.equal((await lookup()).member?.address, key.toBase58())
 })

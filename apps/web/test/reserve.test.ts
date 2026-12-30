@@ -63,7 +63,7 @@ async function createPoolTransaction(contribution = 25_000_000n, enrollment = 1_
   tx.add(new TransactionInstruction({
     programId: program,
     data,
-    keys: [payer, mint, source, treasury, pool, vault, mint, member].map(pubkey => ({
+    keys: [payer, mint, source, treasury, pool, Keypair.generate().publicKey, vault, mint, member].map(pubkey => ({
       pubkey,
       isSigner: pubkey.equals(payer),
       isWritable: true,
@@ -134,21 +134,21 @@ test('estimateAction prices fees, account creation, required floor, and shortfal
     contribution: 10_000_001n,
     enrollment: 0n,
     fee: 5000n,
-    rent: 3097200n,
+    rent: 5498400n,
     floor: 890880n,
     balance: 0n,
-    cost: 3102200n,
-    required: 3993080n,
-    shortfall: 3993080n,
+    cost: 5503400n,
+    required: 6394280n,
+    shortfall: 6394280n,
   })
 
   state.balance = 1_000_000
   const low = await estimateAction(rpc, tx)
   assert.equal(low.balance, 1_000_000n)
-  assert.equal(low.shortfall, 2_993_080n)
+  assert.equal(low.shortfall, 5_394_280n)
   assert.equal(low.contribution, 10_000_001n)
 
-  state.balance = 3_993_080
+  state.balance = 6_394_280
   const exact = await estimateAction(rpc, tx)
   assert.equal(exact.shortfall, 0n)
 
@@ -156,7 +156,7 @@ test('estimateAction prices fees, account creation, required floor, and shortfal
   const sufficient = await estimateAction(rpc, tx)
   assert.equal(sufficient.shortfall, 0n)
 
-  state.existingAccounts = [{ data: Buffer.alloc(317), owner: program, executable: false, lamports: 3097200 }]
+  state.existingAccounts = [{ data: Buffer.alloc(662), owner: program, executable: false, lamports: 5498400 }]
   const existing = await estimateAction(rpc, tx)
   assert.equal(existing.rent, 0n)
   assert.equal(existing.cost, 5000n)
@@ -168,11 +168,11 @@ test('estimateAction prices fees, account creation, required floor, and shortfal
   assert.equal(depositEst.enrollment, 0n)
   assert.ok(depositEst.source?.equals(source))
 
-  state.existingAccounts = [null, null, null]
+  state.existingAccounts = [null, null, null, null]
   const createEst = await estimateAction(rpc, await createPoolTransaction(25_000_000n, 1_000_000n))
   assert.equal(createEst.contribution, 25_000_000n)
   assert.equal(createEst.enrollment, 1_000_000n)
-  assert.equal(createEst.rent, BigInt((128 + 665 + 128 + 165 + 128 + 317) * 6960))
+  assert.equal(createEst.rent, BigInt((128 + 825 + 128 + 512 + 128 + 165 + 128 + 662) * 6960))
 })
 
 test('estimateAction and formatSol escalate on invalid inputs and malformed RPC estimates', async () => {
@@ -272,7 +272,7 @@ test('reviewAction shows zero and low SOL shortfalls, supports cancellation, and
     /Wallet review cancelled/,
   )
   assert.equal(presented[0]?.action.balance, 0n)
-  assert.equal(presented[0]?.action.shortfall, 3_993_080n)
+  assert.equal(presented[0]?.action.shortfall, 6_394_280n)
   assert.equal(presented.at(-1), null)
 
   state.balance = 1_000_000
@@ -291,7 +291,7 @@ test('reviewAction shows zero and low SOL shortfalls, supports cancellation, and
     /Insufficient SOL for transaction fees and account creation/,
   )
   assert.equal(lowPresented[0]?.action.balance, 1_000_000n)
-  assert.equal(lowPresented[0]?.action.shortfall, 2_993_080n)
+  assert.equal(lowPresented[0]?.action.shortfall, 5_394_280n)
   assert.equal(lowPresented.at(-1), null)
 })
 
@@ -328,7 +328,7 @@ test('reviewAction rechecks after funding, refreshes blockhash/fees/state, requi
         review.resolve('recheck')
       } else if (step === 2) {
         // Full funding before second recheck
-        state.balance = 6_000_000
+        state.balance = 7_000_000
         state.fee = 7000
         state.blockhash = blockhash3
         state.lastValidBlockHeight = 1003
@@ -352,9 +352,9 @@ test('reviewAction rechecks after funding, refreshes blockhash/fees/state, requi
   assert.deepEqual(
     snapshots.filter(item => !item.checking),
     [
-      { balance: 0n, shortfall: 3_993_080n, fee: 5000n, rechecked: false, checking: false },
-      { balance: 1_500_000n, shortfall: 2_494_080n, fee: 6000n, rechecked: true, checking: false },
-      { balance: 6_000_000n, shortfall: 0n, fee: 7000n, rechecked: true, checking: false },
+      { balance: 0n, shortfall: 6_394_280n, fee: 5000n, rechecked: false, checking: false },
+      { balance: 1_500_000n, shortfall: 4_895_280n, fee: 6000n, rechecked: true, checking: false },
+      { balance: 7_000_000n, shortfall: 0n, fee: 7000n, rechecked: true, checking: false },
     ],
   )
 })

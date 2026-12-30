@@ -32,5 +32,8 @@ export function poolBytes({ head = true, cursor = false, prev = false, pending =
   optionU64(pending, 3n); optionU64(pending, 2n)
   u64(250_000n); u64(3_000_000n); u64(500_000n); u64(4_000_000n)
   byte(0); u64(2_500_000n); u64(0n)
-  return Buffer.concat(parts, 665)
+  u64(7n); u32(1); u32(3)
+  u64(2n); u64(7n); u64(0n); u64(3600n)
+  u64(86400n); u64(3600n)
+  return Buffer.concat(parts, 825)
 }

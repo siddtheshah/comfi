@@ -1,3 +1,4 @@
+import { publishedMembers } from '../../../shared/member-images.ts'
 import { finishWithdrawalOutcomes, prepareRollover, rolloverProgressAddress } from '../../../shared/rollover-inventory.ts'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
@@ -666,7 +667,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           cycleDurationSeconds: new BN(cycleDurationSeconds),
           creatorAliasHash: Array(32).fill(0),
           creatorEncryptionPublicKey: Array(32).fill(0),
-          testingEnabled: payload.testingEnabled ?? true,
+          closureTiming: null, testingEnabled: payload.testingEnabled ?? true,
           spenderLimitDeadlineCycles: new BN(payload.spenderLimitDeadlineCycles ?? 1),
           withdrawalDeadlineCycles: new BN(payload.withdrawalDeadlineCycles ?? 1),
           configModificationDeadlineCycles: new BN(payload.configModificationDeadlineCycles ?? 1),
@@ -1228,9 +1229,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       if (prevMemberAddress) {
         prevMemberPubkey = new PublicKey(prevMemberAddress)
       } else if (poolAccount.headMember && !poolAccount.headMember.equals(targetMemberPubkey)) {
-        const allMembers = await program.account.member.all([
-          { memcmp: { offset: 8, bytes: poolPubkey.toBase58() } },
-        ])
+        const allMembers = await publishedMembers(program, poolPubkey, poolAccount.currentCycle)
         const prev = allMembers.find((m: any) => m.account.nextMember && m.account.nextMember.equals(targetMemberPubkey))
         if (prev) {
           prevMemberPubkey = prev.publicKey
@@ -1307,9 +1306,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       const program = await getProgram()
       const poolAccount = await program.account.pool.fetch(poolPubkey)
       if (!poolAccount.isClosing) throw new Error('Pool is not closing')
-      const members = await program.account.member.all([
-        { memcmp: { offset: 8, bytes: poolPubkey.toBase58() } },
-      ]) as { publicKey: PublicKey; account: { nextMember: PublicKey | null } }[]
+      const members = await publishedMembers(program, poolPubkey, poolAccount.currentCycle) as { publicKey: PublicKey; account: { nextMember: PublicKey | null } }[]
       await prepareClosureClaims(
         connection, programId, poolPubkey, poolAccount.vault, poolAccount.headMember?.toBase58() ?? null,
         new Map(members.map(({ publicKey, account }) => [publicKey.toBase58(), account.nextMember?.toBase58() ?? null])),
@@ -1398,9 +1395,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       if (prevMemberAddress) {
         prevMemberPubkey = new PublicKey(prevMemberAddress)
       } else if (poolAccount.headMember && !poolAccount.headMember.equals(memberPda)) {
-        const allMembers = await program.account.member.all([
-          { memcmp: { offset: 8, bytes: poolPubkey.toBase58() } },
-        ])
+        const allMembers = await publishedMembers(program, poolPubkey, poolAccount.currentCycle)
         const prev = allMembers.find((m: any) => m.account.nextMember && m.account.nextMember.equals(memberPda))
         if (prev) {
           prevMemberPubkey = prev.publicKey

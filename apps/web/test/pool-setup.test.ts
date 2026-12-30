@@ -77,7 +77,11 @@ test('pool setup binds creator, funding ATA, deposit and canonical accounts to t
   assert(ix.programId.equals(program)); assert(ix.keys[0].pubkey.equals(f.wallet)); assert(ix.keys[0].isSigner)
   assert(ix.keys[2].pubkey.equals(tokenAddress(f.wallet, f.mint)))
   assert(ix.data.subarray(0, 8).equals(tag('global:create_pool')))
-  assert.equal(ix.data.length, 164)
+  assert.equal(ix.data.length, 165)
+  assert.equal(ix.data[164], 0)
+  const [control] = PublicKey.findProgramAddressSync([Buffer.from('control'), ix.keys[4].pubkey.toBuffer()], program)
+  assert(ix.keys[5].pubkey.equals(control) && ix.keys[5].isWritable)
+  assert(ix.keys[8].pubkey.equals(plan.member))
   assert.equal(ix.data.readBigUInt64LE(28), 10_000_000n)
   assert.equal(ix.data.readBigUInt64LE(36), 1_000_000n)
   assert.equal(ix.keys.filter(k => k.isSigner).length, 1)
@@ -96,16 +100,16 @@ test('obsolete GlobalConfig and Member allocations are rejected', async () => {
   await assert.rejects(poolSetupTransaction(f.connection, program, f.user, f.wallet, defaultPoolSetup), /Invalid global/)
   const account = { owner: program, data: Buffer.concat([memberBytes()], 333) }
   const connection = { getMultipleAccountsInfo: async () => [account] } as unknown as Connection
-  await assert.rejects(walletMemberships(connection, program, [poolAddress], new PublicKey(creator)), /unsupported Member/)
+  await assert.rejects(walletMemberships(connection, program, [{ address: poolAddress, currentCycle: 9n }], new PublicKey(creator)), /unsupported Member/)
 })
 test('wallet membership comes from Member state and rejects wrong ownership and bindings', async () => {
   const account = { owner: program, data: memberBytes() }, wallet = new PublicKey(creator)
   const connection = { getMultipleAccountsInfo: async () => [account] } as unknown as Connection
-  assert.equal((await walletMemberships(connection, program, [poolAddress], wallet)).get(poolAddress)?.role, 'Admin')
+  assert.equal((await walletMemberships(connection, program, [{ address: poolAddress, currentCycle: 9n }], wallet)).get(poolAddress)?.role, 'Admin')
   account.data[40] ^= 1
-  await assert.rejects(() => walletMemberships(connection, program, [poolAddress], wallet), /does not match/)
+  await assert.rejects(() => walletMemberships(connection, program, [{ address: poolAddress, currentCycle: 9n }], wallet), /does not match/)
   account.owner = USER_ACCOUNT_PROGRAM
-  await assert.rejects(() => walletMemberships(connection, program, [poolAddress], wallet), /invalid owner/)
+  await assert.rejects(() => walletMemberships(connection, program, [{ address: poolAddress, currentCycle: 9n }], wallet), /invalid owner/)
 })
 test('pool receipts round trip exact payments and reject corrupt or substituted records', async () => {
   const f = fixture(), { transaction: _, ...receipt } = await poolSetupTransaction(f.connection, program, f.user, f.wallet, defaultPoolSetup)
@@ -151,7 +155,7 @@ test('reloaded receipts recover after deposits, governance changes, pause and ex
   pool.writeUInt32LE(6000, 136)
   pool.writeBigInt64LE(60n * 86400n, 164)
   const livePool = decodePoolAccountData(receipt.pool.toBase58(), pool)
-  const liveMember = decodeVotingMember(receipt.member.toBase58(), member)
+  const liveMember = decodeVotingMember(receipt.member.toBase58(), member, 9n)
   assert.equal(livePool.voteThreshold, 6000)
   assert.equal(livePool.memberObligationAmountAtomic, 15_000_000n)
   assert.equal(livePool.cycleDurationSeconds, 60n * 86400n)

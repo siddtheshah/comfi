@@ -61,20 +61,20 @@ export async function linkedUserAccounts(connection: Connection, wallet: PublicK
   }
   return [...new Set(users)].sort()
 }
-export async function walletMemberships(connection: Connection, program: PublicKey, pools: string[], wallet: PublicKey): Promise<Map<string, VotingMember>> {
+export async function walletMemberships(connection: Connection, program: PublicKey, pools: { address: string; currentCycle: bigint }[], wallet: PublicKey): Promise<Map<string, VotingMember>> {
   const result = new Map<string, VotingMember>()
   // getMultipleAccountsInfo accepts at most 100 addresses.
   for (let offset = 0; offset < pools.length; offset += 100) {
     const batch = pools.slice(offset, offset + 100)
-    const addresses = batch.map(pool => PublicKey.findProgramAddressSync([seed('member'), new PublicKey(pool).toBuffer(), wallet.toBuffer()], program)[0])
+    const addresses = batch.map(({ address: pool }) => PublicKey.findProgramAddressSync([seed('member'), new PublicKey(pool).toBuffer(), wallet.toBuffer()], program)[0])
     const accounts = await connection.getMultipleAccountsInfo(addresses, 'confirmed')
     if (accounts.length !== batch.length) throw new Error('Incomplete Member account response.')
     accounts.forEach((account, i) => {
       if (!account) return
       if (!account.owner.equals(program)) throw new Error('Member account has an invalid owner.')
-      const member = decodeVotingMember(addresses[i].toBase58(), account.data)
-      if (member.pool !== batch[i] || member.wallet !== wallet.toBase58()) throw new Error('Member account does not match the selected wallet and pool.')
-      result.set(batch[i], member)
+      const member = decodeVotingMember(addresses[i].toBase58(), account.data, batch[i].currentCycle)
+      if (member.pool !== batch[i].address || member.wallet !== wallet.toBase58()) throw new Error('Member account does not match the selected wallet and pool.')
+      result.set(batch[i].address, member)
     })
   }
   return result
@@ -95,9 +95,10 @@ async function poolCreationInstruction(
   const vault = tokenAddress(pool, mint)
   const data = Buffer.concat([await tag('global:create_pool'), integer(BigInt(params.memberCap), 4), integer(minimum), integer(obligation), integer(deposit), integer(enrollmentFee),
     integer(BigInt(params.voteThreshold), 4), integer(604800n), integer(86400n), integer(BigInt(params.cycleDays) * 86400n),
-    Buffer.alloc(64), Buffer.from([0]), integer(1n), integer(1n), integer(2n), Buffer.from([0, 0, 0])])
-  const keys = [wallet, global, source, treasury, pool, vault, mint, member, TOKEN_PROGRAM, ASSOCIATED_TOKEN_PROGRAM, SystemProgram.programId, SYSVAR_RENT_PUBKEY]
-    .map((pubkey, i) => ({ pubkey, isSigner: i === 0, isWritable: [0, 1, 2, 3, 4, 5, 7].includes(i) }))
+    Buffer.alloc(64), Buffer.from([0]), integer(1n), integer(1n), integer(2n), Buffer.from([0, 0, 0]), Buffer.from([0])]) // None uses the program’s default closure timing
+  const [control] = PublicKey.findProgramAddressSync([seed('control'), pool.toBuffer()], program)
+  const keys = [wallet, global, source, treasury, pool, control, vault, mint, member, TOKEN_PROGRAM, ASSOCIATED_TOKEN_PROGRAM, SystemProgram.programId, SYSVAR_RENT_PUBKEY]
+    .map((pubkey, i) => ({ pubkey, isSigner: i === 0, isWritable: [0, 1, 2, 3, 4, 5, 6, 8].includes(i) }))
   return new TransactionInstruction({ programId: program, keys, data })
 }
 
@@ -164,7 +165,7 @@ export async function checkPoolSetup(connection: Connection, program: PublicKey,
 
     const { payerKey, instructions } = TransactionMessage.decompile(transaction.transaction.message)
     const [creation] = instructions
-    if (!payerKey.equals(receipt.wallet) || instructions.length !== 1 || !creation.programId.equals(program) || creation.keys.length !== 12) {
+    if (!payerKey.equals(receipt.wallet) || instructions.length !== 1 || !creation.programId.equals(program) || creation.keys.length !== 13) {
       throw new Error('Confirmed transaction does not match the approved pool creation.')
     }
     // Old receipts omitted the treasury. The program enforced the treasury

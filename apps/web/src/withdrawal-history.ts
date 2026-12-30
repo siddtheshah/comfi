@@ -4,7 +4,7 @@ import type { Withdrawal } from './governance.ts'
 
 const memberRequest = [251, 85, 121, 205, 56, 201, 12, 177]
 const providerRequest = [174, 161, 24, 123, 208, 173, 115, 72]
-const rollCycle = [107, 59, 173, 148, 127, 49, 182, 106]
+const settleWithdrawal = [107, 168, 201, 20, 9, 243, 200, 142]
 
 type Cost = { signature: string; payer: string; fee: number; rent?: number }
 
@@ -43,8 +43,8 @@ export async function withdrawalHistory(
         if (matches(memberRequest, 1, 3) || matches(providerRequest, 2, 6)) {
           history.request = { ...cost, rent: meta.postBalances[accountIndex] - meta.preBalances[accountIndex] }
         }
-        if (request.status === 'Spent' && request.requiresProposal && matches(rollCycle, 0, 7)
-          && ix.accounts[4]?.toBase58() === vault && ix.accounts[9]?.toBase58() === request.recipient
+        if (request.status === 'Spent' && request.requiresProposal && matches(settleWithdrawal, 0, 5)
+          && ix.accounts[7]?.toBase58() === vault && ix.accounts[8]?.toBase58() === request.recipient
           && inner.some(t => 'parsed' in t && t.program === 'spl-token' && t.parsed.type === 'transfer'
             && t.parsed.info.source === vault && t.parsed.info.destination === request.recipient
             && t.parsed.info.amount === request.amount.toString())) history.rollover = cost

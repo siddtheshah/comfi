@@ -56,7 +56,7 @@ async function verifyRefundOrder(order, signers, budget = 0) {
     memberCap: 3, minimumDeposit: units(1), memberObligationAmount: units(obligation), initialDeposit: units(obligation),
     enrollmentFee: units(1), voteThreshold: 5001, votingPeriodSeconds: new BN(60), timelockSeconds: new BN(0),
     cycleDurationSeconds: new BN(60),
-    creatorAliasHash: zeros, creatorEncryptionPublicKey: zeros, testingEnabled: true,
+    creatorAliasHash: zeros, creatorEncryptionPublicKey: zeros, closureTiming: null, testingEnabled: true,
     spenderLimitDeadlineCycles: new BN(1), withdrawalDeadlineCycles: new BN(1), configModificationDeadlineCycles: new BN(1),
     spenderLimitExecutionMode: { thresholdMet: {} }, withdrawalExecutionMode: { onDeadline: {} },
     configModificationExecutionMode: { onDeadline: {} },

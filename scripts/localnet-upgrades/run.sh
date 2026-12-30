@@ -53,8 +53,8 @@ for phase in baseline instruction field; do
     build_options+=(--no-idl)
   fi
   echo "Building upgrade fixture: $phase"
-  anchor build --program-name comfi "${build_options[@]}"
-  anchor build --program-name user_account "${build_options[@]}" -- --features testing
+  anchor build --program-name comfi ${build_options[@]+"${build_options[@]}"}
+  anchor build --program-name user_account ${build_options[@]+"${build_options[@]}"} -- --features testing
   mkdir "$test_dir/$phase"
   cp target/deploy/{comfi,user_account}.so "$test_dir/$phase/"
 done
@@ -74,5 +74,5 @@ for attempt in $(seq 1 60); do
 done
 
 solana-keygen new --no-bip39-passphrase --silent --outfile "$test_dir/payer.json"
-solana --url "$RPC_URL" airdrop 30 "$(solana-keygen pubkey "$test_dir/payer.json")"
+solana --url "$RPC_URL" airdrop 50 "$(solana-keygen pubkey "$test_dir/payer.json")"
 node "$WORKSPACE_DIR/scripts/localnet-upgrades/test-upgrades.mjs" "$RPC_URL" "$test_dir"

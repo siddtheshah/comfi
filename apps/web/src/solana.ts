@@ -113,6 +113,9 @@ export type PoolMetrics = {
   scanningWithdrawals: boolean
   withdrawalReserve: bigint
   pendingApprovals: bigint
+  electorate: { version: bigint; funded: number; contributors: number }
+  ballot: { sequence: bigint; rosterVersion: bigint; winningDeadline: bigint; noticeSeconds: bigint }
+  closureTiming: { duration: bigint; notice: bigint }
 }
 
 export type ExecutionMode = 'on_deadline' | 'threshold_met'
@@ -139,6 +142,7 @@ function decodeMetrics(bytes: Uint8Array): PoolMetrics {
   const u8 = () => view.getUint8(take(1))
   const u32 = () => view.getUint32(take(4), true)
   const u64 = () => view.getBigUint64(take(8), true)
+  const i64 = () => view.getBigInt64(take(8), true)
   const u128 = () => { const low = u64(); return low + (u64() << 64n) }
   const tag = () => { const value = u8(); if (value > 1) throw new Error('Invalid pool boolean or option tag'); return value }
   const bool = () => tag() === 1
@@ -161,12 +165,15 @@ function decodeMetrics(bytes: Uint8Array): PoolMetrics {
     pendingProposalExecutionDelayCycles: option(u64),
     rebateRate: u64(), rebateCap: u64(), pendingRebateRate: u64(), pendingRebateCap: u64(), scanningWithdrawals: bool(),
     withdrawalReserve: u64(), pendingApprovals: u64(),
+    electorate: { version: u64(), funded: u32(), contributors: u32() },
+    ballot: { sequence: u64(), rosterVersion: u64(), winningDeadline: i64(), noticeSeconds: i64() },
+    closureTiming: { duration: i64(), notice: i64() },
   }
 }
 
 export function decodePoolAccountData(address: string, dataBytes: Uint8Array): Omit<OnChainPool, 'balanceUsdc' | 'vaultBalanceAtomic'> {
-  if (dataBytes.length !== 665) {
-    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 665 bytes)`)
+  if (dataBytes.length !== 825) {
+    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 825 bytes)`)
   }
 
   new PublicKey(address)

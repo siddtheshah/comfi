@@ -69,7 +69,7 @@ export function App() {
     const applyMemberships = async (items: PoolItem[]) => {
       for (const item of items) item.role = 'No pool membership'
       if (!wallet.publicKey || items.length === 0) return
-      const members = await walletMemberships(new Connection(wallet.endpoint, 'confirmed'), new PublicKey(wallet.programId), items.map(item => item.chain.address), new PublicKey(wallet.publicKey))
+      const members = await walletMemberships(new Connection(wallet.endpoint, 'confirmed'), new PublicKey(wallet.programId), items.map(item => item.chain), new PublicKey(wallet.publicKey))
       for (const item of items) {
         const member = members.get(item.chain.address)
         item.role = member ? `${member.role} · ${member.status}` : 'No pool membership'

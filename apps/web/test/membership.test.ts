@@ -23,7 +23,7 @@ function snapshot({ open = true, member = true, locked = false, closing = false,
   return {
     pool: { ...pool, balanceUsdc: '$100.00', vaultBalanceAtomic: 100_000_000n },
     now: pool.cycleStartedAt,
-    members: member ? [decodeVotingMember(memberAddress, memberBytes())] : [],
+    members: member ? [decodeVotingMember(memberAddress, memberBytes(), 9n)] : [],
     withdrawals: [],
     receipts: [],
     proposals: [],
@@ -184,7 +184,7 @@ test('deposit history paginates confirmed pool transactions, finds direct and in
   const deposit = instruction('deposit', [wallet, global, poolKey, member, ata, vault], 1n, 20)
   const join = instruction('join_pool', [wallet, global, poolKey, ata, vault, member], 10_000_000n, 80)
   const sponsored = instruction('sponsored_join_pool', [wallet, global, poolKey, ata, vault, member], 2_000_000n, 80)
-  const founder = instruction('create_pool', [wallet, global, ata, alternate, poolKey, vault, mint, member], 11_000_000n, 164, 28)
+  const founder = instruction('create_pool', [wallet, global, ata, alternate, poolKey, global, vault, mint, member], 11_000_000n, 165, 28)
   const wrongPool = instruction('deposit', [wallet, global, mint, member, ata, vault], 12n)
   const wrongProgram = { ...deposit, programId: SystemProgram.programId }
   const rows = Array.from({ length: 20 }, (_, i) => ({

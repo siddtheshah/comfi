@@ -236,9 +236,9 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
     await expect(shortfallDialog).toContainText(wallet)
     await expect(shortfallDialog).toContainText('0.00 SOL')
     await expect(shortfallDialog).toContainText('0.000005 SOL')
-    await expect(shortfallDialog).toContainText('0.0030972 SOL')
+    await expect(shortfallDialog).toContainText('0.0054984 SOL')
     await expect(shortfallDialog).toContainText('0.00089088 SOL')
-    await expect(shortfallDialog).toContainText('0.00399308 SOL')
+    await expect(shortfallDialog).toContainText('0.00639428 SOL')
     await expect(shortfallDialog).toContainText('10.00 USDC')
     await expect(shortfallDialog.getByRole('button', { name: /Get quote|Approve swap|Approve action/ })).toHaveCount(0)
     await page.setViewportSize({ width: 390, height: 844 })
@@ -256,12 +256,12 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
     sol = 1_000_000
     await page.getByRole('button', { name: 'Join Pool', exact: true }).click()
     await expect(shortfallDialog).toContainText('0.001 SOL')
-    await expect(shortfallDialog).toContainText('0.00299308 SOL')
+    await expect(shortfallDialog).toContainText('0.00539428 SOL')
     await expect(shortfallDialog).toContainText('10.00 USDC')
 
     sol = 2_000_000
     await shortfallDialog.getByRole('button', { name: 'Recheck balance' }).click()
-    await expect(shortfallDialog).toContainText('Balance rechecked: still short by 0.00199308 SOL.')
+    await expect(shortfallDialog).toContainText('Balance rechecked: still short by 0.00439428 SOL.')
     await expect(shortfallDialog).toContainText('0.002 SOL')
     await expect(shortfallDialog.getByRole('button', { name: 'Approve action' })).toHaveCount(0)
     expect(prompts).toBe(0)
@@ -432,7 +432,7 @@ test('wallet change during SOL shortfall review closes the modal without signing
 
   const dialog = page.getByRole('dialog', { name: 'Add SOL to continue' })
   await expect(dialog).toContainText(walletA.publicKey.toBase58())
-  await expect(dialog).toContainText('0.00399308 SOL')
+  await expect(dialog).toContainText('0.00639428 SOL')
 
   await page.evaluate(next => (window as unknown as { switchPhantomWallet: (addr: string) => void }).switchPhantomWallet(next), walletB.publicKey.toBase58())
   await expect(page.getByRole('dialog')).toHaveCount(0)

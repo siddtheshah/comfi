@@ -292,7 +292,7 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
     data.u32(1); data.u32(0)
     data.u64(10n); data.u64(10n); data.u64(9n); data.u64(1_800_000_000n); data.u64(1_789_999_999n)
     data.byte(proposalState!); data.byte(255); data.byte(1); data.u32(5001)
-    return { pubkey: proposalKey, account: account(data.result()) }
+    return { pubkey: proposalKey, account: account(Buffer.concat([data.result()], 314)) }
   }
 
   await page.addInitScript(({ address, secret }) => {
@@ -484,7 +484,7 @@ test('provider deploys and publishes an AutomationDeployer and pool tab proposes
     data.u32(0); data.u32(0)
     for (const value of [9n, 9n, 0n, 1_800_000_000n, 0n]) data.u64(value)
     data.byte(1); data.byte(255); data.byte(0); data.u32(5001); data.byte(0)
-    return { pubkey: proposalKey, account: account(data.result()) }
+    return { pubkey: proposalKey, account: account(Buffer.concat([data.result()], 314)) }
   }
   await page.addInitScript(({ address, secret }) => {
     Object.assign(window, {
@@ -603,7 +603,7 @@ test('provider deploys and publishes an AutomationDeployer and pool tab proposes
         instWriter.zeros(32)
         instWriter.u32(6667); instWriter.u64(60n); instWriter.u64(1n); instWriter.byte(0); instWriter.byte(2); instWriter.byte(0); instWriter.byte(0); instWriter.byte(0); instWriter.key(signer.publicKey.toBase58())
         instWriter.zeros(32); instWriter.byte(253)
-        installations.set(instKey.toBase58(), account(instWriter.result()))
+        installations.set(instKey.toBase58(), account(Buffer.concat([instWriter.result()], 413)))
 
         const specPda = stageIx.keys[2].pubkey
         specs.set(specPda.toBase58(), account(Buffer.concat([

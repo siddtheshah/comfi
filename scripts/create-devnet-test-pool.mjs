@@ -81,7 +81,7 @@ const signature = await program.methods.createPool({
   cycleDurationSeconds: new BN(2592000),
   creatorAliasHash: Array(32).fill(0),
   creatorEncryptionPublicKey: Array(32).fill(0),
-  testingEnabled: false,
+  closureTiming: null, testingEnabled: false,
   spenderLimitDeadlineCycles: new BN(1),
   withdrawalDeadlineCycles: new BN(1),
   configModificationDeadlineCycles: new BN(2),

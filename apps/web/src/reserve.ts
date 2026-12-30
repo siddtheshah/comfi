@@ -6,14 +6,14 @@ import { sha256 } from './user-account.ts'
 // SPACE constants. Simulation alone cannot price creation for an unfunded payer.
 const allocations: Record<string, [number, number][]> = {
   create_user: [[2, 102], [3, 74], [4, 107]],
-  create_pool: [[4, 665], [5, 165], [7, 317]],
-  join_pool: [[5, 317]], deposit: [],
-  execute_admit_member: [[5, 317]],
-  create_proposal: [[3, 234]], vote: [[4, 74]],
+  create_pool: [[4, 825], [5, 512], [6, 165], [8, 662]],
+  join_pool: [[5, 662]], deposit: [],
+  execute_admit_member: [[5, 662]],
+  create_proposal: [[3, 314]], vote: [[4, 74]],
   execute_spender_limit: [[4, 97]], execute_automation_spender_limit: [[6, 97]],
-  create_deployer: [[1, 495]], deploy_automation: [[3, 692]],
-  publish_automation_deployer: [[5, 464]], prepare_automation_installation: [[7, 493]],
-  stage_automation_spec: [[2, 1577]],
+  create_deployer: [[1, 487]], deploy_automation: [[3, 716]],
+  publish_automation_deployer: [[5, 464]], prepare_automation_installation: [[7, 413]],
+  stage_automation_spec: [[2, 1399]],
 }
 const tags = Promise.all(Object.keys(allocations).map(async name => ({
   name, tag: Buffer.from((await sha256(Buffer.from('global:' + name))).slice(0, 8)),
