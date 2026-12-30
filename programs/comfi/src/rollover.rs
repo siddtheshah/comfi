@@ -22,6 +22,7 @@ pub enum RolloverPhase {
     Closure,
     Completion,
     Terminal,
+    Effects,
 }
 
 #[account]
@@ -86,6 +87,7 @@ pub struct RolloverProgress {
     pub paid_requests: u64,
     pub paid_amount: u64,
     pub committed_automations: u64,
+    pub execution_transition: u64,
 }
 
 impl RolloverProgress {
@@ -349,6 +351,7 @@ pub(crate) fn index_batch(ctx: Context<IndexRolloverProposals>, page: u64) -> Re
                 | ProposalState::FundingFailed
                 | ProposalState::PaymentFailed
                 | ProposalState::Superseded
+                | ProposalState::Failed
         ) {
             require!(
                 inventory.ids.len() < capacity as usize,
@@ -398,7 +401,9 @@ pub struct ScanRolloverWithdrawals<'info> {
     pub control: Box<Account<'info, crate::Control>>,
     #[account(mut, has_one = pool, seeds = [b"rollover-inventory", pool.key().as_ref(), &page.to_le_bytes()], bump)]
     pub inventory: Box<Account<'info, RolloverInventory>>,
+    #[account(mut)]
     pub cranker: Signer<'info>,
+    pub system_program: Program<'info, System>,
 }
 
 impl RolloverProgress {
@@ -553,8 +558,8 @@ impl RolloverProgress {
     }
 }
 
-pub(crate) fn scan_batch(
-    ctx: Context<ScanRolloverWithdrawals>,
+pub(crate) fn scan_batch<'info>(
+    ctx: Context<'info,ScanRolloverWithdrawals<'info>>,
     page: u64,
     cursor: u64,
     expected: crate::Checkpoint,
@@ -586,6 +591,7 @@ pub(crate) fn scan_batch(
         pool.pending_approvals = 0;
     }
     pool.scanning_withdrawals = true;
+    progress.execution_transition = ctx.accounts.control.transition;
     let mut accounts = ctx.remaining_accounts.iter();
     let target = progress.retained_count / RolloverInventory::CAPACITY;
     // The write cursor never overtakes the read cursor. Only an earlier
@@ -641,6 +647,11 @@ pub(crate) fn scan_batch(
         } else {
             progress.scan_vote(info, expected, &mut accounts)?
         };
+        if phase == RolloverPhase::Proposals && crate::execution::scan(
+            progress, &ctx.accounts.control, &mut proposal, &ctx.accounts.cranker, &mut accounts,
+        )? {
+            proposal.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
+        }
         if let ProposalAction::ApproveWithdrawal { request } = proposal.action {
             if open || proposal.state == ProposalState::Executable {
                 let account = accounts
@@ -665,6 +676,7 @@ pub(crate) fn scan_batch(
                 | ProposalState::FundingFailed
                 | ProposalState::PaymentFailed
                 | ProposalState::Superseded
+                | ProposalState::Failed
         ) {
             let output = match &mut earlier {
                 Some((_, output)) => output,
@@ -1206,7 +1218,7 @@ pub struct RecordWithdrawalFailure<'info> {
     pub progress: Box<Account<'info, RolloverProgress>>,
     #[account(mut, has_one = pool, seeds = [crate::Control::SEED, pool.key().as_ref()], bump = control.bump)]
     pub control: Box<Account<'info, crate::Control>>,
-    #[account(has_one = pool, seeds = [Proposal::SEED, pool.key().as_ref(), &approval.id.to_le_bytes()], bump = approval.bump)]
+    #[account(mut, has_one = pool, seeds = [Proposal::SEED, pool.key().as_ref(), &approval.id.to_le_bytes()], bump = approval.bump)]
     pub approval: Box<Account<'info, Proposal>>,
     #[account(mut, has_one = pool, seeds = [b"request", pool.key().as_ref(), &request.id.to_le_bytes()], bump = request.bump)]
     pub request: Box<Account<'info, WithdrawalRequest>>,
@@ -1216,9 +1228,7 @@ pub struct RecordWithdrawalFailure<'info> {
     #[account(init, payer = cranker, space = 8 + WithdrawalOutcome::INIT_SPACE,
         seeds = [b"withdrawal-outcome", approval.key().as_ref()], bump)]
     pub outcome: Box<Account<'info, WithdrawalOutcome>>,
-    #[account(init, payer = cranker, space = Proposal::SPACE,
-        seeds = [Proposal::SEED, pool.key().as_ref(), &pool.next_proposal_id.to_le_bytes()], bump)]
-    pub successor: Option<Box<Account<'info, Proposal>>>,
+
 }
 
 // Drain one committed failure at a time after the quorum decision. The same
@@ -1229,7 +1239,7 @@ pub(crate) fn record_failure(ctx: Context<RecordWithdrawalFailure>, expected: cr
     require!(expected.phase == RolloverPhase::Outcomes, ComfiError::InvalidRolloverProgress);
     ctx.accounts.control.enter(pool.key(), pool, progress, expected, 0, Clock::get()?.unix_timestamp)?;
     let published = crate::publication::Published::begin(pool, progress, &mut ctx.accounts.control)?;
-    let approval = &ctx.accounts.approval;
+    let approval = &mut ctx.accounts.approval;
     let request = &mut ctx.accounts.request;
     require!(
         progress.active
@@ -1237,8 +1247,7 @@ pub(crate) fn record_failure(ctx: Context<RecordWithdrawalFailure>, expected: cr
             && pool.scanning_withdrawals
             && pool.rollover_cursor.is_none()
             && progress.ending_cycle.checked_add(1) == Some(pool.current_cycle)
-            && progress.next_failure == Some(approval.id)
-            && ctx.accounts.successor.is_none() == pool.is_closing,
+            && progress.next_failure == Some(approval.id),
         ComfiError::InvalidRolloverProgress
     );
     require!(
@@ -1267,20 +1276,13 @@ pub(crate) fn record_failure(ctx: Context<RecordWithdrawalFailure>, expected: cr
             .failure
             .take()
             .ok_or(ComfiError::InvalidWithdrawalAccount)?,
-        successor: ctx.accounts.successor.as_ref().map(|p| p.key()),
+        successor: None,
     });
-    if let Some(successor) = &mut ctx.accounts.successor {
-        let bump = ctx
-            .bumps
-            .successor
-            .ok_or(ComfiError::InvalidRolloverProposal)?;
-        successor.set_inner(fresh_vote(pool, approval, bump)?);
-        request.retry_proposal = Some(successor.id);
-        request.status = WithdrawalStatus::Pending;
-        pool.next_proposal_id = pool
-            .next_proposal_id
-            .checked_add(1)
-            .ok_or(ComfiError::MathOverflow)?;
+    // Scheduling is independent of successor rent and consumes no new ID.
+    if !pool.is_closing && request.status == WithdrawalStatus::FundingFailed {
+        approval.failed(progress.ending_cycle, crate::ExecutionReason::Shortfall)?;
+        approval.state = ProposalState::FundingFailed;
+        request.retry_proposal = Some(approval.id);
     }
     // The payment link was repurposed when this request left the due list.
     progress.next_failure = request.next_payment.take();
@@ -1289,35 +1291,6 @@ pub(crate) fn record_failure(ctx: Context<RecordWithdrawalFailure>, expected: cr
     }
     published.finish(pool, progress, &mut ctx.accounts.control, None)?;
     ctx.accounts.control.checkpoint(pool, progress)
-}
-
-fn fresh_vote(pool: &Pool, approval: &Proposal, bump: u8) -> Result<Proposal> {
-    let action = approval.action;
-    let (voting_cycle, deadline_cycle, deadline) = pool.voting_window(
-        pool.current_cycle,
-        pool.get_proposal_deadline_cycles(&action),
-        pool.cycle_started_at,
-    )?;
-    Ok(Proposal {
-        pool: approval.pool,
-        id: pool.next_proposal_id,
-        proposer: approval.proposer,
-        action,
-        yes_votes: 0,
-        no_votes: 0,
-        voting_cycle,
-        deadline_cycle,
-        executable_cycle: 0,
-        deadline,
-        executable_after: 0,
-        state: ProposalState::Open,
-        bump,
-        execution_mode: pool.get_proposal_execution_mode(&action),
-        vote_threshold: pool.vote_threshold,
-        target_is_voter: false,
-        action_binding: None,
-        terms: approval.terms,
-    })
 }
 
 #[test]

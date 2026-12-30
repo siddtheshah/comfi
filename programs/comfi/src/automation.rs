@@ -406,6 +406,9 @@ pub struct AutomationInstallation {
     pub bump: u8,
     /// Also advances for governance-only edits that never call the provider.
     pub edit_revision: u64,
+    pub queue_transition: u64,
+    pub enqueued: u64,
+    pub resolved: u64,
 }
 
 impl AutomationInstallation {
@@ -448,6 +451,7 @@ impl AutomationInstallation {
         + 8
         + 32
         + AutomationGovernanceConfig::SIZE
+        + 3 * 8
         + 8
         + 32
         + 1;
@@ -920,6 +924,7 @@ pub fn prepare_installation(ctx: Context<PrepareAutomationInstallation>) -> Resu
         governance: AutomationGovernanceConfig::default_for_pool(pool),
         originating_proposal: Pubkey::default(),
         edit_revision: 0,
+        queue_transition: 0, enqueued: 0, resolved: 0,
         bump: ctx.bumps.installation,
     });
     Ok(())
@@ -1504,7 +1509,7 @@ fn stale_approval(
     {
         return Some(ComfiError::StaleAutomationProposal);
     }
-    if spec.kind == AutomationSpecKind::Invoke && (spec.expires_at <= 0 || cutoff > spec.expires_at)
+    if (spec.kind == AutomationSpecKind::Invoke && spec.expires_at <= 0) || (spec.expires_at != 0 && cutoff > spec.expires_at)
     {
         return Some(ComfiError::AutomationProposalExpired);
     }
@@ -1571,7 +1576,7 @@ fn execute_spec(
         Some(timestamp) => timestamp,
         None => Clock::get()?.unix_timestamp,
     };
-    if proposal.terms.target_version != installation.edit_revision {
+    if proposal.terms.target_version != installation.edit_revision || (kind == AutomationSpecKind::Invoke && upgrade_auth != installation.program_upgrade_authority) {
         if rollover_cutoff.is_some() {
             return Ok(false);
         }
@@ -1727,32 +1732,13 @@ fn revoke(installation: &mut AutomationInstallation, proposal: &mut Proposal) {
 /// possible even after the implementation has been upgraded or is unavailable.
 #[inline(never)]
 pub(crate) fn rollover_automation<'info>(
-    pool: &mut Account<'info, Pool>,
+    pool: &Account<'info, Pool>,
     proposal: &mut Account<'info, Proposal>,
-    _payer: &Signer<'info>,
-    _system_program: &Program<'info, System>,
-    cutoff: i64,
-    accounts: &'info [AccountInfo<'info>],
+    installation: &mut Account<'info, AutomationInstallation>,
+    now: i64,
+    rest: &'info [AccountInfo<'info>],
 ) -> Result<bool> {
-    let (first, rest) = accounts
-        .split_first()
-        .ok_or(ComfiError::InvalidAutomationInstallation)?;
-    let mut installation = Box::new(Account::<AutomationInstallation>::try_from(first)?);
-    let (key, bump) = Pubkey::find_program_address(
-        &[
-            AUTOMATION_INSTALLATION_SEED,
-            pool.key().as_ref(),
-            installation.instance.as_ref(),
-        ],
-        &crate::ID,
-    );
-    require!(
-        first.is_writable
-            && first.key() == key
-            && installation.bump == bump
-            && installation.pool == pool.key(),
-        ComfiError::InvalidAutomationInstallation
-    );
+    let key = installation.key();
     if let ProposalAction::UninstallAutomation {
         installation: expected,
     } = proposal.action
@@ -1764,7 +1750,7 @@ pub(crate) fn rollover_automation<'info>(
         {
             return Ok(false);
         }
-        revoke(&mut installation, proposal);
+        revoke(installation, proposal);
     } else {
         let [staged, program, data, authority, tail @ ..] = rest else {
             return err!(ComfiError::InvalidAutomationSpec);
@@ -1812,7 +1798,7 @@ pub(crate) fn rollover_automation<'info>(
         if !execute_spec(
             pool,
             proposal,
-            &mut installation,
+            installation,
             &staged,
             Dispatch {
                 program,
@@ -1821,12 +1807,12 @@ pub(crate) fn rollover_automation<'info>(
                 lifecycle,
                 extras,
             },
-            Some(cutoff),
+            Some(now),
         )? {
             return Ok(false);
         }
     }
-    installation.exit(&crate::ID)?;
+
     Ok(true)
 }
 
@@ -2177,6 +2163,7 @@ mod tests {
             },
             originating_proposal: Pubkey::new_unique(),
             edit_revision: 0,
+        queue_transition: 0, enqueued: 0, resolved: 0,
             bump: 0,
         };
         let approved = Some(installation.originating_proposal);
@@ -2320,4 +2307,45 @@ mod tests {
             ComfiError::InvalidAutomationSpec.into()
         );
     }
+}
+
+/// Timeout needs only the immutable ComFi spec. Materialization also proves
+/// the live executable deployment before opening a fresh vote.
+pub(crate) fn current_binding(
+    p: &Proposal,
+    installation: &AutomationInstallation,
+    accounts: &[AccountInfo],
+    now: i64,
+    deployment: Option<(&AccountInfo, &AccountInfo)>,
+) -> Result<bool> {
+    if matches!(p.action, ProposalAction::UninstallAutomation { .. }) {
+        require!(accounts.is_empty(), ComfiError::InvalidAutomationSpec);
+        return Ok(uninstall_is_current(installation, p.action_binding)
+            && installation.edit_revision == p.terms.target_version);
+    }
+    let (target, hash, kind) = approved_spec(p.action)?;
+    let [info] = accounts else { return err!(ComfiError::InvalidAutomationSpec); };
+    let key = Pubkey::find_program_address(
+        &[AUTOMATION_SPEC_SEED, p.pool.as_ref(), &hash], &crate::ID,
+    ).0;
+    let staged: AutomationProposalSpec = load_comfi_account(info, key, ComfiError::InvalidAutomationSpec)?;
+    let spec = &staged.spec;
+    require!(staged.pool == p.pool && staged.spec_hash == hash && spec.kind == kind
+        && spec.installation == target, ComfiError::InvalidAutomationSpec);
+    spec.validate(hash)?;
+    let slot = if let Some((program, data)) = deployment {
+        require_keys_eq!(program.key(), installation.implementation_program, ComfiError::InvalidAutomationProgram);
+        let loader = bpf_loader_upgradeable::id();
+        require_keys_eq!(data.key(), Pubkey::find_program_address(&[program.key.as_ref()], &loader).0,
+            ComfiError::InvalidAutomationProgram);
+        let (slot, auth) = inspect_program_deployment(program, (*program.owner == loader).then_some(data))?;
+        if kind == AutomationSpecKind::Invoke && auth != installation.program_upgrade_authority {
+            return Ok(false);
+        }
+        slot
+    } else {
+        spec.approved_deployment_slot
+    };
+    Ok(installation.edit_revision == p.terms.target_version
+        && stale_approval(installation, spec, slot, now).is_none())
 }

@@ -1268,11 +1268,11 @@ impl Member {
             && self.deposited_total >= pool.member_obligation_amount
     }
 
-    fn meets_voting_maturation(&self, pool: &Pool) -> bool {
+    pub(crate) fn meets_voting_maturation(&self, pool: &Pool) -> bool {
         pool.voting_maturation_cycles == 0 || self.is_matured_voter
     }
 
-    fn ensure_governance_eligibility(&self, pool: &Pool, action: ProposalAction) -> Result<()> {
+    pub(crate) fn ensure_governance_eligibility(&self, pool: &Pool, action: ProposalAction) -> Result<()> {
         // Closure uses the funded electorate, with contributor recovery when nobody is funded.
         let closing = action == ProposalAction::ClosePool;
         if closing && pool.funded_member_count == 0 {
@@ -1613,6 +1613,7 @@ pub enum ProposalState {
     FundingFailed,
     PaymentFailed,
     Superseded,
+    Failed,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq)]
@@ -2254,7 +2255,7 @@ fn apply_batch<'info>(ctx: &mut Context<'info, RollCycle<'info>>, atomic_advance
         require!(atomic_advance.is_none(), ComfiError::IncompleteWithdrawalScan);
         return progress.pay_next(pool, &ctx.accounts.vault, ctx.remaining_accounts);
     }
-    if progress.phase == RolloverPhase::Actions {
+    if matches!(progress.phase, RolloverPhase::Actions | RolloverPhase::Effects) {
         require!(atomic_advance.is_none(), ComfiError::IncompleteWithdrawalScan);
         return progress.action(pool, &ctx.accounts.cranker, &ctx.accounts.system_program, ctx.remaining_accounts);
     }

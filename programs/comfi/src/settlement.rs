@@ -68,52 +68,56 @@ impl RolloverProgress {
         );
         let terminal = self.phase == RolloverPhase::Terminal;
         let withdrawal = matches!(proposal.action, ProposalAction::ApproveWithdrawal { .. });
-        if terminal && withdrawal && proposal.state == ProposalState::Executable {
-            self.retire_approval(pool, &mut proposal, extras)?;
-        } else if !terminal && !withdrawal && self.due(&proposal) {
-            let executed = match proposal.action {
-                ProposalAction::ClosePool => {
-                    require!(extras.is_empty(), ComfiError::InvalidRolloverProposal);
-                    let first = !self.voted_close;
-                    self.voted_close = true;
-                    first
-                }
-                ProposalAction::InstallAutomation { .. }
-                | ProposalAction::ConfigureAutomation { .. }
-                | ProposalAction::InvokeAutomation { .. }
-                | ProposalAction::UninstallAutomation { .. } => {
-                    crate::automation::rollover_automation(
-                        pool,
-                        &mut proposal,
-                        payer,
-                        system,
-                        self.cutoff,
-                        extras,
-                    )?
-                }
-                _ => crate::governance::rollover_governance(
-                    pool,
-                    &mut proposal,
-                    payer,
-                    system,
-                    self.cutoff,
-                    extras,
-                )?,
-            };
-            proposal.state = if executed {
-                self.count(1)?;
-                if proposal.action.is_automation_action() {
-                    self.committed_automations = self.committed_automations
-                        .checked_add(1).ok_or(ComfiError::MathOverflow)?;
-                }
-                ProposalState::Executed
+        let provider = proposal.action.is_automation_action();
+        if self.phase == RolloverPhase::Effects {
+            if provider && proposal.terms.runtime.transition == self.execution_transition {
+                let [info] = extras else { return err!(ComfiError::InvalidExecutionReceipt); };
+                let receipt = crate::ExecutionReceipt::load(info, &proposal, self.ending_cycle)?;
+                require!(proposal.terms.runtime.disposition != crate::Disposition::Pending,
+                    ComfiError::UnresolvedEffect);
+                self.count(receipt.operations)?;
+                self.committed_automations = self.committed_automations
+                    .checked_add(receipt.operations).ok_or(ComfiError::MathOverflow)?;
+                self.ready_count = self.ready_count.checked_sub(1).ok_or(ComfiError::InvalidRolloverProgress)?;
             } else {
-                ProposalState::Superseded
-            };
-            self.ready_count = self
-                .ready_count
-                .checked_sub(1)
-                .ok_or(ComfiError::InvalidRolloverProgress)?;
+                require!(extras.is_empty(), ComfiError::InvalidRolloverProposal);
+            }
+        } else if terminal && withdrawal && proposal.state == ProposalState::Executable {
+            self.retire_approval(pool, &mut proposal, extras)?;
+        } else if !terminal && !withdrawal && !provider && self.due(&proposal) {
+            if proposal.action == ProposalAction::ClosePool {
+                require!(extras.is_empty(), ComfiError::InvalidRolloverProposal);
+                if self.voted_close {
+                    proposal.state = ProposalState::Superseded;
+                } else {
+                    self.voted_close = true;
+                    self.count(1)?;
+                    proposal.state = ProposalState::Executed;
+                }
+            } else if proposal.terms.group == crate::MergeGroup::Independent {
+                let (info, targets) = extras.split_first().ok_or(ComfiError::InvalidExecutionReceipt)?;
+                let mut receipt = crate::ExecutionReceipt::load(info, &proposal, self.ending_cycle)?;
+                require!(info.is_writable && receipt.transition == self.execution_transition
+                    && proposal.terms.runtime.disposition == crate::Disposition::Pending,
+                    ComfiError::InvalidExecutionReceipt);
+                if Clock::get()?.unix_timestamp >= receipt.expiry {
+                    require!(targets.is_empty(), ComfiError::ProposalTargetMismatch);
+                    proposal.unavailable(self.ending_cycle, crate::ExecutionReason::WindowElapsed)?;
+                } else if crate::governance::rollover_governance(pool, &mut proposal, payer, system, self.cutoff, targets)? {
+                    proposal.executed();
+                    self.count(1)?;
+                } else if proposal.terms.runtime.disposition == crate::Disposition::Pending {
+                    proposal.supersede(crate::ExecutionReason::StaleAuthority);
+                }
+                receipt.snapshot(&proposal);
+                receipt.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
+            } else if crate::governance::rollover_governance(pool, &mut proposal, payer, system, self.cutoff, extras)? {
+                proposal.state = ProposalState::Executed;
+                self.count(1)?;
+            } else {
+                proposal.state = ProposalState::Superseded;
+            }
+            self.ready_count = self.ready_count.checked_sub(1).ok_or(ComfiError::InvalidRolloverProgress)?;
         } else {
             require!(extras.is_empty(), ComfiError::InvalidRolloverProposal);
         }
@@ -127,6 +131,10 @@ impl RolloverProgress {
                     ComfiError::IncompleteWithdrawalScan
                 );
                 self.begin_outcomes(pool)?;
+            } else if self.phase == RolloverPhase::Actions && self.ready_count != 0 {
+                // All local work has passed. Reconcile independently committed
+                // provider receipts without forwarding any provider accounts.
+                self.phase = RolloverPhase::Effects;
             } else {
                 require!(self.ready_count == 0, ComfiError::IncompleteWithdrawalScan);
                 self.phase = RolloverPhase::Members;

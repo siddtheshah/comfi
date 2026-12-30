@@ -159,10 +159,11 @@ pub(crate) fn rollover_governance<'info>(
             let mut inviter = Account::<Member>::try_from(inviter_info)?;
             let next = pool.current_cycle.checked_add(1).ok_or(ComfiError::MathOverflow)?;
             Member::select(&mut inviter, next, false)?;
-            if inviter.status != MemberStatus::Active
-                || pool.member_count >= pool.member_cap
-                || !candidate.data_is_empty()
-            {
+            if inviter.status != MemberStatus::Active || !candidate.data_is_empty() {
+                return Ok(false);
+            }
+            if pool.member_count >= pool.member_cap {
+                proposal.unavailable(pool.current_cycle, crate::ExecutionReason::Unavailable)?;
                 return Ok(false);
             }
             let wallet = validate_inviter(pool, proposal, &inviter)?;
@@ -217,7 +218,7 @@ fn stage_eviction(pool: &mut Pool, target: &mut Member, key: Pubkey) -> Result<(
     Ok(())
 }
 
-fn eligible_provider(
+pub(crate) fn eligible_provider(
     installation: &AutomationInstallation,
     installation_key: Pubkey,
     spender: Pubkey,
@@ -237,8 +238,8 @@ fn eligible_provider(
         && installation.status == AutomationInstallationStatus::Active
         && program.executable
         && deployment.is_none_or(|pd| *pd.owner == loader && !pd.data_is_empty())
-        && crate::automation::inspect_program_deployment(program, deployment)?.0
-            == installation.approved_deployment_slot)
+        && crate::automation::inspect_program_deployment(program, deployment)?
+            == (installation.approved_deployment_slot, installation.program_upgrade_authority))
 }
 
 #[inline(never)]

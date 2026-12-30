@@ -8,6 +8,8 @@ pub mod rollover;
 mod control;
 pub use control::*;
 mod settlement;
+mod execution;
+pub use execution::*;
 mod publication;
 pub mod governance;
 mod terms;
@@ -108,6 +110,15 @@ pub mod comfi {
         pool::pool_handlers::set_paused(ctx, paused)
     }
 
+    /// Execute a single registered effect or settle its elapsed window.
+    pub fn attempt_automation<'info>(ctx: Context<'info, AttemptAutomation<'info>>, expected: Checkpoint) -> Result<()> {
+        execution::attempt(ctx, expected)
+    }
+
+    pub fn materialize_successor(ctx: Context<MaterializeSuccessor>) -> Result<()> {
+        execution::materialize(ctx)
+    }
+
     pub fn index_rollover_proposals(ctx: Context<IndexRolloverProposals>, page: u64) -> Result<()> {
         rollover::index_batch(ctx, page)
     }
@@ -115,12 +126,12 @@ pub mod comfi {
     /// Scan the next indexed proposal prefix before member rollover. Supply
     /// the earlier output page when compacting across pages, then writable
     /// proposals with their governed installations or withdrawal requests.
-    pub fn scan_rollover_withdrawals(ctx: Context<ScanRolloverWithdrawals>, page: u64, cursor: u64, expected: Checkpoint) -> Result<()> {
+    pub fn scan_rollover_withdrawals<'info>(ctx: Context<'info,ScanRolloverWithdrawals<'info>>, page: u64, cursor: u64, expected: Checkpoint) -> Result<()> {
         rollover::scan_batch(ctx, page, cursor, expected, RolloverPhase::Proposals)
     }
 
     /// Retire the complete due set after a verified collective shortfall.
-    pub fn fail_rollover_withdrawals(ctx: Context<ScanRolloverWithdrawals>, page: u64, cursor: u64, expected: Checkpoint) -> Result<()> {
+    pub fn fail_rollover_withdrawals<'info>(ctx: Context<'info,ScanRolloverWithdrawals<'info>>, page: u64, cursor: u64, expected: Checkpoint) -> Result<()> {
         rollover::scan_batch(ctx, page, cursor, expected, RolloverPhase::Shortfall)
     }
 
@@ -461,4 +472,10 @@ pub enum ComfiError {
     EarlierProposalRequired,
     #[msg("The target version changed or the merged configuration is invalid.")]
     StaleProposalTarget,
+    #[msg("Supply the registered receipt for this proposal and transition.")]
+    InvalidExecutionReceipt,
+    #[msg("Resolve the outstanding effect before publication.")]
+    UnresolvedEffect,
+    #[msg("No eligible successor vote is due.")]
+    SuccessorNotDue,
 }
