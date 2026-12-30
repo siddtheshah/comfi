@@ -481,6 +481,8 @@ pub struct TallyClosureClaims<'info> {
     #[account(mut, has_one = vault)]
     pub pool: Box<Account<'info, Pool>>,
     pub vault: Box<Account<'info, TokenAccount>>,
+    #[account(has_one = pool, seeds = [crate::Control::SEED, pool.key().as_ref()], bump = control.bump)]
+    pub control: Box<Account<'info, crate::Control>>,
 }
 
 #[derive(Accounts)]
@@ -1068,6 +1070,30 @@ impl Pool {
             self.closing_vault_basis = vault_balance.saturating_sub(self.withdrawal_reserve);
             self.has_snapshotted_closure = true;
         }
+    }
+
+    fn check_closure_reserves(&self, vault: u64) -> Result<()> {
+        require!(vault >= self.withdrawal_reserve
+            && self.total_conferred_capital >= self.withdrawal_reserve
+            && self.total_non_conferred_capital >= self.total_escrowed_surplus,
+            ComfiError::WithdrawalReserveProtected);
+        Ok(())
+    }
+
+    fn refund_basis(&self, claims: ClosureClaims, vault: u64, now: i64) -> Result<(u128, u64)> {
+        self.ensure_unlocked()?;
+        require!(self.is_closing, ComfiError::PoolNotClosing);
+        self.check_closure_reserves(vault)?;
+        if self.ballot.winning_deadline > 0 {
+            require!(self.ballot.notice_seconds >= 0, ComfiError::InvalidClosureTiming);
+            let end = self.ballot.winning_deadline.checked_add(self.ballot.notice_seconds)
+                .ok_or(ComfiError::MathOverflow)?;
+            require!(now >= end, ComfiError::ClosureNoticePending);
+        }
+        let ClosureClaims::Ready { positive_claims, junior_balance } = claims else {
+            return err!(ComfiError::ClosureClaimsNotTallied);
+        };
+        Ok((positive_claims, junior_balance))
     }
 
     // Ordinary surplus and unpaid eviction escrow share one senior tier.
@@ -3102,9 +3128,11 @@ pub fn migrate_closure_claims(ctx: Context<MigrateClosureClaims>, exited_claims:
 pub fn tally_closure_claims(ctx: Context<TallyClosureClaims>) -> Result<()> {
     let pool_info = ctx.accounts.pool.to_account_info();
     let pool = &mut ctx.accounts.pool;
-    pool.ensure_idle()?;
+    pool.ensure_unlocked()?;
     require!(pool.is_closing, ComfiError::PoolNotClosing);
-    require!(pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
+    let control = &ctx.accounts.control;
+    require!(control.schema == 1 && control.reserves_match(pool), ComfiError::WithdrawalReserveProtected);
+    pool.check_closure_reserves(ctx.accounts.vault.amount)?;
     tally_batch(pool, &pool_info, ctx.accounts.vault.amount, ctx.remaining_accounts)?;
     Ok(())
 }
@@ -3175,15 +3203,13 @@ pub(super) fn closure_conferred_refund(
 pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
     Member::select(&mut ctx.accounts.member, ctx.accounts.pool.current_cycle, true)?;
     let pool = &mut ctx.accounts.pool;
-    pool.ensure_idle()?;
-    require!(pool.is_closing, ComfiError::PoolNotClosing);
     let member = &mut ctx.accounts.member;
     require!(!member.closure_claimed, ComfiError::ClosureRefundAlreadyClaimed);
     require!(member.status != MemberStatus::Evicted, ComfiError::MemberNotActive);
 
-    let ClosureClaims::Ready { positive_claims, junior_balance } = ClosureClaims::load(&pool.to_account_info())? else {
-        return err!(ComfiError::ClosureClaimsNotTallied);
-    };
+    let (positive_claims, junior_balance) = pool.refund_basis(
+        ClosureClaims::load(&pool.to_account_info())?, ctx.accounts.vault.amount, Clock::get()?.unix_timestamp,
+    )?;
     let member_key = member.key();
     member.restore_legacy_creator_surplus(pool, member_key);
     member.settle_closure_benefit(pool)?;
@@ -3406,7 +3432,13 @@ pub fn execute_evict_member(ctx: Context<ExecuteEvictMember>) -> Result<()> {
 
 pub fn claim_eviction_refund(ctx: Context<ClaimEvictionRefund>) -> Result<()> {
     Member::select(&mut ctx.accounts.member, ctx.accounts.pool.current_cycle, true)?;
-    ctx.accounts.pool.ensure_idle()?;
+    if ctx.accounts.pool.is_closing {
+        ctx.accounts.pool.refund_basis(
+            ClosureClaims::load(&ctx.accounts.pool.to_account_info())?, ctx.accounts.vault.amount, Clock::get()?.unix_timestamp,
+        )?;
+    } else {
+        ctx.accounts.pool.ensure_idle()?;
+    }
     let amount = ctx.accounts.pool.settle_eviction_escrow(
         &mut ctx.accounts.member,
         ctx.accounts.vault.amount,
@@ -11026,6 +11058,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn recovery_requires_an_expired_owed_win_and_enforces_notice_after_tally() -> Result<()> {
+        use crate::{Checkpoint, Control, TransitionOwner};
+        let mut pool = create_test_pool();
+        let mut c = Control::default();
+        c.initialize(Pubkey::new_unique(), 1);
+        let start = Checkpoint { owner: c.owner, phase: c.phase, transition: 0, cycle: 0, batch: 0 };
+        assert_eq!(c.recover(&mut pool, None, start, 20000).unwrap_err(), ComfiError::InvalidClosureBallot.into());
+        pool.ballot.winning_deadline = 999;
+        assert_eq!(c.clone().recover(&mut pool, None, start, 20000).unwrap_err(), ComfiError::ClosureRecoveryNotDue.into());
+        pool.ballot.winning_deadline = 1000;
+        pool.ballot.notice_seconds = 15000;
+        pool.total_conferred_capital = 100;
+        pool.withdrawal_reserve = 30;
+        pool.total_non_conferred_capital = 50;
+        pool.total_escrowed_surplus = 20;
+        c.outstanding = 23;
+        c.rebate_reserve = 7;
+        assert_eq!(c.clone().recover(&mut pool, None, start, 15399).unwrap_err(), ComfiError::ClosureRecoveryNotDue.into());
+        c.recover(&mut pool, None, start, 15400)?;
+        assert!(pool.is_closing && c.owner == TransitionOwner::Closure && c.reserves_match(&pool));
+        assert_eq!(c.recover(&mut pool, None, start, 15400).unwrap_err(), ComfiError::InvalidRolloverProgress.into());
+        let pending = ClosureClaims::Pending { exited_claims: 0 };
+        assert_eq!(pool.refund_basis(pending, 150, 16000).unwrap_err(), ComfiError::ClosureClaimsNotTallied.into());
+        let ready = || ClosureClaims::Ready { positive_claims: 100, junior_balance: 70 };
+        assert_eq!(pool.refund_basis(ready(), 29, 16000).unwrap_err(), ComfiError::WithdrawalReserveProtected.into());
+        assert_eq!(pool.refund_basis(ready(), 150, 15999).unwrap_err(), ComfiError::ClosureNoticePending.into());
+        assert_eq!(pool.refund_basis(ready(), 150, 16000)?, (100, 70));
+        pool.snapshot_closure_vault(150);
+        assert_eq!(pool.closing_vault_basis, 120);
+        assert_eq!(pool.closure_senior_refund(20, 150), 20);
+        assert_eq!(pool_handlers::closure_conferred_refund(&pool, 100, 100, 70, 150, 30), 70);
+        Ok(())
+    }
+
+    #[test]
     fn winning_deadline_selects_one_boundary_before_acquisition() -> Result<()> {
         use crate::{Checkpoint, Control, TransitionOwner};
         let key = Pubkey::new_unique();
@@ -11205,6 +11272,22 @@ pub(crate) mod tests {
         // Recovery discards the working image. The committed pool above
         // still has the original benefit basis and owes no planned rebate.
         assert_eq!((pool.withdrawal_reserve, c.rebate_reserve), (0, 0));
+        // Expiry wins the race against publication, even if the previous
+        // batch had already staged member images, exit weights and a rebate.
+        let (mut recovered, mut progress, mut control) = ((*pool).clone(), p.clone(), c.clone());
+        assert_eq!(control.recover(&mut recovered, None, last, 17400).unwrap_err(),
+            ComfiError::InvalidRolloverProgress.into());
+        control.recover(&mut recovered, Some(&mut progress), last, 17400)?;
+        assert!(recovered.is_closing && !progress.active && progress.staged_pool.is_empty());
+        assert_eq!((progress.reserved_rebate, control.rebate_reserve, control.staged_version), (0, 0, 0));
+        assert_eq!((recovered.current_cycle, recovered.cumulative_benefit_per_member), (0, benefit));
+        assert_eq!((recovered.closing_conferred_pool_capital, recovered.closing_non_conferred_basis), (90, 50));
+        assert_eq!(control.enter(key, &mut recovered, &mut progress, last, 140, 17400).unwrap_err(),
+            ComfiError::InvalidRolloverProgress.into());
+        let copy = make_info(key, info.try_borrow_data()?.to_vec());
+        assert_eq!(pool_handlers::tally_batch(&mut recovered, copy, 140, std::slice::from_ref(a))?, Some(second));
+        assert_eq!(pool_handlers::tally_batch(&mut recovered, copy, 140, std::slice::from_ref(b))?, None);
+        assert_eq!(recovered.refund_basis(ClosureClaims::load(copy)?, 140, 17400)?, (0, 90));
         let cranker = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
         let finish = |p: &mut RolloverProgress, pool: &mut Pool, c: &mut Control| -> Result<()> {
@@ -11245,6 +11328,8 @@ pub(crate) mod tests {
         finish(&mut p, &mut pool, &mut c)?;
         view.finish(&mut pool, &mut p, &mut c, Some(&mut snapshot))?;
         c.checkpoint(&pool, &p)?;
+        assert_eq!(c.recover(&mut pool, Some(&mut p), last, 17400).unwrap_err(),
+            ComfiError::InvalidRolloverProgress.into());
         assert!(p.staged_pool.is_empty());
         if win_step <= 4 {
             assert!(pool.is_closing && c.owner == TransitionOwner::Closure);

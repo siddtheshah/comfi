@@ -92,6 +92,10 @@ pub mod comfi {
         ballot::finalize(ctx)
     }
 
+    pub fn recover_closure<'info>(ctx: Context<'info, RecoverClosure<'info>>, expected: Checkpoint) -> Result<()> {
+        control::recover(ctx, expected)
+    }
+
     pub fn join_pool(ctx: Context<JoinPool>, args: JoinPoolArgs) -> Result<()> {
         pool::pool_handlers::join_pool(ctx, args)
     }
@@ -521,4 +525,8 @@ pub enum ComfiError {
     RolloverRecoveryDue,
     #[msg("Finalize a legacy closure with execute_close_pool and its control account.")]
     LegacyClosureRequired,
+    #[msg("The owed rollover has not reached its recovery deadline.")]
+    ClosureRecoveryNotDue,
+    #[msg("Wait until the pinned closure notice has elapsed.")]
+    ClosureNoticePending,
 }

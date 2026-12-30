@@ -215,3 +215,33 @@ convert remaining cycles using the frozen duration and retain the later
 notice end, crediting elapsed time. Before enabling ordinary writes, 11.12
 must normalize existing approvals into one canonical request and preserve
 the source evidence. New pools cannot submit ClosePool proposals.
+
+### Recovery and reconciliation (11.11)
+
+Call `recover_closure(expected)` with pool, control, the writable canonical
+rollover PDA (even when unallocated) and any signing cranker. Match the same
+checkpoint as a rollover batch, including the payment-sensitive batch number.
+The winning mirror pins R before anyone finalizes. At R, taking ownership
+invalidates further batches. Keeping the transition number preserves the
+identity of committed liabilities. The sealed cycle selects all published
+member images and the committed pool extensions, excluding unpublished exit
+weights, configuration, surplus deductions and planned rebate charges.
+
+Closure supersedes outstanding spending authority across the pool in one
+write. Treat any unresolved, unaccepted approval as `PoolClosed` and any
+pending successor as inert when displaying closed pools. Raw proposal and
+request records remain historical evidence. An Outstanding request alone
+does not prove acceptance. Use its indexed liability and accepted budget
+range, including during BudgetResults before proposal resolution. Unaccepted
+ranges never enter the reserve. Only accepted unpaid entries can settle.
+
+Each budget acceptance and settlement updates the aggregate journal under
+the pool lock. Tally takes the control PDA after the vault to check that
+outstanding withdrawals plus earned unpaid rebates equal the single pool
+reserve. This aggregate replaces rescanning individual liabilities. A payment
+reduces cash, gross conferred capital and reserve together. Thus the net
+snapshot remains valid across batches. Subtract unpaid eviction escrow only
+as part of senior principal. Tally committed positive claims from the linked
+roster and saved exit weights. Both member and eviction refunds require the
+completed tally and elapsed notice, while accepted payments remain available
+throughout. A damaged reserve can delay distribution without blocking sealing.

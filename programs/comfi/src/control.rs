@@ -313,3 +313,95 @@ impl Control {
         Ok(())
     }
 }
+
+#[derive(Accounts)]
+pub struct RecoverClosure<'info> {
+    #[account(mut, seeds = [b"pool".as_ref(), &pool.id.to_le_bytes()], bump = pool.bump)]
+    pub pool: Box<Account<'info, Pool>>,
+    #[account(mut, has_one = pool, seeds = [Control::SEED, pool.key().as_ref()], bump = control.bump)]
+    pub control: Box<Account<'info, Control>>,
+    /// CHECK: May be unallocated before acquisition. Account::try_from
+    /// verifies ownership and discriminator for allocated progress.
+    #[account(mut, seeds = [RolloverProgress::SEED, pool.key().as_ref()], bump)]
+    pub progress: UncheckedAccount<'info>,
+    pub cranker: Signer<'info>,
+}
+
+pub(crate) fn recover<'info>(ctx: Context<'info, RecoverClosure<'info>>, expected: Checkpoint) -> Result<()> {
+    let a = ctx.accounts;
+    let mut progress = if a.progress.data_is_empty() {
+        None
+    } else {
+        Some(Account::<RolloverProgress>::try_from(&a.progress)?)
+    };
+    a.control.recover(
+        &mut a.pool,
+        progress.as_deref_mut(),
+        expected,
+        Clock::get()?.unix_timestamp,
+    )?;
+    if let Some(p) = progress {
+        p.exit(&crate::ID)?;
+    }
+    Ok(())
+}
+
+impl Control {
+    pub(crate) fn recover(
+        &mut self,
+        pool: &mut Pool,
+        progress: Option<&mut RolloverProgress>,
+        expected: Checkpoint,
+        now: i64,
+    ) -> Result<()> {
+        require!(
+            !pool.is_closing
+                && self.owner != TransitionOwner::Closure
+                && self.owner == expected.owner
+                && self.transition == expected.transition
+                && self.phase == expected.phase
+                && self.batch == expected.batch
+                && pool.current_cycle == expected.cycle,
+            ComfiError::InvalidRolloverProgress
+        );
+        let active = self.owner == TransitionOwner::Rollover;
+        require!(
+            pool.scanning_withdrawals == active
+                && pool.rollover_cursor.is_none()
+                && (!active || self.ending_cycle == pool.current_cycle)
+                && progress.as_ref().map_or(!active, |p| {
+                    p.pool == self.pool
+                        && p.active == active
+                        && p.phase == self.phase
+                        && (!active || p.ending_cycle == self.ending_cycle)
+                }),
+            ComfiError::InvalidRolloverProgress
+        );
+        // Derive R from the winning mirror even before finalization.
+        self.queue(pool, now)?;
+        require!(
+            self.queued_boundary != 0 && now >= self.recovery_at,
+            ComfiError::ClosureRecoveryNotDue
+        );
+
+        // Closing invalidates the attempt, but the transition number still
+        // identifies accepted liabilities. Keeping N selects committed members.
+        if let Some(p) = progress {
+            p.active = false;
+            p.phase = RolloverPhase::Closure;
+            p.staged_pool.clear();
+            p.reserved_rebate = 0;
+            p.planned_operations = None;
+            p.pending_operations = 0;
+            p.plan_next = None;
+        }
+        self.owner = TransitionOwner::Closure;
+        self.phase = RolloverPhase::Closure;
+        self.staged_version = 0;
+        self.staged_config_version = 0;
+        self.operations = 0;
+        pool.scanning_withdrawals = false;
+        pool.enter_closure();
+        Ok(())
+    }
+}

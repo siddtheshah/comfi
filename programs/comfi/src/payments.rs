@@ -445,6 +445,64 @@ mod tests {
     }
 
     #[test]
+    fn recovery_at_budget_results_preserves_accepted_payments_and_earned_rebates() -> Result<()> {
+        for pay_first in [false, true] {
+            let mut x = Claim::new()?;
+            x.pool.current_cycle = 9;
+            x.pool.scanning_withdrawals = true;
+            x.pool.ballot.winning_deadline = 100;
+            x.c.outstanding = 30;
+            x.c.rebate_reserve = 10;
+            x.c.ending_cycle = 9;
+            x.c.phase = RolloverPhase::BudgetResults;
+            x.p.phase = x.c.phase;
+            x.p.last_completed_cycle = Some(8);
+            let mut checkpoint = Checkpoint {
+                owner: x.c.owner,
+                phase: x.c.phase,
+                transition: 2,
+                cycle: 9,
+                batch: 0,
+            };
+            let mut vault = 100;
+            if pay_first {
+                x.record()?;
+                vault -= 20;
+                assert_eq!(
+                    x.c.recover(&mut x.pool, Some(&mut x.p), checkpoint, 14500).unwrap_err(),
+                    ComfiError::InvalidRolloverProgress.into()
+                );
+                checkpoint.batch = x.c.batch;
+            }
+            x.c.recover(&mut x.pool, Some(&mut x.p), checkpoint, 14500)?;
+            x.pool.snapshot_closure_vault(vault);
+            assert_eq!(x.pool.closing_vault_basis, 60);
+            if !pay_first {
+                x.record()?;
+                vault -= 20;
+            }
+            let mut rebate = Rebate {
+                pool: x.c.pool,
+                transition: 1,
+                cycle: 8,
+                cranker: Pubkey::new_unique(),
+                mint: Pubkey::new_unique(),
+                amount: 10,
+                paid: false,
+            };
+            rebate.record(&mut x.pool, &mut x.c, &mut x.p, rebate.cranker, vault)?;
+            vault -= 10;
+            assert_eq!(x.b.paid + x.b.reserved, 30);
+            assert_eq!((x.c.outstanding, x.c.rebate_reserve), (10, 0));
+            assert_eq!(vault - x.pool.withdrawal_reserve, x.pool.closing_vault_basis);
+            assert_eq!(x.pool.closing_conferred_pool_capital, 60);
+            assert_eq!((x.c.benefits, x.pool.cumulative_benefit_per_member), (77, 77));
+            assert_eq!(x.record().unwrap_err(), ComfiError::InvalidWithdrawalAccount.into());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn payment_survives_staging_without_another_charge() -> Result<()> {
         let mut x = Claim::new()?;
         x.record()?;
