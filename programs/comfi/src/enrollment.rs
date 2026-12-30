@@ -287,6 +287,7 @@ pub fn join(ctx: Context<SponsoredJoinPool>, args: JoinPoolArgs) -> Result<()> {
     let invitation = match (a.pool.admission_mode, &mut a.proposal, &mut a.inviter) {
         (AdmissionMode::Open, None, None) => None,
         (AdmissionMode::InviteVouched, Some(proposal), Some(inviter)) => {
+            Member::select(inviter, a.pool.current_cycle, true)?;
             let candidate = validate_invitation(&a.pool, proposal, inviter)?;
             require_keys_eq!(candidate, user, ComfiError::InvalidCandidate);
             Some((proposal, inviter))

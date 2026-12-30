@@ -102,6 +102,10 @@ impl RolloverProgress {
             };
             proposal.state = if executed {
                 self.count(1)?;
+                if proposal.action.is_automation_action() {
+                    self.committed_automations = self.committed_automations
+                        .checked_add(1).ok_or(ComfiError::MathOverflow)?;
+                }
                 ProposalState::Executed
             } else {
                 ProposalState::Superseded
@@ -203,7 +207,8 @@ impl RolloverProgress {
                 Some(*info.key) == self.plan_next && info.owner == &crate::ID,
                 ComfiError::IncompleteMemberList
             );
-            let mut member = Member::try_deserialize(&mut &info.try_borrow_data()?[..])?;
+            let next = self.ending_cycle.checked_add(1).ok_or(ComfiError::MathOverflow)?;
+            let mut member = Member::read_at(&info.try_borrow_data()?, next)?;
             require_keys_eq!(member.pool, self.pool, ComfiError::Unauthorized);
             self.plan_next = member.next_member;
             self.work_cursor = self
@@ -319,11 +324,28 @@ impl RolloverProgress {
                     .is_none_or(|n| n == self.pending_operations),
             ComfiError::InvalidRolloverProgress
         );
-        if self.reserved_rebate == 0 {
+        if self.reserved_rebate == 0 && self.staged_pool.is_empty() {
             self.publish();
         } else {
             self.phase = RolloverPhase::Completion;
         }
+        Ok(())
+    }
+
+    pub(crate) fn is_successor(&self, pool: &Pool) -> bool {
+        self.ending_cycle.checked_add(1) == Some(pool.current_cycle)
+            || (pool.testing_enabled && pool.current_cycle > self.ending_cycle)
+    }
+
+    pub(crate) fn finish_without_rebate(&mut self, pool: &mut Pool) -> Result<()> {
+        require!(
+            self.active && self.phase == RolloverPhase::Completion
+                && self.reserved_rebate == 0 && self.is_successor(pool)
+                && pool.scanning_withdrawals && pool.rollover_cursor.is_none(),
+            ComfiError::InvalidRolloverProgress
+        );
+        self.publish();
+        pool.scanning_withdrawals = false;
         Ok(())
     }
 
@@ -347,7 +369,7 @@ impl RolloverProgress {
                 && pool.scanning_withdrawals
                 && pool.rollover_cursor.is_none()
                 && progress.pool == pool.key()
-                && progress.ending_cycle.checked_add(1) == Some(pool.current_cycle),
+                && progress.is_successor(pool),
             ComfiError::InvalidRolloverProgress
         );
         let rebate = progress.reserved_rebate;
@@ -375,6 +397,10 @@ impl RolloverProgress {
                 if progress.plan_next.is_none() {
                     progress.finish_work(pool)?;
                 }
+            }
+            RolloverPhase::Completion if rebate == 0 => {
+                require!(ctx.remaining_accounts.is_empty(), ComfiError::InvalidRolloverProgress);
+                progress.finish_without_rebate(pool)?;
             }
             RolloverPhase::Completion => {
                 let [to, token] = ctx.remaining_accounts else {

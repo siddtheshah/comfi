@@ -10,6 +10,7 @@ use anchor_lang::system_program;
 /// recycled. Admission expects an absent PDA and rechecks it at execution.
 pub(crate) fn bind_action(
     pool: Pubkey,
+    cycle: u64,
     action: ProposalAction,
     accounts: &[AccountInfo],
 ) -> Result<(Option<Pubkey>, u64)> {
@@ -60,7 +61,7 @@ pub(crate) fn bind_action(
                 return Ok((Some(info.key()), installation.edit_revision));
             }
             require_keys_eq!(info.key(), member, ComfiError::ProposalTargetMismatch);
-            let target = Member::try_deserialize(&mut &data[..])?;
+            let target = Member::read_at(&data, cycle)?;
             require!(
                 target.pool == pool && target.status == MemberStatus::Active,
                 ComfiError::MemberNotActive
@@ -156,6 +157,8 @@ pub(crate) fn rollover_governance<'info>(
                 ComfiError::Unauthorized
             );
             let mut inviter = Account::<Member>::try_from(inviter_info)?;
+            let next = pool.current_cycle.checked_add(1).ok_or(ComfiError::MathOverflow)?;
+            Member::select(&mut inviter, next, false)?;
             if inviter.status != MemberStatus::Active
                 || pool.member_count >= pool.member_cap
                 || !candidate.data_is_empty()
@@ -171,7 +174,7 @@ pub(crate) fn rollover_governance<'info>(
                 candidate.clone(),
                 wallet,
             )?;
-            inviter.exit(&crate::ID)?;
+            inviter.stage(inviter_info, next)?;
         }
         ProposalAction::EvictMember { member } => {
             let [target] = accounts else {
@@ -179,6 +182,8 @@ pub(crate) fn rollover_governance<'info>(
             };
             writable(target, member)?;
             let mut target = Account::<Member>::try_from(target)?;
+            let next = pool.current_cycle.checked_add(1).ok_or(ComfiError::MathOverflow)?;
+            Member::select(&mut target, next, false)?;
             require_keys_eq!(target.pool, pool.key(), ComfiError::Unauthorized);
             if target.status != MemberStatus::Active
                 || target.closure_claimed
@@ -187,7 +192,7 @@ pub(crate) fn rollover_governance<'info>(
                 return Ok(false);
             }
             stage_eviction(pool, &mut target, member)?;
-            target.exit(&crate::ID)?;
+            target.stage(&target.to_account_info(), next)?;
             proposal.state = ProposalState::Executed;
         }
         _ => return err!(ComfiError::WrongProposalAction),
@@ -287,6 +292,7 @@ fn rollover_limit<'info>(
         }
         require!(info.is_writable, ComfiError::Unauthorized);
         let mut member = Account::<Member>::try_from(info)?;
+        Member::select(&mut member, next, false)?;
         if member.pool != pool_key
             || member.status != MemberStatus::Active
             || member.joined_cycle != proposal.terms.target_version
@@ -295,7 +301,7 @@ fn rollover_limit<'info>(
         }
         if member.role == MemberRole::Member {
             member.role = MemberRole::Spender;
-            member.exit(&crate::ID)?;
+            member.stage(info, next)?;
         }
     }
     let mut cycle = if cycle_info.data_is_empty() {
@@ -507,7 +513,11 @@ mod tests {
         let cycle = SpenderCycle::try_deserialize(&mut &next.try_borrow_data()?[..])?;
         assert_eq!((cycle.cycle, cycle.cap, cycle.spent), (8, 25, 17));
         assert_eq!(
-            Member::try_deserialize(&mut &member.try_borrow_data()?[..])?.role,
+            Member::read_at(&member.try_borrow_data()?, 7)?.role,
+            MemberRole::Member
+        );
+        assert_eq!(
+            Member::read_at(&member.try_borrow_data()?, 8)?.role,
             MemberRole::Spender
         );
         assert_eq!(
@@ -550,6 +560,7 @@ mod tests {
         };
         let (binding, version) = bind_action(
             f.pool.key(),
+            f.pool.current_cycle,
             f.proposal.action,
             std::slice::from_ref(&installation),
         )?;
@@ -559,6 +570,7 @@ mod tests {
         assert_eq!(
             bind_action(
                 Pubkey::new_unique(),
+                f.pool.current_cycle,
                 f.proposal.action,
                 std::slice::from_ref(&installation)
             )
@@ -710,7 +722,8 @@ mod tests {
             ComfiError::ProposalTargetMismatch.into()
         );
         assert!(f.execute(vec![target.clone()])?);
-        let member = Member::try_deserialize(&mut &target.try_borrow_data()?[..])?;
+        assert_eq!(Member::read_at(&target.try_borrow_data()?, 7)?.status, MemberStatus::Active);
+        let member = Member::read_at(&target.try_borrow_data()?, 8)?;
         assert_eq!(member.status, MemberStatus::Evicted);
         assert!(member.is_funded);
         assert_eq!(member.claimable_surplus_escrow, 8);

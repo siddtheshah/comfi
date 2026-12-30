@@ -1,0 +1,221 @@
+//! Staging lives on the existing canonical progress and member PDAs. The
+//! published pool cycle is the selector for every member's two-slot record.
+use crate::{
+    pool::{CycleElectorate, Member, VotingElectorate},
+    ComfiError, Control, Pool, RolloverPhase, RolloverProgress,
+};
+use anchor_lang::prelude::*;
+
+impl Member {
+    pub const IMAGE: usize = 8 + 309;
+    const SLOT: usize = Self::IMAGE + 8;
+
+    fn version(data: &[u8]) -> Result<u64> {
+        require!(data.len() >= Self::SPACE, ComfiError::IncompleteMemberList);
+        Ok(u64::from_le_bytes(
+            data[Self::IMAGE..Self::SLOT].try_into().unwrap(),
+        ))
+    }
+
+    /// A member need not be visited again after exit. Keep the newest
+    /// published version even when its tag is older than the pool.
+    pub(crate) fn read_at(data: &[u8], cycle: u64) -> Result<Self> {
+        let version = Self::version(data)?;
+        let bytes = if version != 0 && version <= cycle {
+            &data[Self::SLOT..]
+        } else {
+            &data[..Self::IMAGE]
+        };
+        Self::try_deserialize(&mut &bytes[..])
+    }
+
+    /// Resolve the published image after Anchor has checked immutable identity.
+    /// Writable ordinary paths fold that image into the base before editing it.
+    pub(crate) fn select(account: &mut Account<Self>, cycle: u64, write: bool) -> Result<()> {
+        let info = account.to_account_info();
+        let mut data = info.try_borrow_mut_data()?;
+        let version = Self::version(&data)?;
+        if version != 0 && version <= cycle {
+            let next = Self::read_at(&data, cycle)?;
+            require!(
+                next.pool == account.pool
+                    && next.wallet == account.wallet
+                    && next.bump == account.bump,
+                ComfiError::Unauthorized
+            );
+            account.set_inner(next);
+            if write {
+                require!(info.is_writable, ComfiError::Unauthorized);
+                data.copy_within(Self::SLOT..Self::SPACE, 0);
+                data[Self::IMAGE..].fill(0);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage(&self, info: &AccountInfo, version: u64) -> Result<()> {
+        require!(
+            info.is_writable && info.owner == &crate::ID,
+            ComfiError::Unauthorized
+        );
+        let mut data = info.try_borrow_mut_data()?;
+        let previous = Self::version(&data)?;
+        require!(
+            version != 0 && previous <= version,
+            ComfiError::InvalidRolloverProgress
+        );
+        if previous != 0 && previous < version {
+            data.copy_within(Self::SLOT..Self::SPACE, 0);
+        }
+        data[Self::IMAGE..Self::SLOT].copy_from_slice(&version.to_le_bytes());
+        data[Self::SLOT..].fill(0);
+        self.try_serialize(&mut &mut data[Self::SLOT..])?;
+        Ok(())
+    }
+}
+
+/// The working pool includes fixed-offset extensions (closure state and
+/// configuration history). Anchor serializes only the Borsh prefix on exit.
+pub(crate) struct Published {
+    root: Box<Pool>,
+    extensions: Vec<u8>,
+}
+
+impl Published {
+    #[inline(never)]
+    pub(crate) fn begin(
+        pool: &mut Account<Pool>,
+        p: &mut RolloverProgress,
+        c: &mut Control,
+    ) -> Result<Self> {
+        require!(
+            pool.current_cycle == c.ending_cycle
+                && pool.scanning_withdrawals
+                && pool.rollover_cursor.is_none()
+                && p.active
+                && c.transition != 0,
+            ComfiError::InvalidRolloverProgress
+        );
+        let info = pool.to_account_info();
+        let mut data = info.try_borrow_mut_data()?;
+        require!(
+            data.len() >= Pool::SPACE,
+            ComfiError::ClosureClaimsMigrationRequired
+        );
+        let tail = &mut data[Pool::BASE_SPACE..Pool::SPACE];
+        let saved = Self {
+            root: Box::new((**pool).clone()),
+            extensions: tail.to_vec(),
+        };
+        if p.staged_pool.is_empty() {
+            require!(
+                matches!(p.phase, RolloverPhase::Actions | RolloverPhase::Members)
+                    && c.staged_version == 0,
+                ComfiError::InvalidRolloverProgress
+            );
+            c.staged_version = c.transition;
+            c.staged_config_version = c.transition;
+            p.staged_pool.resize(Pool::SPACE, 0);
+        } else {
+            require!(
+                c.staged_version == c.transition
+                    && c.staged_config_version == c.transition
+                    && p.staged_pool.len() == Pool::SPACE,
+                ComfiError::InvalidRolloverProgress
+            );
+            let staged = Pool::try_deserialize(&mut &p.staged_pool[..Pool::BASE_SPACE])?;
+            require!(
+                staged.id == pool.id
+                    && staged.vault == pool.vault
+                    && staged.global == pool.global
+                    && staged.bump == pool.bump,
+                ComfiError::InvalidRolloverProgress
+            );
+            pool.set_inner(staged);
+            tail.copy_from_slice(&p.staged_pool[Pool::BASE_SPACE..]);
+        }
+        Ok(saved)
+    }
+
+    #[inline(never)]
+    pub(crate) fn finish(
+        mut self,
+        pool: &mut Account<Pool>,
+        p: &mut RolloverProgress,
+        c: &mut Control,
+        snapshot: Option<&mut CycleElectorate>,
+    ) -> Result<()> {
+        require!(
+            p.staged_pool.len() == Pool::SPACE
+                && c.staged_version == c.transition
+                && c.transition != 0,
+            ComfiError::InvalidRolloverProgress
+        );
+        if p.active {
+            // A committed successor occupies an inventory ID immediately.
+            self.root.next_proposal_id = pool.next_proposal_id;
+            self.root.pending_approvals = pool.pending_approvals;
+            let info = pool.to_account_info();
+            let mut data = info.try_borrow_mut_data()?;
+            let tail = &mut data[Pool::BASE_SPACE..Pool::SPACE];
+            p.staged_pool.fill(0);
+            pool.try_serialize(&mut &mut p.staged_pool[..Pool::BASE_SPACE])?;
+            p.staged_pool[Pool::BASE_SPACE..].copy_from_slice(tail);
+            tail.copy_from_slice(&self.extensions);
+            pool.set_inner(*self.root);
+            return Ok(());
+        }
+        self.verify(pool, p, c)?;
+        let snapshot = snapshot.ok_or(ComfiError::InvalidRolloverProgress)?;
+        require!(
+            snapshot.electorate.is_none(),
+            ComfiError::InvalidRolloverProgress
+        );
+        snapshot.electorate = Some(VotingElectorate {
+            governance_voters: p.governance_voters,
+            closure_voters: p.closure_voters,
+        });
+        p.staged_pool.clear();
+        c.roster_version = c.staged_version;
+        c.config_version = c.staged_config_version;
+        c.staged_version = 0;
+        c.staged_config_version = 0;
+        Ok(())
+    }
+
+    fn verify(&self, next: &Pool, p: &RolloverProgress, c: &Control) -> Result<()> {
+        let capital = |pool: &Pool| {
+            u128::from(pool.total_conferred_capital) + u128::from(pool.total_non_conferred_capital)
+        };
+        let n = self.root.current_cycle;
+        require!(
+            p.phase == RolloverPhase::Completed
+                && p.last_completed_cycle == Some(n)
+                && c.ending_cycle == n
+                && c.staged_config_version == c.transition
+                && p.is_successor(next)
+                && next.rollover_cursor.is_none()
+                && !next.scanning_withdrawals
+                && next.is_closing == p.planned_close
+                && next.member_count == p.plan_active
+                && next.funded_member_count == p.plan_funded
+                && next.voting_member_count <= next.funded_member_count
+                && next.head_member.is_none() == (next.member_count == 0)
+                && next.withdrawal_reserve == 0
+                && next.total_escrowed_surplus <= next.total_non_conferred_capital
+                && capital(&self.root) == capital(next) + u128::from(p.last_rebate_paid)
+                && p.planned_operations == Some(p.last_completed_operations)
+                && p.paid_amount == p.withdrawal_reserve
+                && p.failed_amount.checked_add(u128::from(p.paid_amount)) == Some(p.due_amount)
+                && p.paid_requests.checked_add(p.failed_requests) == Some(p.due_requests)
+                && p.next_payment.is_none()
+                && p.next_failure.is_none()
+                && p.ready_count == 0
+                && p.scan_cursor == p.scan_bound
+                && p.plan_next.is_none()
+                && p.work_cursor == 0,
+            ComfiError::InvalidRolloverProgress
+        );
+        Ok(())
+    }
+}

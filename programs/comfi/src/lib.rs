@@ -8,6 +8,7 @@ pub mod rollover;
 mod control;
 pub use control::*;
 mod settlement;
+mod publication;
 pub mod governance;
 mod terms;
 pub use terms::{ExecutionPolicy, MergeGroup, ProposalTerms};

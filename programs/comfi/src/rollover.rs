@@ -78,6 +78,14 @@ pub struct RolloverProgress {
     pub plan_funded: u32,
     pub voted_close: bool,
     pub planned_close: bool,
+    /// Full successor pool, including fixed extension bytes. Empty before staging and after publication.
+    #[max_len(1024)]
+    pub staged_pool: Vec<u8>,
+    /// Checkpoint totals for committed request/proposal receipts. These
+    /// effects survive even if the provisional pool is never published.
+    pub paid_requests: u64,
+    pub paid_amount: u64,
+    pub committed_automations: u64,
 }
 
 impl RolloverProgress {
@@ -193,6 +201,9 @@ impl RolloverProgress {
         self.failed_requests = 0;
         self.failed_amount = 0;
         self.due_requests = 0;
+        self.paid_requests = 0;
+        self.paid_amount = 0;
+        self.committed_automations = 0;
         self.next_payment = None;
         self.next_failure = None;
         self.planned_operations = None;
@@ -1081,7 +1092,8 @@ impl RolloverProgress {
                 request.requester,
                 ComfiError::InvalidWithdrawalAccount
             );
-            let account = Account::<Member>::try_from(requester)?;
+            let mut account = Account::<Member>::try_from(requester)?;
+            Member::select(&mut account, self.ending_cycle, true)?;
             require_keys_eq!(
                 account.pool,
                 self.pool,
@@ -1120,6 +1132,8 @@ impl RolloverProgress {
                 .pending_operations
                 .checked_add(1)
                 .ok_or(ComfiError::MathOverflow)?;
+            self.paid_requests = self.paid_requests.checked_add(1).ok_or(ComfiError::MathOverflow)?;
+            self.paid_amount = self.paid_amount.checked_add(amount).ok_or(ComfiError::MathOverflow)?;
             request.status = WithdrawalStatus::Spent;
             proposal.state = ProposalState::Executed;
         } else {
@@ -1214,6 +1228,7 @@ pub(crate) fn record_failure(ctx: Context<RecordWithdrawalFailure>, expected: cr
     let progress = &mut ctx.accounts.progress;
     require!(expected.phase == RolloverPhase::Outcomes, ComfiError::InvalidRolloverProgress);
     ctx.accounts.control.enter(pool.key(), pool, progress, expected, 0, Clock::get()?.unix_timestamp)?;
+    let published = crate::publication::Published::begin(pool, progress, &mut ctx.accounts.control)?;
     let approval = &ctx.accounts.approval;
     let request = &mut ctx.accounts.request;
     require!(
@@ -1272,6 +1287,7 @@ pub(crate) fn record_failure(ctx: Context<RecordWithdrawalFailure>, expected: cr
     if progress.next_failure.is_none() {
         progress.after_outcomes(pool)?;
     }
+    published.finish(pool, progress, &mut ctx.accounts.control, None)?;
     ctx.accounts.control.checkpoint(pool, progress)
 }
 
