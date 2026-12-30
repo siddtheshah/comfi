@@ -9,6 +9,8 @@ mod control;
 pub use control::*;
 mod settlement;
 pub mod governance;
+mod terms;
+pub use terms::{ExecutionPolicy, MergeGroup, ProposalTerms};
 pub use rollover::*;
 
 pub use automation::{
@@ -172,6 +174,14 @@ pub mod comfi {
         pool::pool_handlers::create_proposal(ctx, action)
     }
 
+    pub fn create_proposal_with_terms(
+        ctx: Context<CreateProposal>,
+        action: ProposalAction,
+        policy: ExecutionPolicy,
+    ) -> Result<()> {
+        pool::pool_handlers::create_proposal_with_terms(ctx, action, policy)
+    }
+
     pub fn publish_automation_deployer(
         ctx: Context<PublishAutomationDeployer>,
         listed: bool,
@@ -198,6 +208,14 @@ pub mod comfi {
         action: ProposalAction,
     ) -> Result<()> {
         automation::create_automation_proposal(ctx, action)
+    }
+
+    pub fn create_automation_proposal_with_terms(
+        ctx: Context<CreateAutomationProposal>,
+        action: ProposalAction,
+        policy: ExecutionPolicy,
+    ) -> Result<()> {
+        automation::create_automation_proposal_with_terms(ctx, action, policy)
     }
 
     pub fn execute_install_automation<'info>(
@@ -432,4 +450,14 @@ pub enum ComfiError {
     WithdrawalReserveProtected,
     #[msg("Only rollover may settle an approved withdrawal.")]
     RolloverPaymentRequired,
+    #[msg("Invalid proposal policy, window or empty change.")]
+    InvalidExecutionPolicy,
+    #[msg("Budget edits require collective rollover settlement.")]
+    CollectiveBudgetRequired,
+    #[msg("This pool needs its version history initialized.")]
+    MissingEditHistory,
+    #[msg("Supply the earlier unresolved proposal prefix or wait for ordered rollover.")]
+    EarlierProposalRequired,
+    #[msg("The target version changed or the merged configuration is invalid.")]
+    StaleProposalTarget,
 }

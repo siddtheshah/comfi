@@ -664,9 +664,15 @@ pub(crate) fn scan_batch(
             {
                 pool.pending_approvals = pool.pending_approvals.checked_add(1).ok_or(ComfiError::MathOverflow)?;
             }
+            if progress.retained_count == 0 {
+                crate::terms::EditHistory::set_floor(&pool.to_account_info(), proposal.id)?;
+            }
             progress.retain(output, &proposal)?;
         }
         progress.advance_scan()?;
+    }
+    if progress.withdrawals_funded.is_some() && progress.unresolved_count == 0 {
+        crate::terms::EditHistory::set_floor(&pool.to_account_info(), progress.upper_bound)?;
     }
     if progress.withdrawals_funded.is_some() {
         // Every still-pending reserved request was included in the new sum.
@@ -1294,6 +1300,7 @@ fn fresh_vote(pool: &Pool, approval: &Proposal, bump: u8) -> Result<Proposal> {
         vote_threshold: pool.vote_threshold,
         target_is_voter: false,
         action_binding: None,
+        terms: approval.terms,
     })
 }
 
@@ -1357,6 +1364,7 @@ fn retry_excludes_older_delayed_approvals_and_manual_duplicates() {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
         progress.scan_approval(&mut approval, &info).unwrap();
         if id != 4 {

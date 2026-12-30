@@ -887,7 +887,8 @@ impl Pool {
     }
 
     pub const BASE_SPACE: usize = 8 + 600;
-    pub const SPACE: usize = Self::BASE_SPACE + ClosureClaims::SPACE;
+    pub(crate) const HISTORY_OFFSET: usize = Self::BASE_SPACE + ClosureClaims::SPACE;
+    pub const SPACE: usize = Self::HISTORY_OFFSET + crate::terms::EditHistory::SPACE;
 
     pub fn space(_member_cap: u32) -> usize {
         Self::SPACE
@@ -1176,13 +1177,13 @@ impl ClosureClaims {
 
     fn load(pool: &AccountInfo) -> Result<Self> {
         let data = pool.try_borrow_data()?;
-        require!(data.len() >= Pool::SPACE, ComfiError::ClosureClaimsMigrationRequired);
+        require!(data.len() >= Pool::HISTORY_OFFSET, ComfiError::ClosureClaimsMigrationRequired);
         Ok(Self::deserialize(&mut &data[Pool::BASE_SPACE..])?)
     }
 
     fn store(&self, pool: &AccountInfo) -> Result<()> {
         let mut data = pool.try_borrow_mut_data()?;
-        Ok(self.serialize(&mut &mut data[Pool::BASE_SPACE..Pool::SPACE])?)
+        Ok(self.serialize(&mut &mut data[Pool::BASE_SPACE..Pool::HISTORY_OFFSET])?)
     }
 
     fn add_exited(pool: &AccountInfo, claims: u128) -> Result<()> {
@@ -1470,11 +1471,12 @@ pub struct Proposal {
     /// For an automation limit, the installation behind the spender PDA.
     /// For uninstall, the successful install proposal that created this generation.
     pub action_binding: Option<Pubkey>,
+    pub terms: crate::ProposalTerms,
 }
 
 impl Proposal {
     pub(crate) const SEED: &'static [u8] = b"proposal";
-    pub const SPACE: usize = 8 + 32 + 8 + 32 + 65 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 1 + 4 + 1 + 33;
+    pub const SPACE: usize = 8 + 32 + 8 + 32 + 65 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 1 + 4 + 1 + 33 + crate::ProposalTerms::SPACE;
 
     pub(crate) fn verify_address(&self, key: &Pubkey) -> Result<()> {
         let (expected, bump) = Pubkey::find_program_address(
@@ -1661,10 +1663,11 @@ pub enum ProposalAction {
 }
 
 impl ProposalAction {
-    fn validate_configuration(&self) -> Result<()> {
+    pub(crate) fn validate_configuration(&self) -> Result<()> {
         if let ProposalAction::ConfigurationModification {
             vote_threshold,
             cycle_duration_seconds,
+            member_obligation_amount,
             spender_limit_deadline_cycles,
             withdrawal_deadline_cycles,
             config_modification_deadline_cycles,
@@ -1672,6 +1675,7 @@ impl ProposalAction {
         } = *self
         {
             validate_cycle_duration(cycle_duration_seconds)?;
+            require!(member_obligation_amount > 0, ComfiError::InvalidAmount);
             require!(
                 vote_threshold >= 5001 && vote_threshold <= 10_000,
                 ComfiError::InvalidVoteThreshold
@@ -2501,6 +2505,14 @@ pub fn validate_eviction_target(
 }
 
 pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> Result<()> {
+    create_proposal_with_terms(ctx, action, crate::ExecutionPolicy::defaults(action))
+}
+
+pub fn create_proposal_with_terms(
+    ctx: Context<CreateProposal>,
+    action: ProposalAction,
+    policy: crate::ExecutionPolicy,
+) -> Result<()> {
     require!(!ctx.accounts.pool.is_closing, ComfiError::PoolIsClosing);
     ctx.accounts.pool.ensure_cycle_current()?;
     require!(ctx.accounts.proposer.status == MemberStatus::Active, ComfiError::MemberNotActive);
@@ -2561,7 +2573,7 @@ pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> 
                 ctx.accounts.pool.vote_threshold,
             )
         };
-    action.validate_configuration()?;
+    crate::terms::EditHistory::load(&ctx.accounts.pool.to_account_info())?;
     let clock = Clock::get()?;
     let pool = &mut ctx.accounts.pool;
     let (next_voting_cycle, deadline_cycle, deadline) =
@@ -2584,9 +2596,12 @@ pub fn create_proposal(ctx: Context<CreateProposal>, action: ProposalAction) -> 
     proposal.execution_mode = effective_execution_mode;
     proposal.vote_threshold = effective_vote_threshold;
     proposal.target_is_voter = target_is_voter;
-    proposal.action_binding = crate::governance::bind_action(
-        pool.key(), action, ctx.remaining_accounts,
-    )?;
+    let (binding, version) = crate::governance::bind_action(pool.key(), action, ctx.remaining_accounts)?;
+    proposal.action_binding = binding;
+    proposal.terms = crate::ProposalTerms::bind(pool, action, policy, version)?;
+    if policy.blocking {
+        proposal.vote_threshold = proposal.vote_threshold.max(6667);
+    }
     pool.next_proposal_id = pool
         .next_proposal_id
         .checked_add(1)
@@ -2790,51 +2805,16 @@ pub(super) fn execute_close_proposal(
 }
 
 pub fn execute_spender_limit(ctx: Context<ExecuteSpenderLimit>) -> Result<()> {
-    let member = &mut ctx.accounts.spender_member;
-    require!(ctx.accounts.proposal.action_binding.is_none(), ComfiError::ProposalTargetMismatch);
-    member.ensure_active()?;
-    grant_spender_limit(
-        &ctx.accounts.pool,
-        &mut ctx.accounts.proposal,
-        member.key(),
-        &mut ctx.accounts.spender_cycle,
-        ctx.bumps.spender_cycle,
-    )?;
-    if member.role == MemberRole::Member {
-        member.role = MemberRole::Spender;
-    }
-    Ok(())
+    reject_standalone_limit(&ctx.accounts.pool)
 }
 
 pub fn execute_automation_spender_limit(ctx: Context<ExecuteAutomationSpenderLimit>) -> Result<()> {
-    let installation = &ctx.accounts.installation;
-    require!(
-        ctx.accounts.proposal.action_binding == Some(installation.key()),
-        ComfiError::ProposalTargetMismatch
-    );
-    installation.verify_active_provider(
-        &ctx.accounts.implementation_program,
-        ctx.accounts.implementation_program_data.as_deref(),
-    )?;
-    grant_spender_limit(
-        &ctx.accounts.pool,
-        &mut ctx.accounts.proposal,
-        installation.usdc_spender(installation.key()),
-        &mut ctx.accounts.spender_cycle,
-        ctx.bumps.spender_cycle,
-    )
+    reject_standalone_limit(&ctx.accounts.pool)
 }
 
-fn grant_spender_limit(
-    pool: &Account<Pool>,
-    proposal: &mut Proposal,
-    spender: Pubkey,
-    cycle: &mut SpenderCycle,
-    bump: u8,
-) -> Result<()> {
+fn reject_standalone_limit(pool: &Pool) -> Result<()> {
     pool.ensure_spending_open()?;
-    assert_executable(proposal, pool)?;
-    apply_spender_limit(pool.key(), pool.current_cycle, proposal, spender, cycle, bump)
+    err!(ComfiError::CollectiveBudgetRequired)
 }
 
 pub(crate) fn apply_spender_limit(
@@ -2869,68 +2849,10 @@ pub fn execute_configuration_modification(
     pool.ensure_cycle_current()?;
     let proposal = &mut ctx.accounts.proposal;
     assert_executable(proposal, pool)?;
-    stage_configuration(pool, proposal)
-}
-
-pub(crate) fn stage_configuration(pool: &mut Pool, proposal: &mut Proposal) -> Result<()> {
-    let (
-        vote_threshold,
-        cycle_duration_seconds,
-        member_obligation_amount,
-        spender_limit_deadline_cycles,
-        withdrawal_deadline_cycles,
-        config_modification_deadline_cycles,
-        spender_limit_execution_mode,
-        withdrawal_execution_mode,
-        config_modification_execution_mode,
-        rebate_rate,
-        rebate_cap,
-    ) = match proposal.action {
-        ProposalAction::ConfigurationModification {
-            vote_threshold,
-            cycle_duration_seconds,
-            member_obligation_amount,
-            spender_limit_deadline_cycles,
-            withdrawal_deadline_cycles,
-            config_modification_deadline_cycles,
-            spender_limit_execution_mode,
-            withdrawal_execution_mode,
-            config_modification_execution_mode,
-            rebate_rate,
-            rebate_cap,
-        } => (
-            vote_threshold,
-            cycle_duration_seconds,
-            member_obligation_amount,
-            spender_limit_deadline_cycles,
-            withdrawal_deadline_cycles,
-            config_modification_deadline_cycles,
-            spender_limit_execution_mode,
-            withdrawal_execution_mode,
-            config_modification_execution_mode,
-            rebate_rate,
-            rebate_cap,
-        ),
-        _ => return err!(ComfiError::WrongProposalAction),
-    };
-    proposal.action.validate_configuration()?;
-
-    pool.pending_rebate_rate = rebate_rate;
-    pool.pending_rebate_cap = rebate_cap;
-    pool.pending_vote_threshold = vote_threshold;
-    pool.pending_cycle_duration_seconds = cycle_duration_seconds;
-    pool.pending_member_obligation_amount = member_obligation_amount;
-    pool.pending_spender_limit_deadline_cycles = spender_limit_deadline_cycles;
-    pool.pending_withdrawal_deadline_cycles = withdrawal_deadline_cycles;
-    pool.pending_config_modification_deadline_cycles = config_modification_deadline_cycles;
-    pool.pending_spender_limit_execution_mode = spender_limit_execution_mode;
-    pool.pending_withdrawal_execution_mode = withdrawal_execution_mode;
-    pool.pending_config_modification_execution_mode = config_modification_execution_mode;
-    pool.has_pending_config = true;
-    proposal.state = ProposalState::Executed;
+    crate::terms::standalone(pool, proposal, ctx.remaining_accounts)?;
+    require!(crate::terms::stage_configuration(pool, proposal)?, ComfiError::StaleProposalTarget);
     Ok(())
 }
-
 
 /// Round each expense separately. Member synchronization carries the unclaimed
 /// fraction of the resulting index until a whole atomic unit accrues.
@@ -3329,6 +3251,7 @@ pub fn execute_evict_member(ctx: Context<ExecuteEvictMember>) -> Result<()> {
     let proposal = &mut ctx.accounts.proposal;
     assert_executable(proposal, pool)?;
 
+    crate::terms::standalone(pool, proposal, ctx.remaining_accounts)?;
     let target_key = match proposal.action {
         ProposalAction::EvictMember { member } => member,
         _ => return err!(ComfiError::WrongProposalAction),
@@ -3340,6 +3263,7 @@ pub fn execute_evict_member(ctx: Context<ExecuteEvictMember>) -> Result<()> {
     );
 
     let target = &mut ctx.accounts.target_member;
+    require!(target.joined_cycle == proposal.terms.target_version, ComfiError::StaleProposalTarget);
     require!(target.status == MemberStatus::Active, ComfiError::MemberNotActive);
     require!(!target.closure_claimed, ComfiError::ClosureRefundAlreadyClaimed);
 
@@ -3432,6 +3356,7 @@ pub fn execute_admit_member(ctx: Context<ExecuteAdmitMember>) -> Result<()> {
     pool.ensure_cycle_current()?;
     let proposal = &mut ctx.accounts.proposal;
     let candidate_wallet = validate_invitation(pool, proposal, &ctx.accounts.inviter_member)?;
+    crate::terms::standalone(pool, proposal, ctx.remaining_accounts)?;
     admit_candidate(
         pool, proposal, &mut ctx.accounts.inviter_member,
         ctx.accounts.payer.to_account_info(), ctx.accounts.candidate_member.to_account_info(),
@@ -4026,7 +3951,7 @@ mod tests {
     #[test]
     fn test_account_space_constants() {
         assert_eq!(Pool::BASE_SPACE, 8 + 600);
-        assert_eq!(Pool::SPACE, Pool::BASE_SPACE + ClosureClaims::SPACE);
+        assert_eq!(Pool::SPACE, Pool::BASE_SPACE + ClosureClaims::SPACE + 96);
         assert_eq!(
             Member::SPACE,
             8 + 309
@@ -4038,7 +3963,7 @@ mod tests {
         );
         assert_eq!(
             Proposal::SPACE,
-            8 + 32 + 8 + 32 + 65 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 1 + 4 + 1 + 33
+            8 + 32 + 8 + 32 + 65 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 1 + 4 + 1 + 33 + crate::ProposalTerms::SPACE
         );
         assert_eq!(VoteReceipt::SPACE, 8 + 32 + 32 + 1 + 1);
     }
@@ -4066,6 +3991,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // 1 yes vote is below threshold of 2: should be rejected
@@ -4116,6 +4042,7 @@ mod tests {
             vote_threshold: pool_cycle_0.vote_threshold,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // Initial state is Queued
@@ -4265,6 +4192,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // Cycle 1 ends, rolling into Cycle 2
@@ -4346,6 +4274,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let passed = proposal.yes_votes >= proposal.vote_threshold && proposal.yes_votes > proposal.no_votes;
@@ -4428,6 +4357,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // When rolling cycle 1 (next available cycle after voting opened):
@@ -4469,6 +4399,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // Cycle 1 rolls: threshold is met, but execution_mode is OnDeadline and not at deadline yet
@@ -4565,6 +4496,7 @@ mod tests {
             vote_threshold: pool.vote_threshold,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         pool.vote_threshold = 5; // Increased to 5
@@ -4648,6 +4580,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // Member A with standard funded deposit (50, 0 surplus)
@@ -4767,6 +4700,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // Proposal passes
@@ -6074,6 +6008,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let assert_exec = |p: &Proposal, now: i64| -> Result<()> {
@@ -6125,6 +6060,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let mut sc = SpenderCycle {
@@ -6285,6 +6221,7 @@ mod tests {
             vote_threshold: 5000, // 50.00% (5000 bps)
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // For ClosePool / SetSpenderLimit, a strict majority floor (5001 bps) is enforced
@@ -6482,6 +6419,7 @@ mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // When ClosePool proposal is executed in that transaction:
@@ -6563,6 +6501,7 @@ mod tests {
             vote_threshold: 5000, // 50.00%
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // For ClosePool, strict majority floor (5001 bps) is enforced.
@@ -6617,6 +6556,7 @@ mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // In the rollover proposal scan, passed proposals must NOT
@@ -7176,6 +7116,7 @@ mod tests {
             vote_threshold: 5000, // 50.00%
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // For ApproveWithdrawal, strict majority floor (5001 bps) is enforced.
@@ -7233,6 +7174,7 @@ mod tests {
             vote_threshold: 5000, // 50.00%
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // For ConfigurationModification, strict majority floor (5001 bps) is enforced.
@@ -7998,6 +7940,7 @@ mod tests {
             vote_threshold: 6000,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
         let prop_close = Proposal {
             pool: pool.global,
@@ -8017,6 +7960,7 @@ mod tests {
             vote_threshold: 6000,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let check_vote = |pool: &Pool, prop: &Proposal| -> Result<()> {
@@ -8075,6 +8019,7 @@ mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
         let p_close = Proposal {
             pool: pool_key,
@@ -8094,6 +8039,7 @@ mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let mut data_spend = vec![0u8; Proposal::SPACE];
@@ -8180,6 +8126,7 @@ mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // Fallback required votes scales with enrolled member_count (5) rather than funded (0):
@@ -8210,6 +8157,7 @@ mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
         // Uses funded_member_count.max(1) = 1
         assert_eq!(prop_other.required_votes_for_pool(&pool).unwrap(), 1);
@@ -8972,6 +8920,7 @@ mod tests {
             vote_threshold: pool.vote_threshold,
             target_is_voter: true,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // For EvictMember, active electorate excludes target: (4 - 1) = 3 members.
@@ -9160,6 +9109,7 @@ mod tests {
             vote_threshold: 1000,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // 4 voting members -> 4 * 5001 / 10000 = 2, + 1 = 3 votes required (simple majority floor)
@@ -9306,6 +9256,7 @@ mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
         assert!(!proposal.is_passed_for_pool(&pool).unwrap());
         proposal.action = ProposalAction::ClosePool;
@@ -9451,6 +9402,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let check_cycle_executable = |p: &Proposal, pool: &Pool| -> Result<()> {
@@ -9506,6 +9458,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // Honest member detects malicious proposal during delay window and ragequits (leave_pool)
@@ -9612,6 +9565,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let validate_evict = |p: &Pool, t: &Member, prop: &Proposal, now: i64| -> Result<()> {
@@ -9705,6 +9659,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let validate_evict = |p: &Pool, t: &Member, prop: &Proposal, now: i64| -> Result<()> {
@@ -9842,6 +9797,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         pool.head_member = Some(target_pda);
@@ -10719,6 +10675,7 @@ mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // Proposal cycles = 2 - 1 + 1 = 2.
@@ -10844,6 +10801,7 @@ mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // For 1-cycle proposal: proposal_cycles = 1.
@@ -10907,6 +10865,7 @@ mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         }
     }
 
@@ -11526,6 +11485,7 @@ mod tests {
             vote_threshold: 5001, // Strict majority
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // 1 cycle: 10 * 1 = 10; ceil(10 * 0.5001) = 6
@@ -11582,6 +11542,7 @@ mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         // When deadline_cycle is near u64::MAX, active_members * proposal_cycles overflows u64
@@ -12059,6 +12020,7 @@ mod tests {
             vote_threshold: pool.vote_threshold,
             target_is_voter: true,
             action_binding: None,
+            terms: Default::default(),
         };
         // active_members = 2 - 1 = 1. ceil(1 * 6667 / 10000) = 1.
         assert_eq!(voter_proposal.required_votes_for_pool(&pool).unwrap(), 1);
@@ -12082,6 +12044,7 @@ mod tests {
             vote_threshold: pool.vote_threshold,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
         // active_members = 2. ceil(2 * 6667 / 10000) = 2. Requires both mature voters to agree!
         assert_eq!(nonvoter_proposal.required_votes_for_pool(&pool).unwrap(), 2);
@@ -12115,6 +12078,7 @@ mod tests {
             vote_threshold: pool.vote_threshold,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
         // base_voting_members = 2. Not subtracted -> active_members = 2.
         // ceil(2 * 6667 / 10000) = 2.
@@ -12380,6 +12344,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let (candidate_pda, _bump) = Pubkey::find_program_address(
@@ -12486,6 +12451,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let (candidate_pda, _bump) = Pubkey::find_program_address(
@@ -12583,6 +12549,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let (candidate_pda, _bump) = Pubkey::find_program_address(
@@ -12679,6 +12646,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let (candidate_pda, _bump) = Pubkey::find_program_address(
@@ -12778,6 +12746,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let (candidate_pda, _bump) = Pubkey::find_program_address(
@@ -12877,6 +12846,7 @@ mod tests {
             vote_threshold: 2,
             target_is_voter: false,
             action_binding: None,
+            terms: Default::default(),
         };
 
         let wrong_candidate_key = Pubkey::new_unique(); // Does not match expected PDA!

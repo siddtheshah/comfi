@@ -404,6 +404,8 @@ pub struct AutomationInstallation {
     pub governance: AutomationGovernanceConfig,
     pub originating_proposal: Pubkey,
     pub bump: u8,
+    /// Also advances for governance-only edits that never call the provider.
+    pub edit_revision: u64,
 }
 
 impl AutomationInstallation {
@@ -446,6 +448,7 @@ impl AutomationInstallation {
         + 8
         + 32
         + AutomationGovernanceConfig::SIZE
+        + 8
         + 32
         + 1;
 }
@@ -916,6 +919,7 @@ pub fn prepare_installation(ctx: Context<PrepareAutomationInstallation>) -> Resu
         config_hash: instance_header.config_hash,
         governance: AutomationGovernanceConfig::default_for_pool(pool),
         originating_proposal: Pubkey::default(),
+        edit_revision: 0,
         bump: ctx.bumps.installation,
     });
     Ok(())
@@ -1133,6 +1137,15 @@ pub fn create_automation_proposal(
     ctx: Context<CreateAutomationProposal>,
     action: ProposalAction,
 ) -> Result<()> {
+    create_automation_proposal_with_terms(ctx, action, crate::ExecutionPolicy::defaults(action))
+}
+
+pub fn create_automation_proposal_with_terms(
+    ctx: Context<CreateAutomationProposal>,
+    action: ProposalAction,
+    policy: crate::ExecutionPolicy,
+) -> Result<()> {
+    crate::terms::EditHistory::load(&ctx.accounts.pool.to_account_info())?;
     let pool = &ctx.accounts.pool;
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
     pool.ensure_not_locked()?;
@@ -1223,6 +1236,7 @@ pub fn create_automation_proposal(
     proposal.vote_threshold = installation.governance.vote_threshold;
     proposal.target_is_voter = false;
     proposal.action_binding = None;
+    proposal.terms = crate::ProposalTerms::bind(pool, action, policy, installation.edit_revision)?;
 
     pool.next_proposal_id = pool
         .next_proposal_id
@@ -1557,6 +1571,12 @@ fn execute_spec(
         Some(timestamp) => timestamp,
         None => Clock::get()?.unix_timestamp,
     };
+    if proposal.terms.target_version != installation.edit_revision {
+        if rollover_cutoff.is_some() {
+            return Ok(false);
+        }
+        return err!(ComfiError::StaleAutomationProposal);
+    }
     if let Some(reason) = stale_approval(installation, spec, live_slot, cutoff) {
         if rollover_cutoff.is_some() {
             return Ok(false);
@@ -1597,6 +1617,7 @@ fn execute_spec(
         AutomationSpecKind::Invoke => dispatch.invoke(pool, installation, spec)?,
     }
     if kind != AutomationSpecKind::Invoke {
+        installation.edit_revision = installation.edit_revision.checked_add(1).ok_or(ComfiError::MathOverflow)?;
         installation.approved_deployment_slot = live_slot;
         installation.program_upgrade_authority = upgrade_auth;
     }
@@ -1607,6 +1628,7 @@ fn execute_spec(
 pub fn execute_install<'info>(ctx: Context<'info, ExecuteInstallAutomation<'info>>) -> Result<()> {
     let a = ctx.accounts;
     require_standalone(&a.pool, &a.proposal)?;
+    let extras = crate::terms::standalone(&a.pool, &a.proposal, ctx.remaining_accounts)?;
     require!(
         matches!(a.proposal.action, ProposalAction::InstallAutomation { .. }),
         ComfiError::WrongProposalAction
@@ -1625,7 +1647,7 @@ pub fn execute_install<'info>(ctx: Context<'info, ExecuteInstallAutomation<'info
                 deployer_program: &a.deployer_program,
                 instance: &a.instance,
             }),
-            extras: ctx.remaining_accounts,
+            extras,
         },
         None,
     )?;
@@ -1637,6 +1659,7 @@ pub fn execute_configure<'info>(
 ) -> Result<()> {
     let a = ctx.accounts;
     require_standalone(&a.pool, &a.proposal)?;
+    let extras = crate::terms::standalone(&a.pool, &a.proposal, ctx.remaining_accounts)?;
     require!(
         matches!(
             a.proposal.action,
@@ -1658,7 +1681,7 @@ pub fn execute_configure<'info>(
                 deployer_program: &a.deployer_program,
                 instance: &a.instance,
             }),
-            extras: ctx.remaining_accounts,
+            extras,
         },
         None,
     )?;
@@ -1736,7 +1759,9 @@ pub(crate) fn rollover_automation<'info>(
     {
         require_keys_eq!(expected, key, ComfiError::ProposalTargetMismatch);
         require!(rest.is_empty(), ComfiError::InvalidAutomationInstallation);
-        if !uninstall_is_current(&installation, proposal.action_binding) {
+        if !uninstall_is_current(&installation, proposal.action_binding)
+            || proposal.terms.target_version != installation.edit_revision
+        {
             return Ok(false);
         }
         revoke(&mut installation, proposal);
@@ -1811,6 +1836,7 @@ pub fn execute_uninstall<'info>(
 ) -> Result<()> {
     let proposal = &mut ctx.accounts.proposal;
     require_standalone(&ctx.accounts.pool, proposal)?;
+    let extras = crate::terms::standalone(&ctx.accounts.pool, proposal, ctx.remaining_accounts)?;
 
     let ProposalAction::UninstallAutomation {
         installation: expected_inst,
@@ -1825,7 +1851,8 @@ pub fn execute_uninstall<'info>(
         ComfiError::ProposalTargetMismatch
     );
     require!(
-        uninstall_is_current(installation, proposal.action_binding),
+        uninstall_is_current(installation, proposal.action_binding)
+            && proposal.terms.target_version == installation.edit_revision,
         ComfiError::InvalidAutomationInstallation
     );
 
@@ -1884,7 +1911,7 @@ pub fn execute_uninstall<'info>(
             inst_key,
             dispatch_bump,
             cpi_data,
-            ctx.remaining_accounts,
+            extras,
         )?;
     }
 
@@ -2149,6 +2176,7 @@ mod tests {
                 proposal_rent_payer: Pubkey::new_unique(),
             },
             originating_proposal: Pubkey::new_unique(),
+            edit_revision: 0,
             bump: 0,
         };
         let approved = Some(installation.originating_proposal);

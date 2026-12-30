@@ -1,53 +1,92 @@
 //! Governance actions at the frozen, post-payment boundary. See ADR 0010.
-use crate::pool::pool_handlers::{
-    admit_candidate, apply_spender_limit, escrow_eviction, stage_configuration,
-};
+use crate::pool::pool_handlers::{admit_candidate, apply_spender_limit, escrow_eviction};
 use crate::pool::*;
 use crate::{AutomationInstallation, AutomationInstallationStatus, ComfiError};
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::bpf_loader_upgradeable;
 use anchor_lang::system_program;
 
-/// An automation spender PDA has no data of its own. Persist its installation
-/// so a later cranker cannot skip provider verification or substitute a member.
+/// Capture target identity from canonical accounts. Member PDAs are never
+/// recycled. Admission expects an absent PDA and rechecks it at execution.
 pub(crate) fn bind_action(
     pool: Pubkey,
     action: ProposalAction,
     accounts: &[AccountInfo],
-) -> Result<Option<Pubkey>> {
-    if let ProposalAction::UninstallAutomation { installation } = action {
-        let info = accounts.first().ok_or(ComfiError::InvalidAutomationInstallation)?;
-        require!(info.key() == installation && *info.owner == crate::ID, ComfiError::InvalidAutomationInstallation);
-        let link = AutomationInstallation::try_deserialize(&mut &info.try_borrow_data()?[..])?;
-        require!(link.pool == pool && link.status == AutomationInstallationStatus::Active,
-            ComfiError::InvalidAutomationInstallation);
-        return Ok(Some(link.originating_proposal));
+) -> Result<(Option<Pubkey>, u64)> {
+    let first = || accounts.first().ok_or(ComfiError::ProposalTargetMismatch);
+    match action {
+        ProposalAction::AdmitMember {
+            candidate_wallet, ..
+        } => {
+            let info = first()?;
+            require_keys_eq!(
+                info.key(),
+                member_address(pool, candidate_wallet),
+                ComfiError::ProposalTargetMismatch
+            );
+            require!(info.data_is_empty(), ComfiError::MemberAlreadyExists);
+        }
+        ProposalAction::ApproveWithdrawal { request } => {
+            let info = first()?;
+            require_keys_eq!(info.key(), request, ComfiError::ProposalTargetMismatch);
+            require_keys_eq!(*info.owner, crate::ID, ComfiError::InvalidWithdrawalAccount);
+            let request = WithdrawalRequest::try_deserialize(&mut &info.try_borrow_data()?[..])?;
+            require!(
+                request.pool == pool
+                    && request.requires_proposal
+                    && request.status == WithdrawalStatus::Pending,
+                ComfiError::InvalidWithdrawalAccount
+            );
+            return Ok((None, request.id));
+        }
+        ProposalAction::EvictMember { member } | ProposalAction::SetSpenderLimit { member, .. } => {
+            let info = first()?;
+            require_keys_eq!(*info.owner, crate::ID, ComfiError::Unauthorized);
+            let data = info.try_borrow_data()?;
+            if matches!(action, ProposalAction::SetSpenderLimit { .. })
+                && data.starts_with(AutomationInstallation::DISCRIMINATOR)
+            {
+                let installation = AutomationInstallation::try_deserialize(&mut &data[..])?;
+                require!(
+                    installation.pool == pool
+                        && installation.status == AutomationInstallationStatus::Active,
+                    ComfiError::InvalidAutomationInstallation
+                );
+                require_keys_eq!(
+                    installation.usdc_spender(info.key()),
+                    member,
+                    ComfiError::ProposalTargetMismatch
+                );
+                return Ok((Some(info.key()), installation.edit_revision));
+            }
+            require_keys_eq!(info.key(), member, ComfiError::ProposalTargetMismatch);
+            let target = Member::try_deserialize(&mut &data[..])?;
+            require!(
+                target.pool == pool && target.status == MemberStatus::Active,
+                ComfiError::MemberNotActive
+            );
+            return Ok((None, target.joined_cycle));
+        }
+        ProposalAction::InstallAutomation { installation, .. }
+        | ProposalAction::ConfigureAutomation { installation, .. }
+        | ProposalAction::InvokeAutomation { installation, .. }
+        | ProposalAction::UninstallAutomation { installation } => {
+            let info = first()?;
+            require_keys_eq!(info.key(), installation, ComfiError::ProposalTargetMismatch);
+            require_keys_eq!(
+                *info.owner,
+                crate::ID,
+                ComfiError::InvalidAutomationInstallation
+            );
+            let link = AutomationInstallation::try_deserialize(&mut &info.try_borrow_data()?[..])?;
+            require!(link.pool == pool, ComfiError::InvalidAutomationInstallation);
+            let binding = matches!(action, ProposalAction::UninstallAutomation { .. })
+                .then_some(link.originating_proposal);
+            return Ok((binding, link.edit_revision));
+        }
+        _ => {}
     }
-    let ProposalAction::SetSpenderLimit { member, .. } = action else {
-        return Ok(None);
-    };
-    if accounts.is_empty() {
-        return Ok(None);
-    }
-    let [info] = accounts else {
-        return err!(ComfiError::InvalidAutomationInstallation);
-    };
-    require_keys_eq!(
-        *info.owner,
-        crate::ID,
-        ComfiError::InvalidAutomationInstallation
-    );
-    let installation = AutomationInstallation::try_deserialize(&mut &info.try_borrow_data()?[..])?;
-    require!(
-        installation.pool == pool && installation.status == AutomationInstallationStatus::Active,
-        ComfiError::InvalidAutomationInstallation
-    );
-    require_keys_eq!(
-        installation.usdc_spender(info.key()),
-        member,
-        ComfiError::ProposalTargetMismatch
-    );
-    Ok(Some(info.key()))
+    Ok((None, 0))
 }
 
 fn require_due(pool: &Pool, proposal: &Proposal, cutoff: i64) -> Result<()> {
@@ -100,7 +139,7 @@ pub(crate) fn rollover_governance<'info>(
         }
         ProposalAction::ConfigurationModification { .. } => {
             require!(accounts.is_empty(), ComfiError::ProposalTargetMismatch);
-            stage_configuration(pool, proposal)?;
+            return crate::terms::stage_configuration(pool, proposal);
         }
         ProposalAction::AdmitMember {
             candidate_wallet,
@@ -141,7 +180,10 @@ pub(crate) fn rollover_governance<'info>(
             writable(target, member)?;
             let mut target = Account::<Member>::try_from(target)?;
             require_keys_eq!(target.pool, pool.key(), ComfiError::Unauthorized);
-            if target.status != MemberStatus::Active || target.closure_claimed {
+            if target.status != MemberStatus::Active
+                || target.closure_claimed
+                || target.joined_cycle != proposal.terms.target_version
+            {
                 return Ok(false);
             }
             stage_eviction(pool, &mut target, member)?;
@@ -229,7 +271,9 @@ fn rollover_limit<'info>(
             pool.key(),
             ComfiError::InvalidAutomationInstallation
         );
-        if !eligible_provider(&installation, key, spender, program, data)? {
+        if !eligible_provider(&installation, key, spender, program, data)?
+            || installation.edit_revision != proposal.terms.target_version
+        {
             return Ok(false);
         }
     } else {
@@ -243,7 +287,10 @@ fn rollover_limit<'info>(
         }
         require!(info.is_writable, ComfiError::Unauthorized);
         let mut member = Account::<Member>::try_from(info)?;
-        if member.pool != pool_key || member.status != MemberStatus::Active {
+        if member.pool != pool_key
+            || member.status != MemberStatus::Active
+            || member.joined_cycle != proposal.terms.target_version
+        {
             return Ok(false);
         }
         if member.role == MemberRole::Member {
@@ -501,11 +548,13 @@ mod tests {
             member: spender,
             cap: 30,
         };
-        f.proposal.action_binding = bind_action(
+        let (binding, version) = bind_action(
             f.pool.key(),
             f.proposal.action,
             std::slice::from_ref(&installation),
         )?;
+        f.proposal.action_binding = binding;
+        f.proposal.terms.target_version = version;
         assert_eq!(f.proposal.action_binding, Some(installation.key()));
         assert_eq!(
             bind_action(
@@ -569,6 +618,8 @@ mod tests {
             f.pool.ensure_cycle_current().unwrap_err(),
             ComfiError::CycleRollRequired.into()
         );
+        f.proposal.terms =
+            crate::ProposalTerms::bind(&f.pool, f.proposal.action, Default::default(), 0)?;
         f.pool.is_locked = true;
         assert_eq!(
             f.execute(vec![]).unwrap_err(),

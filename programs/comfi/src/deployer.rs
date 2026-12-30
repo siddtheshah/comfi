@@ -65,6 +65,7 @@ pub fn validate_create_pool(paused_new_pools: bool, args: &CreatePoolArgs) -> Re
     )?;
     #[cfg(not(any(test, feature = "testing")))]
     require!(!args.testing_enabled, ComfiError::TestingNotEnabled);
+    require!(args.member_obligation_amount > 0, ComfiError::InvalidAmount);
     if args.initial_deposit >= args.member_obligation_amount {
         let excess = args.initial_deposit
             .checked_sub(args.member_obligation_amount)
@@ -504,6 +505,15 @@ mod tests {
         args.vote_threshold = 10_001;
         let err = validate_create_pool(false, &args).unwrap_err();
         assert_eq!(err, ComfiError::InvalidVoteThreshold.into());
+    }
+
+    #[test]
+    fn creation_rejects_zero_obligation_even_with_zero_deposit() {
+        let mut args = valid_args();
+        args.member_obligation_amount = 0;
+        args.minimum_deposit = 0;
+        args.initial_deposit = 0;
+        assert_eq!(validate_create_pool(false, &args).unwrap_err(), ComfiError::InvalidAmount.into());
     }
 
     #[test]
