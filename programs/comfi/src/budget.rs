@@ -172,7 +172,7 @@ impl Budget {
                 && self.requested == p.due_amount
                 && self.first == c.liability_tail
                 && self.end.checked_sub(self.first) == Some(self.distinct)
-                && c.outstanding == u128::from(pool.withdrawal_reserve)
+                && c.reserves_match(pool)
                 && p.withdrawals_funded.is_none(),
             ComfiError::IncompleteWithdrawalScan
         );
@@ -209,7 +209,7 @@ impl Budget {
                 .checked_add(self.charges)
                 .ok_or(ComfiError::MathOverflow)?;
             pool.withdrawal_reserve = total;
-            c.outstanding = u128::from(total);
+            c.outstanding += u128::from(amount); // bounded by checked combined total
             c.benefits = c
                 .benefits
                 .checked_add(self.charges)
@@ -217,6 +217,10 @@ impl Budget {
             p.withdrawal_reserve = amount;
             p.outstanding_amount = amount;
             p.outstanding_requests = self.distinct;
+            // Acceptance commits each distinct request. Neither the result
+            // pass nor a later transfer can add another withdrawal unit.
+            p.pending_operations = p.pending_operations.checked_add(self.distinct)
+                .ok_or(ComfiError::MathOverflow)?;
             self.reserved = amount;
         } else {
             p.failed_requests = self.distinct;
@@ -499,10 +503,10 @@ impl RolloverProgress {
         match b.decision {
             Staging => return err!(ComfiError::IncompleteWithdrawalScan),
             Accepted => {
-                self.pending_operations = self
-                    .pending_operations
-                    .checked_add(1)
-                    .ok_or(ComfiError::MathOverflow)?;
+                if !matches!(p.action, ProposalAction::ApproveWithdrawal { .. }) {
+                    self.pending_operations = self.pending_operations.checked_add(1)
+                        .ok_or(ComfiError::MathOverflow)?;
+                }
                 p.executed();
             }
             Deferred => p.unavailable(self.ending_cycle, ExecutionReason::Unavailable)?,
@@ -714,6 +718,7 @@ mod tests {
             assert_eq!(c.liability_tail, 4);
             if cash == 110 {
                 assert_eq!(b.decision, BudgetDecision::Accepted);
+                assert_eq!(p.pending_operations, 2);
                 assert_eq!(
                     (
                         p.outstanding_requests,

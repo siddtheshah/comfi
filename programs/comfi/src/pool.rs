@@ -775,6 +775,7 @@ pub struct Pool {
     pub pending_rebate_rate: u64,
     pub pending_rebate_cap: u64,
     pub scanning_withdrawals: bool,
+    /// Combined unpaid withdrawals and earned rebates. Control keeps the split.
     pub withdrawal_reserve: u64,
     /// Executable withdrawals, including approvals blocked by locks or delays.
     pub pending_approvals: u64,
@@ -11003,6 +11004,13 @@ pub(crate) mod tests {
 
     #[test]
     fn publication_reloads_each_checkpoint_and_rolls_back_failed_final_batch() -> Result<()> {
+        for cap in [0, 7] {
+            verify_publication(cap)?;
+        }
+        Ok(())
+    }
+
+    fn verify_publication(cap: u64) -> Result<()> {
         use crate::{publication::Published, Checkpoint, Control, RolloverPhase, TransitionOwner};
         use crate::pool::pool_handlers::{finish_cycle_rollover, start_cycle_rollover};
         let [key, first, second] = std::array::from_fn(|_| Pubkey::new_unique());
@@ -11013,6 +11021,8 @@ pub(crate) mod tests {
         };
         let mut root = create_test_pool();
         root.testing_enabled = false;
+        root.rebate_rate = 3;
+        root.rebate_cap = cap;
         root.member_count = 2;
         root.total_conferred_capital = 100;
         root.total_non_conferred_capital = 50;
@@ -11086,6 +11096,24 @@ pub(crate) mod tests {
         }
         assert_eq!(p.phase, RolloverPhase::Completion);
         let last = expected(&c);
+        assert_eq!((p.pending_operations, p.reserved_rebate), (4, cap));
+        // Recovery discards the working image. The committed pool above
+        // still has the original benefit basis and owes no planned rebate.
+        assert_eq!((pool.withdrawal_reserve, c.rebate_reserve), (0, 0));
+        let cranker = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let finish = |p: &mut RolloverProgress, pool: &mut Pool, c: &mut Control| -> Result<()> {
+            if cap == 0 {
+                return p.finish_without_rebate(pool);
+            }
+            assert_eq!(p.earn(pool, c, cranker, mint, 20).err().unwrap(),
+                ComfiError::WithdrawalReserveProtected.into());
+            let earned = p.earn(pool, c, cranker, mint, 140)?;
+            assert_eq!((earned.cranker, earned.mint, earned.amount, earned.paid), (cranker, mint, cap, false));
+            assert_eq!(p.earn(pool, c, cranker, mint, 140).err().unwrap(),
+                ComfiError::InvalidRolloverProgress.into());
+            Ok(())
+        };
         for failure in 0..5 {
             // Run on a copy just like the transaction runtime. Discard all
             // attempted writes, retaining prior pool, member and progress bytes.
@@ -11094,7 +11122,7 @@ pub(crate) mod tests {
             let (mut progress, mut control) = (p.clone(), c.clone());
             control.enter(key, &mut working, &mut progress, last, 140, 2000)?;
             let view = Published::begin(&mut working, &mut progress, &mut control)?;
-            progress.finish_without_rebate(&mut working)?;
+            finish(&mut progress, &mut working, &mut control)?;
             match failure {
                 0 => working.total_conferred_capital += 1,
                 1 => progress.ready_count = 1,
@@ -11109,10 +11137,13 @@ pub(crate) mod tests {
         }
         c.enter(key, &mut pool, &mut p, last, 140, 2000)?;
         let view = Published::begin(&mut pool, &mut p, &mut c)?;
-        p.finish_without_rebate(&mut pool)?;
+        finish(&mut p, &mut pool, &mut c)?;
         view.finish(&mut pool, &mut p, &mut c, Some(&mut snapshot))?;
         c.checkpoint(&pool, &p)?;
         assert!(c.owner == TransitionOwner::Open && p.staged_pool.is_empty());
+        assert_eq!((p.last_completed_operations, p.last_rebate_paid, p.reserved_rebate), (4, 0, 0));
+        assert_eq!((pool.withdrawal_reserve, c.rebate_reserve, c.outstanding), (cap, u128::from(cap), 0));
+        assert_eq!(pool.cumulative_benefit_per_member, benefit + u128::from(cap) * BENEFIT_SCALE);
         assert_eq!((pool.ballot.sequence, pool.ballot.winning_deadline), (1, 3_000));
         assert_eq!((pool.electorate.version, c.roster_version, c.contributors, c.funded), (2, 2, 1, 1));
         assert_eq!((pool.current_cycle, pool.cycle_started_at, pool.member_count, pool.member_obligation_amount), (1, 1000, 1, 30));

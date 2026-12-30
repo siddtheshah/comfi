@@ -65,6 +65,10 @@ pub struct Control {
 impl Control {
     pub const SPACE: usize = 512;
     pub const SEED: &'static [u8] = b"control";
+    pub(crate) fn reserves_match(&self, pool: &Pool) -> bool {
+        self.outstanding.checked_add(self.rebate_reserve) == Some(u128::from(pool.withdrawal_reserve))
+    }
+
     pub(crate) fn initialize(&mut self, pool: Pubkey, bump: u8) {
         self.pool = pool;
         self.schema = 1;
@@ -82,6 +86,7 @@ impl Control {
     ) -> Result<()> {
         require!(
             self.schema == 1
+                && self.reserves_match(pool)
                 && self.pool == key
                 && expected.owner == self.owner
                 && expected.transition == self.transition

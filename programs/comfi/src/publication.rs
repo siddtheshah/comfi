@@ -183,6 +183,7 @@ impl Published {
             governance_voters: p.governance_voters,
             closure_voters: p.closure_voters,
         });
+        p.reserved_rebate = 0;
         p.staged_pool.clear();
         pool.electorate.advance()?;
         c.roster_version = pool.electorate.version;
@@ -216,11 +217,12 @@ impl Published {
                 && next.ballot.sequence == c.ballot_sequence
                 && next.voting_member_count <= next.funded_member_count
                 && next.head_member.is_none() == (next.member_count == 0)
-                && next.withdrawal_reserve == self.root.withdrawal_reserve
-                && u128::from(next.withdrawal_reserve) == c.outstanding
-                && next.withdrawal_reserve >= p.outstanding_amount
+                && self.root.withdrawal_reserve.checked_add(p.reserved_rebate) == Some(next.withdrawal_reserve)
+                && c.reserves_match(next)
+                && c.outstanding >= u128::from(p.outstanding_amount)
+                && next.total_conferred_capital >= next.withdrawal_reserve
                 && next.total_escrowed_surplus <= next.total_non_conferred_capital
-                && capital(&self.root) == capital(next) + u128::from(p.last_rebate_paid)
+                && capital(&self.root) == capital(next)
                 && p.planned_operations == Some(p.last_completed_operations)
                 && p.paid_amount.checked_add(p.outstanding_amount) == Some(p.withdrawal_reserve)
                 && p.failed_amount.checked_add(u128::from(p.withdrawal_reserve)) == Some(p.due_amount)

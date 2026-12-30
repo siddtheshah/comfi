@@ -2,14 +2,14 @@
 //! No caller-supplied count, price, target or timestamp authorizes a payout.
 use crate::{
     pool::{
-        pool_handlers::tally_batch, transfer_from_pool_vault, Member, MemberStatus, ProposalAction,
+        pool_handlers::tally_batch, Member, MemberStatus, ProposalAction,
         WithdrawalRequest, WithdrawalStatus,
     },
     ComfiError, Pool, Proposal, ProposalState, RollCycle, RolloverInventory, RolloverPhase,
     RolloverProgress, WithdrawalFailure,
 };
 use anchor_lang::prelude::*;
-use anchor_spl::token::{Token, TokenAccount};
+use anchor_spl::token::TokenAccount;
 
 impl RolloverProgress {
     pub(crate) fn start_actions(&mut self) {
@@ -364,8 +364,8 @@ impl RolloverProgress {
     fn publish(&mut self) {
         self.last_completed_operations = self.pending_operations;
         self.last_completed_cycle = Some(self.ending_cycle);
-        self.last_rebate_paid = self.reserved_rebate;
-        self.reserved_rebate = 0;
+        // Payment is independent. Keep the plan through Published::verify.
+        self.last_rebate_paid = 0;
         self.pending_operations = 0;
         self.active = false;
         self.phase = RolloverPhase::Completed;
@@ -418,30 +418,53 @@ impl RolloverProgress {
                 progress.finish_without_rebate(pool)?;
             }
             RolloverPhase::Completion => {
-                let [to, token] = ctx.remaining_accounts else {
+                let [info] = ctx.remaining_accounts else {
                     return err!(ComfiError::InvalidWithdrawalAccount);
                 };
-                let recipient = Account::<TokenAccount>::try_from(to)?;
-                let program = Program::<Token>::try_from(token)?;
-                require!(
-                    rebate > 0
-                        && progress.planned_operations == Some(progress.pending_operations)
-                        && progress.fundable_at_completion()? == rebate
-                        && net - pool.withdrawal_reserve >= pool.total_non_conferred_capital
-                        && vault.owner == pool.key()
-                        && recipient.mint == vault.mint
-                        && recipient.owner == ctx.accounts.cranker.key()
-                        && to.is_writable
-                        && *to.key != vault.key(),
-                    ComfiError::InvalidWithdrawalAccount
-                );
-                transfer_from_pool_vault(&program, vault, &recipient, pool, rebate)?;
-                progress.publish();
+                require_keys_eq!(vault.owner, pool.key(), ComfiError::InvalidVault);
+                let payer = &ctx.accounts.cranker;
+                let receipt = progress.earn(pool, &mut ctx.accounts.control, payer.key(), vault.mint, vault.amount)?;
+                receipt.create(payer, info)?;
             }
             _ => return err!(ComfiError::InvalidRolloverProgress),
         }
         pool.scanning_withdrawals = progress.active;
         Ok(())
+    }
+
+    /// Convert the working deduction into a protected liability. Closure
+    /// weights already used net capital. Restoring gross and reserving the
+    /// same amount keeps that basis stable until the actual token transfer.
+    pub(crate) fn earn(
+        &mut self, pool: &mut Pool, c: &mut crate::Control, cranker: Pubkey, mint: Pubkey, balance: u64,
+    ) -> Result<crate::Rebate> {
+        let amount = self.reserved_rebate;
+        require!(
+            self.active && self.phase == RolloverPhase::Completion && amount > 0
+                && self.is_successor(pool) && pool.scanning_withdrawals && pool.rollover_cursor.is_none()
+                && c.transition != 0 && c.pool == self.pool && c.phase == self.phase
+                && c.operations == self.pending_operations
+                && self.planned_operations == Some(self.pending_operations)
+                && self.fundable_at_completion()? == amount,
+            ComfiError::InvalidRolloverProgress
+        );
+        let reserve = pool.withdrawal_reserve.checked_add(amount).ok_or(ComfiError::MathOverflow)?;
+        require!(
+            c.reserves_match(pool)
+                && balance.checked_sub(pool.total_non_conferred_capital).is_some_and(|cash| cash >= reserve)
+                && pool.total_conferred_capital >= pool.withdrawal_reserve,
+            ComfiError::WithdrawalReserveProtected
+        );
+        pool.total_conferred_capital = pool.total_conferred_capital.checked_add(amount)
+            .ok_or(ComfiError::MathOverflow)?;
+        pool.withdrawal_reserve = reserve;
+        c.rebate_reserve += u128::from(amount); // bounded by checked combined reserve
+        self.publish();
+        pool.scanning_withdrawals = false;
+        Ok(crate::Rebate {
+            pool: self.pool, transition: c.transition, cycle: self.ending_cycle,
+            cranker, mint, amount, paid: false,
+        })
     }
 
     fn fundable_at_completion(&self) -> Result<u64> {

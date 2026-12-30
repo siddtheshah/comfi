@@ -149,6 +149,11 @@ pub mod comfi {
         rollover::scan_batch(ctx, page, cursor, expected)
     }
 
+    /// Anyone may pay an earned rebate to the completing cranker.
+    pub fn collect_rebate(ctx: Context<CollectRebate>) -> Result<()> {
+        payments::collect(ctx)
+    }
+
     /// Anyone may pay an accepted request, including while locked or closing.
     pub fn settle_withdrawal(ctx: Context<SettleWithdrawal>) -> Result<()> {
         payments::settle(ctx)

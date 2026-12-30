@@ -86,8 +86,8 @@ impl Liability {
         );
         require!(
             b.paid.checked_add(b.reserved).map(u128::from) == Some(b.requested)
-                && b.reserved <= pool.withdrawal_reserve
-                && c.outstanding == u128::from(pool.withdrawal_reserve),
+                && u128::from(b.reserved) <= c.outstanding
+                && c.reserves_match(pool),
             ComfiError::WithdrawalReserveProtected
         );
         let remaining = b
@@ -116,34 +116,8 @@ impl Liability {
                 ComfiError::InvalidRolloverProgress
             );
         }
-        require!(
-            pool.total_conferred_capital >= pool.withdrawal_reserve,
-            ComfiError::WithdrawalReserveProtected
-        );
-        if !p.staged_pool.is_empty() {
-            require!(
-                p.active && c.staged_version == c.transition && p.staged_pool.len() == Pool::SPACE,
-                ComfiError::InvalidRolloverProgress
-            );
-            // Leave the fixed-offset closure and configuration extensions intact.
-            let bytes = &mut p.staged_pool[..Pool::BASE_SPACE];
-            let mut staged = Pool::try_deserialize(&mut &bytes[..])?;
-            require!(
-                staged.id == pool.id
-                    && staged.vault == pool.vault
-                    && staged.global == pool.global
-                    && staged.bump == pool.bump
-                    && staged.withdrawal_reserve == pool.withdrawal_reserve
-                    && staged.total_conferred_capital >= staged.withdrawal_reserve,
-                ComfiError::InvalidRolloverProgress
-            );
-            staged.withdrawal_reserve -= self.amount;
-            staged.total_conferred_capital -= self.amount;
-            staged.try_serialize(&mut &mut bytes[..])?;
-        }
-        pool.total_conferred_capital -= self.amount;
-        pool.withdrawal_reserve -= self.amount;
-        c.outstanding = u128::from(pool.withdrawal_reserve);
+        release(pool, c, p, self.amount)?;
+        c.outstanding -= u128::from(self.amount);
         c.batch = batch;
         b.reserved = remaining;
         b.paid = paid;
@@ -157,6 +131,153 @@ impl Liability {
         r.status = WithdrawalStatus::Spent;
         Ok(())
     }
+}
+
+/// Both kinds of payments reduce gross capital and the combined reserve
+/// together, including in a later rollover's partially staged successor.
+fn release(pool: &mut Pool, c: &Control, p: &mut RolloverProgress, amount: u64) -> Result<()> {
+    require!(
+        pool.total_conferred_capital >= pool.withdrawal_reserve,
+        ComfiError::WithdrawalReserveProtected
+    );
+    if !p.staged_pool.is_empty() {
+        require!(
+            p.active && c.staged_version == c.transition && p.staged_pool.len() == Pool::SPACE,
+            ComfiError::InvalidRolloverProgress
+        );
+        // Leave the fixed-offset closure and configuration extensions intact.
+        let bytes = &mut p.staged_pool[..Pool::BASE_SPACE];
+        let mut staged = Pool::try_deserialize(&mut &bytes[..])?;
+        require!(
+            staged.id == pool.id
+                && staged.vault == pool.vault
+                && staged.global == pool.global
+                && staged.bump == pool.bump
+                && staged.withdrawal_reserve == pool.withdrawal_reserve
+                && staged.total_conferred_capital >= staged.withdrawal_reserve,
+            ComfiError::InvalidRolloverProgress
+        );
+        staged.withdrawal_reserve -= amount;
+        staged.total_conferred_capital -= amount;
+        staged.try_serialize(&mut &mut bytes[..])?;
+    }
+    pool.total_conferred_capital -= amount;
+    pool.withdrawal_reserve -= amount;
+    Ok(())
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Rebate {
+    pub pool: Pubkey,
+    pub transition: u64,
+    pub cycle: u64,
+    pub cranker: Pubkey,
+    pub mint: Pubkey,
+    pub amount: u64,
+    pub paid: bool,
+}
+
+impl Rebate {
+    pub const SEED: &'static [u8] = b"rebate";
+
+    pub(crate) fn create<'info>(
+        &self,
+        payer: &Signer<'info>,
+        info: &AccountInfo<'info>,
+    ) -> Result<()> {
+        let seeds = &[
+            Self::SEED,
+            self.pool.as_ref(),
+            &self.transition.to_le_bytes(),
+        ];
+        let (address, bump) = Pubkey::find_program_address(seeds, &crate::ID);
+        require!(
+            info.key() == address && info.is_writable && info.data_is_empty(),
+            ComfiError::InvalidWithdrawalAccount
+        );
+        governance::allocate(
+            payer,
+            info,
+            &[seeds[0], seeds[1], seeds[2], &[bump]],
+            8 + Self::INIT_SPACE,
+        )?;
+        self.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])
+    }
+
+    fn record(
+        &mut self,
+        pool: &mut Pool,
+        c: &mut Control,
+        p: &mut RolloverProgress,
+        owner: Pubkey,
+        balance: u64,
+    ) -> Result<()> {
+        require_keys_eq!(owner, self.cranker, ComfiError::RecipientMismatch);
+        require!(
+            !self.paid
+                && self.amount > 0
+                && self.transition > 0
+                && self.transition <= c.transition
+                && self.cycle < pool.current_cycle
+                && self.pool == p.pool
+                && self.pool == c.pool
+                && c.schema == 1,
+            ComfiError::InvalidWithdrawalAccount
+        );
+        require!(
+            c.reserves_match(pool)
+                && balance >= pool.withdrawal_reserve
+                && u128::from(self.amount) <= c.rebate_reserve,
+            ComfiError::WithdrawalReserveProtected
+        );
+        let batch = c.batch.checked_add(1).ok_or(ComfiError::MathOverflow)?;
+        release(pool, c, p, self.amount)?;
+        c.rebate_reserve -= u128::from(self.amount);
+        c.batch = batch;
+        if p.last_completed_cycle == Some(self.cycle) {
+            p.last_rebate_paid = self.amount;
+        }
+        self.paid = true;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct CollectRebate<'info> {
+    #[account(mut, seeds = [b"pool".as_ref(), &pool.id.to_le_bytes()], bump = pool.bump)]
+    pub pool: Box<Account<'info, Pool>>,
+    #[account(mut, has_one = pool, seeds = [Control::SEED, pool.key().as_ref()], bump = control.bump)]
+    pub control: Box<Account<'info, Control>>,
+    #[account(mut, has_one = pool, seeds = [RolloverProgress::SEED, pool.key().as_ref()], bump)]
+    pub progress: Box<Account<'info, RolloverProgress>>,
+    #[account(mut, has_one = pool, has_one = mint,
+        seeds = [Rebate::SEED, pool.key().as_ref(), &rebate.transition.to_le_bytes()], bump)]
+    pub rebate: Box<Account<'info, Rebate>>,
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(mut, address = pool.vault @ ComfiError::InvalidVault, token::mint = mint, token::authority = pool)]
+    pub vault: Box<Account<'info, TokenAccount>>,
+    #[account(mut, token::mint = mint, constraint = destination.key() != pool.vault @ ComfiError::RecipientMismatch)]
+    pub destination: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+}
+
+pub(crate) fn collect(ctx: Context<CollectRebate>) -> Result<()> {
+    let a = ctx.accounts;
+    a.rebate.record(
+        &mut a.pool,
+        &mut a.control,
+        &mut a.progress,
+        a.destination.owner,
+        a.vault.amount,
+    )?;
+    transfer_from_pool_vault(
+        &a.token_program,
+        &a.vault,
+        &a.destination,
+        &a.pool,
+        a.rebate.amount,
+    )
 }
 
 #[cfg(test)]
@@ -248,6 +369,79 @@ mod tests {
                 &mut self.p,
             )
         }
+    }
+
+    #[test]
+    fn rebate_and_withdrawal_can_settle_in_either_order_during_a_later_rollover() -> Result<()> {
+        for first in [false, true] {
+            let mut x = Claim::new()?;
+            x.pool.current_cycle = 9;
+            x.c.outstanding = 30;
+            x.c.rebate_reserve = 10;
+            x.p.last_completed_cycle = Some(8);
+            x.p.pending_operations = 3;
+            let owner = Pubkey::new_unique();
+            let mut r = Rebate {
+                pool: x.c.pool,
+                transition: 1,
+                cycle: 8,
+                cranker: owner,
+                mint: Pubkey::new_unique(),
+                amount: 10,
+                paid: false,
+            };
+            if !first {
+                x.record()?;
+            }
+            assert_eq!(
+                r.record(&mut x.pool, &mut x.c, &mut x.p, Pubkey::new_unique(), 100)
+                    .unwrap_err(),
+                ComfiError::RecipientMismatch.into()
+            );
+            assert_eq!(
+                r.record(&mut x.pool, &mut x.c, &mut x.p, owner, 19)
+                    .unwrap_err(),
+                ComfiError::WithdrawalReserveProtected.into()
+            );
+            assert!(!r.paid && x.c.rebate_reserve == 10 && x.p.last_rebate_paid == 0);
+            r.record(&mut x.pool, &mut x.c, &mut x.p, owner, 100)?;
+            if first {
+                x.record()?;
+            }
+            assert_eq!(
+                r.record(&mut x.pool, &mut x.c, &mut x.p, owner, 100)
+                    .unwrap_err(),
+                ComfiError::InvalidWithdrawalAccount.into()
+            );
+            assert_eq!(
+                (
+                    x.c.rebate_reserve,
+                    x.c.outstanding,
+                    x.pool.withdrawal_reserve
+                ),
+                (0, 10, 10)
+            );
+            assert_eq!(
+                (x.p.pending_operations, x.p.last_rebate_paid, x.c.benefits),
+                (3, 10, 77)
+            );
+            let staged = Pool::try_deserialize(&mut &x.p.staged_pool[..])?;
+            assert_eq!(
+                (staged.total_conferred_capital, staged.withdrawal_reserve),
+                (75, 10)
+            );
+            // Simulate recovery by dropping the working image and sealing the root.
+            x.pool.enter_closure();
+            x.pool.snapshot_closure_vault(70);
+            assert_eq!(
+                (
+                    x.pool.closing_vault_basis,
+                    x.pool.closing_conferred_pool_capital
+                ),
+                (60, 60)
+            );
+        }
+        Ok(())
     }
 
     #[test]

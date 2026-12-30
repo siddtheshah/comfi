@@ -167,3 +167,27 @@ Use the committed pool as the authoritative source between transitions.
 Before upgrading existing deployments, 11.12 must migrate the old fixed
 offsets and any staged images, initialize voter counts and history, and
 normalize legacy approvals. New closure votes use the independent path.
+
+### Rebate accounting (11.08)
+
+A distinct approved withdrawal counts once when the budget irrevocably
+accepts it. This replaces ADR 0010's paid-only rule. The results pass,
+later transfers and retries add no withdrawal units. Payment order cannot
+change the cycle's operation count. Apply the ending rate and cap once,
+after reserving the entire accepted amount.
+
+The existing pool withdrawal reserve holds the sum of Control's outstanding
+withdrawals and earned rebates. Subtract that sum once from gross conferred
+capital and available cash. Before publication only the working pool has
+the provisional benefit and capital deduction. Discarding it at recovery
+leaves earlier earned rebates and accepted withdrawal charges intact.
+
+For a positive rebate, completion takes one writable PDA derived from
+`["rebate", pool, transition as u64 LE]`. Publication restores gross capital
+and reserves the same amount, preserving the net closure basis. It records
+the signing cranker and vault mint without a transfer. Anyone can call
+`collectRebate` with a matching token account owned by that cranker.
+Collection atomically reduces gross capital and reserve in all live images
+and marks the receipt paid. A failed transfer leaves the receipt unpaid.
+`last_rebate_paid` reflects collection only for the latest completed cycle.
+Zero or unfundable rebates need no PDA.
