@@ -342,8 +342,9 @@ impl AutomationInstallation {
 
 #[derive(Accounts)]
 pub struct AttemptAutomation<'info> {
+    #[account(mut)]
     pub pool: Box<Account<'info, Pool>>,
-    #[account(has_one=pool,seeds=[Control::SEED,pool.key().as_ref()],bump=control.bump)]
+    #[account(mut,has_one=pool,seeds=[Control::SEED,pool.key().as_ref()],bump=control.bump)]
     pub control: Box<Account<'info, Control>>,
     #[account(has_one=pool,seeds=[RolloverProgress::SEED,pool.key().as_ref()],bump)]
     pub progress: Box<Account<'info, RolloverProgress>>,
@@ -411,13 +412,15 @@ pub(crate) fn attempt<'info>(
         &a.receipt,
         expected,
     )?;
+    let now = Clock::get()?.unix_timestamp;
+    a.control.check_attempt(&a.pool, now)?;
     resolve_automation(
         &a.pool,
         &mut a.proposal,
         &mut a.installation,
         &mut a.receipt,
         ctx.remaining_accounts,
-        Clock::get()?.unix_timestamp,
+        now,
     )
 }
 
@@ -866,7 +869,7 @@ mod tests {
             work_cursor: 4,
             ..Default::default()
         };
-        let c = Control {
+        let mut c = Control {
             schema: 1,
             phase: progress.phase,
             owner: TransitionOwner::Rollover,
@@ -894,7 +897,9 @@ mod tests {
             a.check_ticket(21, 1).unwrap_err(),
             ComfiError::EarlierProposalRequired.into()
         );
+        pool.ballot.winning_deadline = 300;
         for now in [200, 4599, 4600] {
+            c.check_attempt(&pool, now)?;
             assert_eq!(
                 resolve_automation(&pool, &mut p, &mut a, &mut r, &[], now).unwrap_err(),
                 ComfiError::InvalidAutomationSpec.into()
@@ -904,6 +909,8 @@ mod tests {
             assert_eq!(p.state, ProposalState::Executable);
             assert_eq!(p.terms.runtime.successor_due, None);
         }
+        assert_eq!((c.queued_boundary, c.recovery_at, c.work_cursor), (21, 14700, 4));
+        assert_eq!(c.check_attempt(&pool, 14700).unwrap_err(), ComfiError::RolloverRecoveryDue.into());
         let mut q = vote(b.key())?;
         q.action = ProposalAction::UninstallAutomation {
             installation: b.key(),

@@ -467,9 +467,11 @@ pub struct ExecuteClosePool<'info> {
     #[account(seeds = [b"global"], bump = global.bump)]
     pub global: Account<'info, GlobalConfig>,
     #[account(mut, has_one = global)]
-    pub pool: Account<'info, Pool>,
+    pub pool: Box<Account<'info, Pool>>,
     #[account(mut, has_one = pool)]
-    pub proposal: Account<'info, Proposal>,
+    pub proposal: Box<Account<'info, Proposal>>,
+    #[account(mut, has_one = pool, seeds = [crate::Control::SEED, pool.key().as_ref()], bump = control.bump)]
+    pub control: Box<Account<'info, crate::Control>>,
     #[account(mut, address = pool.vault @ ComfiError::InvalidVault)]
     pub vault: Option<Account<'info, TokenAccount>>,
 }
@@ -2250,6 +2252,8 @@ fn roll_batch<'info>(mut ctx: Context<'info, RollCycle<'info>>, expected: crate:
     require!(accounts.pool.to_account_info().data_len() >= Pool::SPACE, ComfiError::ClosureClaimsMigrationRequired);
     accounts.control.enter(accounts.pool.key(), &mut accounts.pool, &mut accounts.progress,
         expected, accounts.vault.amount, Clock::get()?.unix_timestamp)?;
+    require!(atomic_advance.unwrap_or(1) == 1 || accounts.control.queued_boundary == 0,
+        ComfiError::ClosurePending);
     let published = crate::publication::Published::begin(&mut accounts.pool, &mut accounts.progress, &mut accounts.control)?;
     apply_batch(&mut ctx, atomic_advance, testing)?;
     let a = &mut ctx.accounts;
@@ -2399,6 +2403,8 @@ pub fn test_finalize_proposal(ctx: Context<TestFinalizeProposal>) -> Result<()> 
     ctx.accounts.pool.ensure_testing_enabled()?;
     ctx.accounts.pool.ensure_cycle_current()?;
     let clock = Clock::get()?;
+    // Legacy closure finalization needs the canonical control lock.
+    require!(ctx.accounts.proposal.action != ProposalAction::ClosePool, ComfiError::LegacyClosureRequired);
     let proposal = &mut ctx.accounts.proposal;
     require!(
         proposal.state == ProposalState::Open || proposal.state == ProposalState::Queued,
@@ -2648,6 +2654,9 @@ pub fn vote(ctx: Context<Vote>, approve: bool) -> Result<()> {
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
     pool.ensure_cycle_current()?;
     let proposal = &mut ctx.accounts.proposal;
+    if proposal.action == ProposalAction::ClosePool {
+        require!(Clock::get()?.unix_timestamp < proposal.deadline, ComfiError::VotingClosed);
+    }
     let voter = &mut ctx.accounts.voter;
     require!(voter.status == MemberStatus::Active, ComfiError::MemberNotActive);
     if pool.is_locked {
@@ -2756,13 +2765,10 @@ pub fn finalize_proposal(ctx: Context<FinalizeProposal>) -> Result<()> {
     let pool = &ctx.accounts.pool;
     pool.ensure_not_closing()?;
     pool.ensure_cycle_current()?;
+    // Legacy closure finalization needs the canonical control lock.
+    require!(ctx.accounts.proposal.action != ProposalAction::ClosePool, ComfiError::LegacyClosureRequired);
     let proposal = &mut ctx.accounts.proposal;
-    if pool.is_locked {
-        require!(
-            proposal.action == ProposalAction::ClosePool,
-            ComfiError::PoolLocked
-        );
-    }
+    pool.ensure_not_locked()?;
     require!(
         proposal.state == ProposalState::Open || proposal.state == ProposalState::Queued,
         ComfiError::ProposalNotOpen
@@ -2809,32 +2815,49 @@ pub fn finalize_proposal(ctx: Context<FinalizeProposal>) -> Result<()> {
 }
 
 pub fn execute_close_pool(ctx: Context<ExecuteClosePool>) -> Result<()> {
-    execute_close_proposal(
-        &mut ctx.accounts.pool,
-        &mut ctx.accounts.proposal,
-        ctx.accounts.vault.as_ref().map(|vault| vault.amount),
-    )
+    let a = ctx.accounts;
+    a.proposal.verify_address(&a.proposal.key())?;
+    execute_close_proposal(&mut a.pool, &mut a.proposal, &mut a.control,
+        Clock::get()?.unix_timestamp, ctx.remaining_accounts)
 }
 
+// Existing approved votes have a stored absolute timelock. Unfinished
+// legacy elections keep their weighted tally and use the stored deadline
+// as a finite fallback, even if an active rollover cannot advance cycles.
 pub(super) fn execute_close_proposal(
     pool: &mut Pool,
     proposal: &mut Proposal,
-    vault_balance: Option<u64>,
+    control: &mut crate::Control,
+    now: i64,
+    history: &[AccountInfo],
 ) -> Result<()> {
     pool.ensure_not_closing()?;
-    require!(pool.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
-    pool.ensure_cycle_current()?;
-    assert_executable(proposal, pool)?;
-    match proposal.action {
-        ProposalAction::ClosePool => {}
-        _ => return err!(ComfiError::WrongProposalAction),
+    require!(proposal.action == ProposalAction::ClosePool, ComfiError::WrongProposalAction);
+    let unfinished = matches!(proposal.state, ProposalState::Open | ProposalState::Queued);
+    if unfinished {
+        let electorate = finalization_electorate(control.pool, pool, proposal, history)?;
+        let passed = proposal.is_passed(electorate)?;
+        let expired = now >= proposal.deadline;
+        require!(expired || (pool.current_cycle >= proposal.voting_cycle
+            && proposal.execution_mode == ExecutionMode::ThresholdMet && passed),
+            ComfiError::VotingStillOpen);
+        if !passed {
+            proposal.state = ProposalState::Rejected;
+            return Ok(());
+        }
+        let approval = if expired { proposal.deadline } else { now };
+        proposal.executable_after = approval.checked_add(pool.timelock_seconds)
+            .ok_or(ComfiError::MathOverflow)?;
+        proposal.executable_cycle = pool.current_cycle.checked_add(pool.proposal_execution_delay_cycles)
+            .ok_or(ComfiError::MathOverflow)?;
+        proposal.state = ProposalState::Executable;
     }
-    require!(pool.withdrawal_reserve == 0 && pool.pending_approvals == 0, ComfiError::WithdrawalReserveProtected);
-    pool.enter_closure();
-    if let Some(balance) = vault_balance {
-        pool.snapshot_closure_vault(balance);
+    control.legacy_request(pool, proposal, now)?;
+    // Do not invalidate an already counted inventory item. Its action
+    // batch or subsequent closure reconciliation retires it instead.
+    if unfinished || control.owner != crate::TransitionOwner::Rollover {
+        proposal.state = ProposalState::Executed;
     }
-    proposal.state = ProposalState::Executed;
     Ok(())
 }
 
@@ -10155,7 +10178,7 @@ pub(crate) mod tests {
             second.action = ProposalAction::ClosePool;
             second.state = ProposalState::Executable;
             assert_eq!(
-                pool_handlers::execute_close_proposal(&mut pool, &mut second, Some(60)).unwrap_err(),
+                pool_handlers::execute_close_proposal(&mut pool, &mut second, &mut crate::Control::default(), 60, &[]).unwrap_err(),
                 ComfiError::PoolIsClosing.into()
             );
             assert!(second.state == ProposalState::Executable);
@@ -11003,14 +11026,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn winning_deadline_selects_one_boundary_before_acquisition() -> Result<()> {
+        use crate::{Checkpoint, Control, TransitionOwner};
+        let key = Pubkey::new_unique();
+        let mut pool = create_test_pool();
+        pool.testing_enabled = false;
+        pool.ballot.winning_deadline = 999;
+        pool.ballot.notice_seconds = 20;
+        let mut c = Control::default();
+        c.initialize(key, 1);
+        let mut progress = RolloverProgress::default();
+        let start = Checkpoint { owner: c.owner, phase: c.phase, transition: 0, cycle: 0, batch: 0 };
+        assert_eq!(c.clone().enter(key, &mut pool, &mut progress, start, 0, 5000).unwrap_err(),
+            ComfiError::ClosurePending.into());
+        let mut immediate = pool.clone();
+        let mut sealed = c.clone();
+        sealed.request_closure(&mut immediate, 5000)?;
+        assert!(sealed.owner == TransitionOwner::Closure && immediate.is_closing);
+        assert_eq!((sealed.queued_boundary, sealed.recovery_at, sealed.notice_end), (0, 0, 1019));
+
+        pool.ballot.winning_deadline = 1000;
+        assert_eq!(pool.ensure_cycle_current_at(1000).unwrap_err(), ComfiError::ClosurePending.into());
+        assert_eq!(c.clone().enter(key, &mut pool, &mut progress, start, 0, 15400).unwrap_err(),
+            ComfiError::RolloverRecoveryDue.into());
+        c.request_closure(&mut pool, 5000)?;
+        assert_eq!((c.queued_boundary, c.recovery_at, c.notice_end), (1, 15400, 1020));
+        c.enter(key, &mut pool, &mut progress, start, 0, 10000)?;
+        assert_eq!((c.transition, c.boundary, c.cutoff), (1, 1000, 1000));
+        c.request_closure(&mut pool, 15399)?;
+        c.check_attempt(&pool, 15399)?;
+        assert_eq!(c.check_attempt(&pool, 15400).unwrap_err(), ComfiError::RolloverRecoveryDue.into());
+        c.queued_boundary += 1;
+        assert_eq!(c.check_attempt(&pool, 15399).unwrap_err(), ComfiError::InvalidRolloverProgress.into());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_closure_preserves_tally_timelock_and_elapsed_notice() -> Result<()> {
+        use crate::pool::pool_handlers::execute_close_proposal;
+        let key = Pubkey::new_unique();
+        let mut pool = create_test_pool();
+        pool.current_cycle = 2;
+        pool.proposal_execution_delay_cycles = 2;
+        let mut c = crate::Control::default();
+        c.initialize(key, 1);
+        let mut vote = deadline_proposal(key, 1, 1);
+        vote.action = ProposalAction::ClosePool;
+        assert_eq!(execute_close_proposal(&mut pool, &mut vote, &mut c, 999, &[]).unwrap_err(),
+            ComfiError::VotingStillOpen.into());
+        let mut loss = vote.clone();
+        execute_close_proposal(&mut pool, &mut loss, &mut c, 1500, &[])?;
+        assert!(loss.state == ProposalState::Rejected && c.queued_boundary == 0);
+        vote.yes_votes = 2;
+        execute_close_proposal(&mut pool, &mut vote, &mut c, 1500, &[])?;
+        assert_eq!((pool.ballot.winning_deadline, c.recovery_at, c.notice_end), (1000, 15400, 3000));
+        assert!(vote.state == ProposalState::Executed && !pool.is_closing);
+        let mut legacy = create_test_pool();
+        legacy.timelock_seconds = 3_000_000;
+        vote.executable_after = 3_000_500;
+        vote.state = ProposalState::Executable;
+        let mut other = crate::Control::default();
+        other.initialize(key, 1);
+        execute_close_proposal(&mut legacy, &mut vote, &mut other, 2000, &[])?;
+        assert!(legacy.is_closing);
+        assert_eq!(other.notice_end, vote.executable_after);
+
+        // Two whole cycles since W plus 300 seconds into the third.
+        // The two remaining cycles run from the last committed start.
+        let mut served = create_test_pool();
+        served.current_cycle = 2;
+        served.cycle_started_at = 2500;
+        vote.state = ProposalState::Executable;
+        vote.executable_after = 550;
+        vote.executable_cycle = 4;
+        let mut control = crate::Control::default();
+        control.initialize(key, 1);
+        execute_close_proposal(&mut served, &mut vote, &mut control, 2800, &[])?;
+        assert_eq!(control.notice_end, 4500);
+        Ok(())
+    }
+
+    #[test]
     fn publication_reloads_each_checkpoint_and_rolls_back_failed_final_batch() -> Result<()> {
         for cap in [0, 7] {
-            verify_publication(cap)?;
+            for win_step in [1, 3, 4, 5] {
+                verify_publication(cap, win_step)?;
+            }
         }
         Ok(())
     }
 
-    fn verify_publication(cap: u64) -> Result<()> {
+    fn verify_publication(cap: u64, win_step: usize) -> Result<()> {
         use crate::{publication::Published, Checkpoint, Control, RolloverPhase, TransitionOwner};
         use crate::pool::pool_handlers::{finish_cycle_rollover, start_cycle_rollover};
         let [key, first, second] = std::array::from_fn(|_| Pubkey::new_unique());
@@ -11049,15 +11155,14 @@ pub(crate) mod tests {
         p.due_amount = 10;
         p.withdrawal_reserve = 10;
         let benefit = pool.cumulative_benefit_per_member;
+        // Exercise W during planning, between members, at publication and after it.
+        pool.ballot = crate::BallotGuard { sequence: 1, roster_version: pool.electorate.version,
+            winning_deadline: 3_000, notice_seconds: 60 };
+        c.ballot_sequence = 1;
+        let time = |step| if step >= win_step { 3000 } else { 2000 };
         for step in 0..4 {
             if step > 0 {
-                c.enter(key, &mut pool, &mut p, expected(&c), 140, 2000)?;
-            }
-            if step == 3 {
-                // A threshold crossing after the first member batch must survive the swap.
-                pool.ballot = crate::BallotGuard { sequence: 1, roster_version: pool.electorate.version,
-                    winning_deadline: 3_000, notice_seconds: 60 };
-                c.ballot_sequence = 1;
+                c.enter(key, &mut pool, &mut p, expected(&c), 140, time(step))?;
             }
             let view = Published::begin(&mut pool, &mut p, &mut c)?;
             match step {
@@ -11120,7 +11225,7 @@ pub(crate) mod tests {
             let copy = make_info(key, info.try_borrow_data()?.to_vec());
             let mut working = Account::<Pool>::try_from(copy)?;
             let (mut progress, mut control) = (p.clone(), c.clone());
-            control.enter(key, &mut working, &mut progress, last, 140, 2000)?;
+            control.enter(key, &mut working, &mut progress, last, 140, time(4))?;
             let view = Published::begin(&mut working, &mut progress, &mut control)?;
             finish(&mut progress, &mut working, &mut control)?;
             match failure {
@@ -11135,12 +11240,22 @@ pub(crate) mod tests {
             assert!(p.active && pool.scanning_withdrawals && snapshot.electorate.is_none());
             assert_eq!(pool.current_cycle, 0);
         }
-        c.enter(key, &mut pool, &mut p, last, 140, 2000)?;
+        c.enter(key, &mut pool, &mut p, last, 140, time(4))?;
         let view = Published::begin(&mut pool, &mut p, &mut c)?;
         finish(&mut p, &mut pool, &mut c)?;
         view.finish(&mut pool, &mut p, &mut c, Some(&mut snapshot))?;
         c.checkpoint(&pool, &p)?;
-        assert!(c.owner == TransitionOwner::Open && p.staged_pool.is_empty());
+        assert!(p.staged_pool.is_empty());
+        if win_step <= 4 {
+            assert!(pool.is_closing && c.owner == TransitionOwner::Closure);
+            assert_eq!((c.queued_boundary, c.recovery_at, c.notice_end), (1, 17400, 3060));
+            c.request_closure(&mut pool, 18000)?;
+            let again = Checkpoint { cycle: 1, ..expected(&c) };
+            assert_eq!(c.enter(key, &mut pool, &mut p, again, 140, 18000).unwrap_err(),
+                ComfiError::PoolIsClosing.into());
+        } else {
+            assert!(!pool.is_closing && c.owner == TransitionOwner::Open);
+        }
         assert_eq!((p.last_completed_operations, p.last_rebate_paid, p.reserved_rebate), (4, 0, 0));
         assert_eq!((pool.withdrawal_reserve, c.rebate_reserve, c.outstanding), (cap, u128::from(cap), 0));
         assert_eq!(pool.cumulative_benefit_per_member, benefit + u128::from(cap) * BENEFIT_SCALE);

@@ -472,6 +472,7 @@ fn open_at(
 pub(crate) fn vote(ctx: Context<VoteClosure>, approve: bool) -> Result<()> {
     let a = ctx.accounts;
     a.ballot.validate(&a.pool, &a.control)?;
+    a.pool.ballot.check(Clock::get()?.unix_timestamp)?;
     let eligible =
         eligibility(&a.voter, &a.pool, a.ballot.roster_version)?.eligible(a.ballot.fallback);
     a.ballot.cast(
@@ -488,13 +489,10 @@ pub(crate) fn vote(ctx: Context<VoteClosure>, approve: bool) -> Result<()> {
 pub(crate) fn finalize(ctx: Context<FinalizeClosureBallot>) -> Result<()> {
     let a = ctx.accounts;
     a.ballot.validate(&a.pool, &a.control)?;
-    a.ballot.finalize(Clock::get()?.unix_timestamp)?;
+    let now = Clock::get()?.unix_timestamp;
+    a.ballot.finalize(now)?;
     if a.ballot.result == BallotResult::Won {
-        a.control.notice_end = a
-            .ballot
-            .deadline
-            .checked_add(a.ballot.notice_seconds)
-            .ok_or(ComfiError::MathOverflow)?;
+        a.control.request_closure(&mut a.pool, now)?;
     }
     Ok(())
 }

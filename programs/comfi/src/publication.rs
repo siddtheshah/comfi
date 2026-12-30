@@ -161,6 +161,7 @@ impl Published {
                 self.root.withdrawal_reserve = pool.withdrawal_reserve;
                 self.root.cumulative_benefit_per_member = pool.cumulative_benefit_per_member;
             }
+            self.root.ballot = pool.ballot;
             self.root.next_proposal_id = pool.next_proposal_id;
             self.root.pending_approvals = pool.pending_approvals;
             let info = pool.to_account_info();
@@ -174,6 +175,16 @@ impl Published {
             return Ok(());
         }
         self.verify(pool, p, c)?;
+        // The win can arrive even during Completion. Verify the unchanged
+        // plan first, then seal N+1 in this same transaction. Closure owns
+        // reconciliation and never charges it to the published rebate.
+        if c.queued_boundary != 0 {
+            require!(c.queued_boundary == c.transition
+                && c.owner == crate::TransitionOwner::Rollover
+                && c.ending_cycle.checked_add(1) == Some(pool.current_cycle),
+                ComfiError::InvalidRolloverProgress);
+            pool.enter_closure();
+        }
         let snapshot = snapshot.ok_or(ComfiError::InvalidRolloverProgress)?;
         require!(
             snapshot.electorate.is_none(),

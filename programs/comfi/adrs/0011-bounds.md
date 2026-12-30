@@ -191,3 +191,27 @@ Collection atomically reduces gross capital and reserve in all live images
 and marks the receipt paid. A failed transfer leaves the receipt unpaid.
 `last_rebate_paid` reflects collection only for the latest completed cycle.
 Zero or unfundable rebates need no PDA.
+
+### Closure queue (11.10)
+
+The canonical Pool mirrors W and notice. Control.queued_boundary stores the
+nonzero transition ID, including the next ID if acquisition still needs
+inventory indexing. Open in that case permits indexing and acquisition of
+that transition only. A failed transaction cannot persist a queue, so
+always derive priority and R from the committed mirror, even before
+finalization. When W precedes B and nothing is active, finalization seals
+immediately. A new independent vote never changes the staged member plan,
+operation count or rebate. After verifying the plan, publication seals the
+successor and hands ownership to closure atomically. The closure owner must
+reconcile before distribution (11.11).
+
+AttemptAutomation now locks both pool and control for writes. Legacy
+ClosePool proposals use execute_close_pool with the control PDA before the
+optional vault, including for finalization of unfinished votes. Preserve
+the weighted vote and original deadline electorate. The stored chain
+deadline supplies the fallback when cycles stall. The immutable timelock
+subtracted from executable_after recovers approval time. At normalization
+convert remaining cycles using the frozen duration and retain the later
+notice end, crediting elapsed time. Before enabling ordinary writes, 11.12
+must normalize existing approvals into one canonical request and preserve
+the source evidence. New pools cannot submit ClosePool proposals.

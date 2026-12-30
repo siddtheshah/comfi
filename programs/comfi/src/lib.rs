@@ -517,4 +517,8 @@ pub enum ComfiError {
     DuplicateClosureVote,
     #[msg("A winning closure ballot has priority.")]
     ClosurePending,
+    #[msg("The owed rollover has expired. Recover the committed checkpoint.")]
+    RolloverRecoveryDue,
+    #[msg("Finalize a legacy closure with execute_close_pool and its control account.")]
+    LegacyClosureRequired,
 }

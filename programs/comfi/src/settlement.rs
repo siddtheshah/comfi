@@ -91,13 +91,13 @@ impl RolloverProgress {
         } else if !terminal && !withdrawal && !provider && proposal.terms.group != crate::MergeGroup::Budget && self.due(&proposal) {
             if proposal.action == ProposalAction::ClosePool {
                 require!(extras.is_empty(), ComfiError::InvalidRolloverProposal);
-                if self.voted_close {
-                    proposal.state = ProposalState::Superseded;
-                } else {
-                    self.voted_close = true;
-                    self.count(1)?;
-                    proposal.state = ProposalState::Executed;
-                }
+                // Compatibility with legacy actions already counted before
+                // migration. New scans normalize these before retention.
+                let now = Clock::get()?.unix_timestamp;
+                control.legacy_request(pool, &proposal, now)?;
+                control.check_attempt(pool, now)?;
+                self.count(1)?;
+                proposal.state = ProposalState::Executed;
             } else if proposal.terms.group == crate::MergeGroup::Independent {
                 let (info, targets) = extras.split_first().ok_or(ComfiError::InvalidExecutionReceipt)?;
                 let mut receipt = crate::ExecutionReceipt::load(info, &proposal, self.ending_cycle)?;

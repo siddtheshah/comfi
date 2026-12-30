@@ -66,13 +66,130 @@ impl Control {
     pub const SPACE: usize = 512;
     pub const SEED: &'static [u8] = b"control";
     pub(crate) fn reserves_match(&self, pool: &Pool) -> bool {
-        self.outstanding.checked_add(self.rebate_reserve) == Some(u128::from(pool.withdrawal_reserve))
+        self.outstanding.checked_add(self.rebate_reserve)
+            == Some(u128::from(pool.withdrawal_reserve))
     }
 
     pub(crate) fn initialize(&mut self, pool: Pubkey, bump: u8) {
         self.pool = pool;
         self.schema = 1;
         self.bump = bump;
+    }
+
+    pub(crate) fn legacy_request(
+        &mut self,
+        pool: &mut Pool,
+        proposal: &crate::Proposal,
+        now: i64,
+    ) -> Result<()> {
+        require!(
+            proposal.action == crate::ProposalAction::ClosePool
+                && proposal.state == crate::ProposalState::Executable
+                && proposal.pool == self.pool,
+            ComfiError::InvalidClosureBallot
+        );
+        if !pool.ballot.won(now) {
+            // Pool timelock is immutable. Credit completed cycles and time
+            // elapsed since approval instead of restarting notice on retry.
+            let w = proposal
+                .executable_after
+                .checked_sub(pool.timelock_seconds)
+                .ok_or(ComfiError::MathOverflow)?;
+            require!(
+                w > 0
+                    && w <= now
+                    && pool.timelock_seconds >= 0
+                    && pool.effective_cycle_duration() > 0,
+                ComfiError::InvalidClosureTiming
+            );
+            let remaining = proposal.executable_cycle.saturating_sub(pool.current_cycle);
+            let seconds = i64::try_from(remaining)
+                .map_err(|_| ComfiError::MathOverflow)?
+                .checked_mul(pool.effective_cycle_duration())
+                .ok_or(ComfiError::MathOverflow)?;
+            // Completed cycles were removed above. Credit elapsed seconds
+            // only within the current cycle, never those cycles again.
+            let cycle_end = w
+                .max(pool.cycle_started_at)
+                .checked_add(seconds)
+                .ok_or(ComfiError::MathOverflow)?;
+            pool.ballot.winning_deadline = w;
+            pool.ballot.notice_seconds = proposal
+                .executable_after
+                .max(cycle_end)
+                .checked_sub(w)
+                .ok_or(ComfiError::MathOverflow)?;
+        }
+        self.request_closure(pool, now)
+    }
+
+    /// Reserve the transition at W, never the cycle that happens to be due
+    /// when the winner is observed. No progress or inventory account needed.
+    pub(crate) fn request_closure(&mut self, pool: &mut Pool, now: i64) -> Result<()> {
+        if self.owner == TransitionOwner::Closure {
+            return Ok(());
+        }
+        self.queue(pool, now)?;
+        if self.queued_boundary == 0 {
+            pool.enter_closure();
+            self.owner = TransitionOwner::Closure;
+        }
+        Ok(())
+    }
+
+    fn queue(&mut self, pool: &Pool, now: i64) -> Result<()> {
+        let guard = pool.ballot;
+        require!(
+            self.schema == 1
+                && self.ballot_sequence == guard.sequence
+                && guard.won(now)
+                && guard.notice_seconds >= 0,
+            ComfiError::InvalidClosureBallot
+        );
+        let w = guard.winning_deadline;
+        let notice = w
+            .checked_add(guard.notice_seconds)
+            .ok_or(ComfiError::MathOverflow)?;
+        let id = match self.owner {
+            TransitionOwner::Rollover => self.transition,
+            TransitionOwner::Open if pool.next_cycle_start()? <= w => self
+                .transition
+                .checked_add(1)
+                .ok_or(ComfiError::MathOverflow)?,
+            TransitionOwner::Open => 0,
+            TransitionOwner::Closure => return err!(ComfiError::PoolIsClosing),
+        };
+        let recovery = if id == 0 {
+            0
+        } else {
+            w.checked_add(14_400).ok_or(ComfiError::MathOverflow)?
+        };
+        if self.queued_boundary != 0 {
+            require!(
+                self.queued_boundary == id
+                    && self.recovery_at == recovery
+                    && self.notice_end == notice,
+                ComfiError::InvalidRolloverProgress
+            );
+        } else {
+            self.queued_boundary = id;
+            self.recovery_at = recovery;
+            self.notice_end = notice;
+        }
+        Ok(())
+    }
+
+    // Also used by indexing and independent provider transactions that do
+    // not advance the batch checkpoint. A reverted transaction persists
+    // nothing, but cannot move W, B or the derived recovery time.
+    pub(crate) fn check_attempt(&mut self, pool: &Pool, now: i64) -> Result<()> {
+        require!(now >= 0, ComfiError::InvalidClosureTiming);
+        if pool.ballot.won(now) || self.queued_boundary != 0 {
+            self.queue(pool, now)?;
+            require!(self.queued_boundary != 0, ComfiError::ClosurePending);
+            require!(now < self.recovery_at, ComfiError::RolloverRecoveryDue);
+        }
+        Ok(())
     }
 
     pub(crate) fn enter(
@@ -95,6 +212,7 @@ impl Control {
                 && self.phase == p.phase,
             ComfiError::InvalidRolloverProgress
         );
+        self.check_attempt(pool, now)?;
         match self.owner {
             TransitionOwner::Open => {
                 pool.ensure_boundary_eligible(now)?;

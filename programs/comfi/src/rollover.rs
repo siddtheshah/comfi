@@ -316,7 +316,9 @@ pub(crate) fn index_batch(ctx: Context<IndexRolloverProposals>, page: u64) -> Re
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
     let progress = &mut ctx.accounts.progress;
     progress.bind(pool.key())?;
-    pool.ensure_boundary_eligible(Clock::get()?.unix_timestamp)?;
+    let now = Clock::get()?.unix_timestamp;
+    pool.ensure_boundary_eligible(now)?;
+    ctx.accounts.control.check_attempt(pool, now)?;
     require!(!progress.active && ctx.accounts.control.schema == 1
         && ctx.accounts.control.owner == crate::TransitionOwner::Open,
         ComfiError::InvalidRolloverProgress);
@@ -585,6 +587,14 @@ pub(crate) fn scan_batch<'info>(
             .get((index % RolloverInventory::CAPACITY) as usize)
             .ok_or(ComfiError::InvalidRolloverProgress)?;
         let (mut proposal, open) = progress.scan_vote(info, expected, &mut accounts)?;
+        if proposal.action == ProposalAction::ClosePool && proposal.state == ProposalState::Executable {
+            // Legacy approval queues immediately. Its delay governs refunds,
+            // never whether the winning request can acquire the lock.
+            ctx.accounts.control.legacy_request(pool, &proposal, now)?;
+            ctx.accounts.control.check_attempt(pool, now)?;
+            proposal.state = ProposalState::Executed;
+            proposal.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
+        }
         if crate::execution::scan(
             progress, &ctx.accounts.control, &mut proposal, &ctx.accounts.cranker, &mut accounts,
         )? {
@@ -757,7 +767,9 @@ impl RolloverProgress {
             return Ok(false);
         }
         let passed = proposal.is_passed(electorate)?;
+        let legacy = proposal.action == ProposalAction::ClosePool;
         if self.ending_cycle < proposal.deadline_cycle
+            && !(legacy && self.cutoff >= proposal.deadline)
             && !(proposal.execution_mode == ExecutionMode::ThresholdMet && passed)
         {
             return Ok(false);
@@ -776,8 +788,8 @@ impl RolloverProgress {
         };
         if passed {
             proposal.state = ProposalState::Executable;
-            proposal.executable_after = self
-                .cutoff
+            let approval = if legacy { self.cutoff.min(proposal.deadline) } else { self.cutoff };
+            proposal.executable_after = approval
                 .checked_add(delay)
                 .ok_or(ComfiError::MathOverflow)?;
             proposal.executable_cycle = self
