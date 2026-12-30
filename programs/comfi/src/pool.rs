@@ -778,6 +778,9 @@ pub struct Pool {
     pub withdrawal_reserve: u64,
     /// Executable withdrawals, including approvals blocked by locks or delays.
     pub pending_approvals: u64,
+    pub electorate: crate::ClosureRoster,
+    pub ballot: crate::BallotGuard,
+    pub closure_timing: crate::ClosureTiming,
 }
 
 #[event]
@@ -886,7 +889,7 @@ impl Pool {
             .ok_or_else(|| error!(ComfiError::MathOverflow))
     }
 
-    pub const BASE_SPACE: usize = 8 + 600;
+    pub const BASE_SPACE: usize = 8 + 600 + 64;
     pub(crate) const HISTORY_OFFSET: usize = Self::BASE_SPACE + ClosureClaims::SPACE;
     pub const SPACE: usize = Self::HISTORY_OFFSET + crate::terms::EditHistory::SPACE;
 
@@ -1001,7 +1004,8 @@ impl Pool {
     }
 
     pub fn ensure_cycle_current_at(&self, current_timestamp: i64) -> Result<()> {
-        self.ensure_idle()?;
+        self.ensure_unlocked()?;
+        self.ballot.check(current_timestamp)?;
         if !self.is_closing {
             let next_start = self.next_cycle_start()?;
             require!(
@@ -1013,6 +1017,21 @@ impl Pool {
     }
 
     pub(crate) fn ensure_idle(&self) -> Result<()> {
+        self.ensure_unlocked()?;
+        if self.ballot.winning_deadline > 0 {
+            self.ballot.check(Clock::get()?.unix_timestamp)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_boundary_eligible(&self, now: i64) -> Result<()> {
+        self.ensure_unlocked()?;
+        require!(!self.ballot.won(now) || self.next_cycle_start()? <= self.ballot.winning_deadline,
+            ComfiError::ClosurePending);
+        Ok(())
+    }
+
+    pub(crate) fn ensure_unlocked(&self) -> Result<()> {
         require!(!self.scanning_withdrawals && self.rollover_cursor.is_none(), ComfiError::CycleRollRequired);
         Ok(())
     }
@@ -1248,7 +1267,8 @@ pub struct Member {
 }
 
 impl Member {
-    pub const SPACE: usize = Self::IMAGE * 2 + 8;
+    pub const IMAGES: usize = Self::IMAGE * 2 + 8;
+    pub const SPACE: usize = Self::IMAGES + 20;
 
     fn ensure_active(&self) -> Result<()> {
         require!(self.status == MemberStatus::Active, ComfiError::MemberNotActive);
@@ -1888,6 +1908,7 @@ pub mod pool_handlers {
             ctx.bumps.member,
             args,
         )?;
+        ctx.accounts.pool.change_voter(&ctx.accounts.member.to_account_info(), None, &ctx.accounts.member)?;
         Ok(())
     }
 
@@ -1911,6 +1932,7 @@ pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
         &ctx.accounts.member_wallet,
         amount,
     )?;
+    let previous = (***member).clone();
     member.sync_surplus(pool);
     let next_total = member
         .deposited_total
@@ -1941,8 +1963,7 @@ pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
     member.total_contributions = next_contributions;
     member.surplus_amount = new_surplus;
     member.surplus_cycle = pool.current_cycle;
-
-    Ok(())
+    pool.change_voter(&member.to_account_info(), Some(&previous), member)
 }
 
 pub fn set_alias(
@@ -2118,6 +2139,7 @@ fn process_members<'info>(
             member.is_matured_voter = false;
             member.next_member = None;
             member.last_benefit_index = pool.cumulative_benefit_per_member;
+            if stage { pool.stage_voter(account_info, ending_cycle, &member)?; }
             save(account_info, &member)?;
 
             pool.member_count = pool.member_count.saturating_sub(1);
@@ -2184,6 +2206,7 @@ fn process_members<'info>(
                 member.last_benefit_index = pool.cumulative_benefit_per_member;
             }
             member.surplus_cycle = pool.current_cycle;
+            if stage { pool.stage_voter(account_info, ending_cycle, &member)?; }
 
             save(account_info, &member)?;
             prev_retained_idx = Some(idx);
@@ -2302,6 +2325,8 @@ pub(super) fn start_cycle_rollover(
         .ok_or(ComfiError::MathOverflow)?;
     pool.cycle_started_at = next_start;
     pool.apply_pending_config();
+    pool.electorate.funded = 0;
+    pool.electorate.contributors = 0;
     pool.funded_member_count = 0;
     pool.voting_member_count = 0;
     pool.rollover_prev_member = None;
@@ -2525,14 +2550,10 @@ pub fn create_proposal_with_terms(
 ) -> Result<()> {
     require!(!ctx.accounts.pool.is_closing, ComfiError::PoolIsClosing);
     ctx.accounts.pool.ensure_cycle_current()?;
+    require!(action != ProposalAction::ClosePool, ComfiError::InvalidClosureBallot);
     Member::select(&mut ctx.accounts.proposer, ctx.accounts.pool.current_cycle, false)?;
     require!(ctx.accounts.proposer.status == MemberStatus::Active, ComfiError::MemberNotActive);
-    if ctx.accounts.pool.is_locked {
-        require!(
-            action == ProposalAction::ClosePool,
-            ComfiError::PoolLocked
-        );
-    }
+    ctx.accounts.pool.ensure_not_locked()?;
     let target_is_voter = if let ProposalAction::EvictMember { member: target } = action {
         validate_eviction_target(
             ctx.accounts.pool.key(),
@@ -3204,6 +3225,7 @@ pub fn leave_pool(ctx: Context<LeavePool>) -> Result<()> {
     let member_key = member.key();
     member.restore_legacy_creator_surplus(pool, member_key);
 
+    let previous = (***member).clone();
     // Sync surplus and benefit
     member.sync_surplus(pool);
     member.sync_benefit(pool)?;
@@ -3232,6 +3254,7 @@ pub fn leave_pool(ctx: Context<LeavePool>) -> Result<()> {
     // Unlinking, member_count decrement, and status transition to Exited
     // resolve on cycle end during roll_cycle.
     member.status = MemberStatus::Leaving;
+    pool.change_voter(&member.to_account_info(), Some(&previous), member)?;
 
     emit!(MemberLeavingEvent {
         pool: pool.key(),
@@ -3285,6 +3308,7 @@ pub fn execute_evict_member(ctx: Context<ExecuteEvictMember>) -> Result<()> {
     require!(target.status == MemberStatus::Active, ComfiError::MemberNotActive);
     require!(!target.closure_claimed, ComfiError::ClosureRefundAlreadyClaimed);
 
+    let previous = (***target).clone();
     target.restore_legacy_creator_surplus(pool, target_key);
 
     target.sync_surplus(pool);
@@ -3342,6 +3366,7 @@ pub fn execute_evict_member(ctx: Context<ExecuteEvictMember>) -> Result<()> {
 
     target.status = MemberStatus::Evicted;
     target.is_funded = false;
+    pool.change_voter(&target.to_account_info(), Some(&previous), target)?;
     proposal.state = ProposalState::Executed;
 
     emit!(MemberEvictedEvent {
@@ -3439,6 +3464,8 @@ pub(crate) fn admit_candidate<'info>(
         candidate.stage(&candidate_info, candidate.joined_cycle)?;
         candidate.status = MemberStatus::Exited;
         candidate.next_member = None;
+    } else {
+        pool.change_voter(&candidate_info, None, &candidate)?;
     }
     candidate.try_serialize(&mut &mut candidate_info.try_borrow_mut_data()?[..Member::IMAGE])?;
     Ok(())
@@ -3633,10 +3660,10 @@ pub(crate) fn admit_candidate<'info>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn create_test_pool() -> Pool {
+    pub(crate) fn create_test_pool() -> Pool {
         Pool {
             global: Pubkey::default(),
             id: 0,
@@ -3714,6 +3741,9 @@ mod tests {
             scanning_withdrawals: false,
             withdrawal_reserve: 0,
             pending_approvals: 0,
+            electorate: crate::ClosureRoster { version: 1, ..Default::default() },
+            ballot: Default::default(),
+            closure_timing: Default::default(),
         }
     }
 
@@ -3980,11 +4010,11 @@ mod tests {
 
     #[test]
     fn test_account_space_constants() {
-        assert_eq!(Pool::BASE_SPACE, 8 + 600);
+        assert_eq!(Pool::BASE_SPACE, 8 + 600 + 64);
         assert_eq!(Pool::SPACE, Pool::BASE_SPACE + ClosureClaims::SPACE + 96);
         assert_eq!(
             Member::SPACE,
-            2 * (8 + 309) + 8
+            2 * (8 + 309) + 8 + 20
         );
         assert_eq!(SpenderCycle::SPACE, 8 + 32 + 32 + 8 + 8 + 8 + 1);
         assert_eq!(
@@ -11013,6 +11043,12 @@ mod tests {
             if step > 0 {
                 c.enter(key, &mut pool, &mut p, expected(&c), 140, 2000)?;
             }
+            if step == 3 {
+                // A threshold crossing after the first member batch must survive the swap.
+                pool.ballot = crate::BallotGuard { sequence: 1, roster_version: pool.electorate.version,
+                    winning_deadline: 3_000, notice_seconds: 60 };
+                c.ballot_sequence = 1;
+            }
             let view = Published::begin(&mut pool, &mut p, &mut c)?;
             match step {
                 0 => {
@@ -11077,6 +11113,8 @@ mod tests {
         view.finish(&mut pool, &mut p, &mut c, Some(&mut snapshot))?;
         c.checkpoint(&pool, &p)?;
         assert!(c.owner == TransitionOwner::Open && p.staged_pool.is_empty());
+        assert_eq!((pool.ballot.sequence, pool.ballot.winning_deadline), (1, 3_000));
+        assert_eq!((pool.electorate.version, c.roster_version, c.contributors, c.funded), (2, 2, 1, 1));
         assert_eq!((pool.current_cycle, pool.cycle_started_at, pool.member_count, pool.member_obligation_amount), (1, 1000, 1, 30));
         assert_eq!((pool.total_conferred_capital, pool.total_non_conferred_capital), (120, 20));
         assert_eq!(snapshot.electorate.unwrap().governance_voters, 1);
@@ -11732,7 +11770,7 @@ mod tests {
     // Regression Tests for COMFI-SEC-10: Member departures & chunked rollover
     // =========================================================================
 
-    fn create_test_member_data(
+    pub(crate) fn create_test_member_data(
         pool: Pubkey,
         wallet: Pubkey,
         next_member: Option<Pubkey>,

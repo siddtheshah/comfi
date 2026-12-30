@@ -328,6 +328,7 @@ pub fn join(ctx: Context<SponsoredJoinPool>, args: JoinPoolArgs) -> Result<()> {
     if let Some((proposal, inviter)) = invitation {
         complete_invitation(proposal, inviter, &mut record)?;
     }
+    a.pool.change_voter(&member, None, &record)?;
     record.try_serialize(&mut &mut member.try_borrow_mut_data()?[..])?;
 
     let reward_usdc = a.budget.reward_usdc;

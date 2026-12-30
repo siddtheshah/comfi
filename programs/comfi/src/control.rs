@@ -92,7 +92,7 @@ impl Control {
         );
         match self.owner {
             TransitionOwner::Open => {
-                pool.ensure_idle()?;
+                pool.ensure_boundary_eligible(now)?;
                 require!(!pool.is_closing, ComfiError::PoolIsClosing);
                 require!(
                     !p.active
@@ -127,6 +127,8 @@ impl Control {
                 self.inventory_bound = pool.next_proposal_id;
                 self.quorum_flags = u64::from(pool.is_locked);
                 self.funded = u64::from(pool.funded_member_count);
+                self.roster_version = pool.electorate.version;
+                self.contributors = u64::from(pool.electorate.contributors);
                 self.rebate_rate = pool.rebate_rate;
                 pool.scanning_withdrawals = true;
             }

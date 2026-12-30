@@ -316,7 +316,7 @@ pub(crate) fn index_batch(ctx: Context<IndexRolloverProposals>, page: u64) -> Re
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
     let progress = &mut ctx.accounts.progress;
     progress.bind(pool.key())?;
-    pool.ensure_idle()?;
+    pool.ensure_boundary_eligible(Clock::get()?.unix_timestamp)?;
     require!(!progress.active && ctx.accounts.control.schema == 1
         && ctx.accounts.control.owner == crate::TransitionOwner::Open,
         ComfiError::InvalidRolloverProgress);

@@ -133,3 +133,37 @@ uses 1,207 of 1,232 bytes. Another distinct meta costs 33 bytes and fails.
 Reject unsupported shapes before voting. Recheck real IDL serialization,
 cluster rent, compute and CPI depth during rollout. This synthetic packet
 checks wire capacity only.
+
+## 11.09 ballot storage and rollout notes
+
+The program uses the existing 11.03 publication model to store the roster
+on the canonical pool and voter history on the canonical member. No extra
+roster or voter PDAs need initialization or traversal at opening. The pool
+version begins at one and advances with ordinary membership and contribution
+commits and once per published successor. Control mirrors the ballot sequence
+on every opening and samples the pool roster at acquisition and publication.
+Use the committed pool as the authoritative source between transitions.
+
+- The Pool Borsh prefix grows by 64 bytes to a maximum of 672 including
+  the discriminator. Appended fields are roster version (u64), active funded
+  and contributor counts (two u32), ballot sequence and pinned version
+  (two u64), winning deadline and pinned notice (two i64), and configured
+  duration and notice (two i64). The closure tally starts at 672, edit
+  history at 729 and total space is 825. Creation takes an appended optional
+  timing pair, with both values defaulting to 86,400 seconds.
+- Member retains both 317-byte images and the eight-byte selector. At byte
+  642 append two records, each a u64 version and funded and contributor
+  booleans. Total space is 662. Preserve the pinned vote and the ending
+  version independently. The latter covers ballots opened between a wallet's
+  staging batch and publication. A wallet unchanged since opening uses its
+  committed image. New wallets record ineligibility for earlier versions.
+- The ballot and vote PDAs retain the seeds and allocations above. Append
+  fallback (bool) and opening time (i64) after the ballot result. A vote
+  receipt with schema one is immutable. Opening after a loss supplies the
+  previous ballot so an expired loss can be recorded in the same instruction.
+  Crossing the threshold atomically mirrors W on the pool. Until W it has
+  no effect. From W ordinary writes reject even without finalization.
+
+Before upgrading existing deployments, 11.12 must migrate the old fixed
+offsets and any staged images, initialize voter counts and history, and
+normalize legacy approvals. New closure votes use the independent path.

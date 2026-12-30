@@ -22,7 +22,7 @@ impl Member {
     pub(crate) fn read_at(data: &[u8], cycle: u64) -> Result<Self> {
         let version = Self::version(data)?;
         let bytes = if version != 0 && version <= cycle {
-            &data[Self::SLOT..]
+            &data[Self::SLOT..Self::IMAGES]
         } else {
             &data[..Self::IMAGE]
         };
@@ -46,8 +46,8 @@ impl Member {
             account.set_inner(next);
             if write {
                 require!(info.is_writable, ComfiError::Unauthorized);
-                data.copy_within(Self::SLOT..Self::SPACE, 0);
-                data[Self::IMAGE..].fill(0);
+                data.copy_within(Self::SLOT..Self::IMAGES, 0);
+                data[Self::IMAGE..Self::IMAGES].fill(0);
             }
         }
         Ok(())
@@ -65,11 +65,11 @@ impl Member {
             ComfiError::InvalidRolloverProgress
         );
         if previous != 0 && previous < version {
-            data.copy_within(Self::SLOT..Self::SPACE, 0);
+            data.copy_within(Self::SLOT..Self::IMAGES, 0);
         }
         data[Self::IMAGE..Self::SLOT].copy_from_slice(&version.to_le_bytes());
-        data[Self::SLOT..].fill(0);
-        self.try_serialize(&mut &mut data[Self::SLOT..])?;
+        data[Self::SLOT..Self::IMAGES].fill(0);
+        self.try_serialize(&mut &mut data[Self::SLOT..Self::IMAGES])?;
         Ok(())
     }
 }
@@ -123,7 +123,7 @@ impl Published {
                     && p.staged_pool.len() == Pool::SPACE,
                 ComfiError::InvalidRolloverProgress
             );
-            let staged = Pool::try_deserialize(&mut &p.staged_pool[..Pool::BASE_SPACE])?;
+            let mut staged = Pool::try_deserialize(&mut &p.staged_pool[..Pool::BASE_SPACE])?;
             require!(
                 staged.id == pool.id
                     && staged.vault == pool.vault
@@ -131,6 +131,8 @@ impl Published {
                     && staged.bump == pool.bump,
                 ComfiError::InvalidRolloverProgress
             );
+            // Ballots are committed independently while the successor is in flight.
+            staged.ballot = pool.ballot;
             pool.set_inner(staged);
             tail.copy_from_slice(&p.staged_pool[Pool::BASE_SPACE..]);
         }
@@ -182,7 +184,10 @@ impl Published {
             closure_voters: p.closure_voters,
         });
         p.staged_pool.clear();
-        c.roster_version = c.staged_version;
+        pool.electorate.advance()?;
+        c.roster_version = pool.electorate.version;
+        c.funded = u64::from(pool.electorate.funded);
+        c.contributors = u64::from(pool.electorate.contributors);
         c.config_version = c.staged_config_version;
         c.staged_version = 0;
         c.staged_config_version = 0;
@@ -205,6 +210,10 @@ impl Published {
                 && next.is_closing == p.planned_close
                 && next.member_count == p.plan_active
                 && next.funded_member_count == p.plan_funded
+                && next.electorate.funded == p.plan_funded
+                && next.electorate.contributors <= p.plan_active
+                && next.electorate.version == self.root.electorate.version
+                && next.ballot.sequence == c.ballot_sequence
                 && next.voting_member_count <= next.funded_member_count
                 && next.head_member.is_none() == (next.member_count == 0)
                 && next.withdrawal_reserve == self.root.withdrawal_reserve

@@ -40,6 +40,7 @@ pub struct CreatePoolArgs {
     pub spender_limit_execution_mode: ExecutionMode,
     pub withdrawal_execution_mode: ExecutionMode,
     pub config_modification_execution_mode: ExecutionMode,
+    pub closure_timing: Option<crate::ClosureTiming>,
 }
 
 pub fn validate_create_pool(paused_new_pools: bool, args: &CreatePoolArgs) -> Result<()> {
@@ -57,6 +58,7 @@ pub fn validate_create_pool(paused_new_pools: bool, args: &CreatePoolArgs) -> Re
         (0..=crate::pool::MAX_TIMELOCK_SECONDS).contains(&args.timelock_seconds),
         ComfiError::InvalidTimelock
     );
+    args.closure_timing.unwrap_or_default().deadline(0)?;
     crate::pool::validate_cycle_duration(args.cycle_duration_seconds)?;
     crate::pool::validate_proposal_deadlines(
         args.spender_limit_deadline_cycles,
@@ -248,6 +250,8 @@ pub mod deployer_handlers {
     pub fn create_pool(ctx: Context<CreatePool>, args: CreatePoolArgs) -> Result<()> {
         validate_create_pool(ctx.accounts.global.paused_new_pools, &args)?;
 
+        let timing = args.closure_timing.unwrap_or_default();
+        timing.deadline(Clock::get()?.unix_timestamp)?;
         let is_funded = args.initial_deposit >= args.member_obligation_amount;
         let initial_conferred = if is_funded { args.member_obligation_amount } else { 0 };
         let initial_surplus = args.initial_deposit
@@ -389,6 +393,12 @@ pub mod deployer_handlers {
         member.joined_cycle = 0;
         member.funded_cycle_streak = if is_funded { 2 } else { 0 };
         member.is_matured_voter = is_funded;
+        pool.closure_timing = timing;
+        pool.electorate.advance()?;
+        pool.electorate.include(member)?;
+        ctx.accounts.control.roster_version = pool.electorate.version;
+        ctx.accounts.control.funded = u64::from(pool.electorate.funded);
+        ctx.accounts.control.contributors = u64::from(pool.electorate.contributors);
         Ok(())
     }
 }
@@ -405,6 +415,7 @@ mod tests {
             initial_deposit: 100,
             enrollment_fee: 10,
             vote_threshold: 5001,
+            closure_timing: None,
             voting_period_seconds: 604800,
             timelock_seconds: 86400,
             cycle_duration_seconds: 2592000,

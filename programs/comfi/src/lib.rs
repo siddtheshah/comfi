@@ -5,6 +5,8 @@ pub mod deployer;
 pub mod enrollment;
 pub mod pool;
 pub mod rollover;
+mod ballot;
+pub use ballot::*;
 mod control;
 pub use control::*;
 mod settlement;
@@ -76,6 +78,18 @@ pub mod comfi {
 
     pub fn create_pool(ctx: Context<CreatePool>, args: CreatePoolArgs) -> Result<()> {
         deployer::deployer_handlers::create_pool(ctx, args)
+    }
+
+    pub fn open_closure_ballot(ctx: Context<OpenClosureBallot>, sequence: u64) -> Result<()> {
+        ballot::open(ctx, sequence)
+    }
+
+    pub fn vote_closure(ctx: Context<VoteClosure>, approve: bool) -> Result<()> {
+        ballot::vote(ctx, approve)
+    }
+
+    pub fn finalize_closure_ballot(ctx: Context<FinalizeClosureBallot>) -> Result<()> {
+        ballot::finalize(ctx)
     }
 
     pub fn join_pool(ctx: Context<JoinPool>, args: JoinPoolArgs) -> Result<()> {
@@ -488,4 +502,14 @@ pub enum ComfiError {
     UnresolvedEffect,
     #[msg("No eligible successor vote is due.")]
     SuccessorNotDue,
+    #[msg("Invalid closure vote duration, notice or clock.")]
+    InvalidClosureTiming,
+    #[msg("Use the latest independent closure ballot and its pinned roster.")]
+    InvalidClosureBallot,
+    #[msg("The current closure ballot has not expired.")]
+    ClosureBallotLive,
+    #[msg("This wallet already voted on this closure ballot.")]
+    DuplicateClosureVote,
+    #[msg("A winning closure ballot has priority.")]
+    ClosurePending,
 }
