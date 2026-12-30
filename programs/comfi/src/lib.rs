@@ -9,6 +9,8 @@ mod control;
 pub use control::*;
 mod settlement;
 mod budget;
+mod payments;
+pub use payments::*;
 pub use budget::*;
 mod execution;
 pub use execution::*;
@@ -131,6 +133,11 @@ pub mod comfi {
     /// Include the canonical receipt after each eligible budget item.
     pub fn scan_rollover_withdrawals<'info>(ctx: Context<'info,ScanRolloverWithdrawals<'info>>, page: u64, cursor: u64, expected: Checkpoint) -> Result<()> {
         rollover::scan_batch(ctx, page, cursor, expected)
+    }
+
+    /// Anyone may pay an accepted request, including while locked or closing.
+    pub fn settle_withdrawal(ctx: Context<SettleWithdrawal>) -> Result<()> {
+        payments::settle(ctx)
     }
 
     pub fn record_withdrawal_failure(ctx: Context<RecordWithdrawalFailure>, expected: Checkpoint) -> Result<()> {
