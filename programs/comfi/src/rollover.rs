@@ -23,6 +23,8 @@ pub enum RolloverPhase {
     Completion,
     Terminal,
     Effects,
+    Budget,
+    BudgetResults,
 }
 
 #[account]
@@ -63,7 +65,7 @@ pub struct RolloverProgress {
     pub due_amount: u128,
     pub delayed_approvals: u64,
     pub invalid_approvals: u64,
-    /// Funded amount net of verified failures. Pool.withdrawal_reserve tracks the unpaid balance.
+    /// Gross accepted this cycle. Pool.withdrawal_reserve tracks all unpaid cycles.
     pub withdrawal_reserve: u64,
     pub failed_requests: u64,
     pub failed_amount: u128,
@@ -88,6 +90,9 @@ pub struct RolloverProgress {
     pub paid_amount: u64,
     pub committed_automations: u64,
     pub execution_transition: u64,
+    pub budget_expected: u64,
+    pub outstanding_amount: u64,
+    pub outstanding_requests: u64,
 }
 
 impl RolloverProgress {
@@ -128,7 +133,6 @@ impl RolloverProgress {
             pool.current_cycle == self.ending_cycle
                 && pool.rollover_cursor.is_none()
                 && pool.funded_member_count == self.funded_members
-                && pool.withdrawal_reserve == 0
                 && self.next_payment.is_none(),
             ComfiError::InvalidRolloverProgress
         );
@@ -205,6 +209,9 @@ impl RolloverProgress {
         self.due_requests = 0;
         self.paid_requests = 0;
         self.paid_amount = 0;
+        self.budget_expected = 0;
+        self.outstanding_amount = 0;
+        self.outstanding_requests = 0;
         self.committed_automations = 0;
         self.next_payment = None;
         self.next_failure = None;
@@ -229,14 +236,14 @@ impl RolloverProgress {
         self.upper_bound = pool.next_proposal_id;
         self.timelock_seconds = pool.timelock_seconds;
         self.execution_delay = pool.proposal_execution_delay_cycles;
-        // Escrow is already part of non-conferred capital. No additional fixed
-        // liabilities currently sit inside the open pool's conferred balance.
+        // Escrow is already part of non-conferred capital. Deduct earlier unpaid claims once.
         self.spendable = if self.funded_members == 0 {
             0
         } else {
             vault_balance
                 .saturating_sub(pool.total_non_conferred_capital)
                 .min(pool.total_conferred_capital)
+                .saturating_sub(pool.withdrawal_reserve)
         };
         Ok(())
     }
@@ -440,22 +447,13 @@ impl RolloverProgress {
         } else {
             None
         };
-        let failing = self.phase == RolloverPhase::Shortfall;
         let Some(request) = request.as_mut().filter(|r| {
             r.pool == self.pool
                 && r.requires_proposal
-                && (r.status == WithdrawalStatus::Pending
-                    || (failing
-                        && r.status == WithdrawalStatus::FundingFailed
-                        && r.last_due_cycle == Some(self.ending_cycle)))
+                && r.status == WithdrawalStatus::Pending
         }) else {
-            if !failing {
-                proposal.state = ProposalState::Superseded;
-                self.invalid_approvals = self
-                    .invalid_approvals
-                    .checked_add(1)
-                    .ok_or(ComfiError::MathOverflow)?;
-            }
+            proposal.supersede(crate::ExecutionReason::StaleAuthority);
+            self.invalid_approvals = self.invalid_approvals.checked_add(1).ok_or(ComfiError::MathOverflow)?;
             return Ok(());
         };
         let key = Pubkey::create_program_address(
@@ -473,12 +471,9 @@ impl RolloverProgress {
             proposal.state = ProposalState::Superseded;
             return Ok(());
         }
-        if self.locked { return Ok(()); }
+        if self.locked && proposal.terms.runtime.first_eligible.is_none() { return Ok(()); }
         if proposal.executable_cycle > self.ending_cycle || proposal.executable_after > self.cutoff
         {
-            if failing {
-                return Ok(());
-            }
             self.delayed_approvals = self
                 .delayed_approvals
                 .checked_add(1)
@@ -486,34 +481,11 @@ impl RolloverProgress {
             return Ok(());
         }
         require!(info.is_writable, ComfiError::InvalidWithdrawalAccount);
-        if failing {
-            require!(
-                request.last_due_cycle == Some(self.ending_cycle),
-                ComfiError::InvalidWithdrawalAccount
-            );
-            // Retire every due approval but charge the failure once per request.
-            if request.status == WithdrawalStatus::Pending {
-                request.status = WithdrawalStatus::FundingFailed;
-                request.failure = Some(WithdrawalFailure::Shortfall);
-                request.next_payment = self.next_failure.replace(proposal.id);
-                self.failed_requests = self
-                    .failed_requests
-                    .checked_add(1)
-                    .ok_or(ComfiError::MathOverflow)?;
-                self.failed_amount = self
-                    .failed_amount
-                    .checked_add(u128::from(request.amount))
-                    .ok_or(ComfiError::MathOverflow)?;
-            }
-            proposal.state = ProposalState::FundingFailed;
-        } else {
-            if request.last_due_cycle == Some(self.ending_cycle) {
-                proposal.state = ProposalState::Superseded;
-                return Ok(());
-            }
-            self.observe_request(request)?;
-            request.next_payment = self.next_payment.replace(proposal.id);
+        if request.last_due_cycle == Some(self.ending_cycle) {
+            proposal.supersede(crate::ExecutionReason::InvalidChange);
+            return Ok(());
         }
+        self.observe_request(request)?;
         request.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
         Ok(())
     }
@@ -525,34 +497,9 @@ impl RolloverProgress {
             .ok_or(ComfiError::MathOverflow)?;
         if self.scan_cursor == self.scan_bound {
             self.unresolved_count = self.retained_count;
-            if self.phase == RolloverPhase::Shortfall {
-                require!(
-                    self.failed_requests == self.due_requests
-                        && self.failed_amount == self.due_amount,
-                    ComfiError::IncompleteWithdrawalScan
-                );
-            } else if self.due_amount > u128::from(self.spendable) {
-                self.withdrawals_funded = Some(false);
-                // Revisit the compacted inventory in order. No member work
-                // can start until all failures and duplicates are retired.
-                self.next_payment = None;
-                self.phase = RolloverPhase::Shortfall;
-                self.scan_bound = self.unresolved_count;
-                self.scan_cursor = 0;
-                self.retained_count = 0;
-                self.ready_count = 0;
-                self.blocked_count = 0;
-                return Ok(());
-            } else {
-                self.withdrawals_funded = Some(true);
-                self.withdrawal_reserve =
-                    u64::try_from(self.due_amount).map_err(|_| error!(ComfiError::MathOverflow))?;
-            }
-            self.phase = if self.withdrawal_reserve > 0 {
-                RolloverPhase::Payments
-            } else {
-                RolloverPhase::Members
-            };
+            self.withdrawals_funded = (self.budget_expected == 0).then_some(true);
+            self.phase = RolloverPhase::Members;
+            self.start_actions();
         }
         Ok(())
     }
@@ -563,8 +510,8 @@ pub(crate) fn scan_batch<'info>(
     page: u64,
     cursor: u64,
     expected: crate::Checkpoint,
-    phase: RolloverPhase,
 ) -> Result<()> {
+    let phase = RolloverPhase::Proposals;
     let pool = &mut ctx.accounts.pool;
     let progress = &mut ctx.accounts.progress;
     let inventory = &mut ctx.accounts.inventory;
@@ -637,17 +584,8 @@ pub(crate) fn scan_batch<'info>(
             .ids
             .get((index % RolloverInventory::CAPACITY) as usize)
             .ok_or(ComfiError::InvalidRolloverProgress)?;
-        let (mut proposal, open) = if phase == RolloverPhase::Shortfall {
-            let proposal = read_proposal(info, progress.pool)?;
-            require!(
-                proposal.id == expected && proposal.id < progress.upper_bound,
-                ComfiError::InvalidRolloverProposal
-            );
-            (proposal, false)
-        } else {
-            progress.scan_vote(info, expected, &mut accounts)?
-        };
-        if phase == RolloverPhase::Proposals && crate::execution::scan(
+        let (mut proposal, open) = progress.scan_vote(info, expected, &mut accounts)?;
+        if crate::execution::scan(
             progress, &ctx.accounts.control, &mut proposal, &ctx.accounts.cranker, &mut accounts,
         )? {
             proposal.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
@@ -668,6 +606,17 @@ pub(crate) fn scan_batch<'info>(
                     }
                 }
             }
+        }
+        if progress.freeze_budget(&mut proposal, &ctx.accounts.control)? {
+            let receipt = accounts.next().ok_or(ComfiError::InvalidExecutionReceipt)?;
+            let target = match proposal.action {
+                ProposalAction::ApproveWithdrawal { request } => request,
+                ProposalAction::SetSpenderLimit { member, .. } => member,
+                _ => pool.key(),
+            };
+            crate::ExecutionReceipt::allocate(&ctx.accounts.cranker, receipt, &proposal,
+                progress.ending_cycle, target, 0)?;
+            proposal.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
         }
         if !matches!(
             proposal.state,
@@ -696,12 +645,6 @@ pub(crate) fn scan_batch<'info>(
     }
     if progress.withdrawals_funded.is_some() && progress.unresolved_count == 0 {
         crate::terms::EditHistory::set_floor(&pool.to_account_info(), progress.upper_bound)?;
-    }
-    if progress.withdrawals_funded.is_some() {
-        // Every still-pending reserved request was included in the new sum.
-        // Replace the previous balance rather than charging it twice.
-        pool.withdrawal_reserve = progress.withdrawal_reserve;
-        progress.start_actions();
     }
     if let Some((info, output)) = earlier {
         output.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
@@ -790,6 +733,7 @@ impl RolloverProgress {
                 .checked_add(1)
                 .ok_or(ComfiError::MathOverflow)?;
         } else if proposal.state == ProposalState::Executable
+            && proposal.terms.group != crate::MergeGroup::Budget
             && proposal.executable_cycle <= self.ending_cycle
             && proposal.executable_after <= self.cutoff
         {
@@ -863,6 +807,7 @@ fn funding_waits_for_the_last_distinct_request_across_batches() {
             last_due_cycle: None,
             installation: None,
             next_payment: None,
+            liability_index: None,
             retry_proposal: None,
             failure: None,
         }
@@ -876,6 +821,7 @@ fn funding_waits_for_the_last_distinct_request_across_batches() {
                 spendable,
                 ending_cycle: 7,
                 phase: RolloverPhase::Proposals,
+                budget_expected: 2,
                 retained_count: 3,
                 scan_bound: 3,
                 ..Default::default()
@@ -893,27 +839,9 @@ fn funding_waits_for_the_last_distinct_request_across_batches() {
             progress.advance_scan().unwrap();
             assert_eq!(progress.due_requests, 2);
             assert_eq!(progress.due_amount, 110);
-            assert_eq!(progress.withdrawals_funded, Some(spendable >= 110));
-            assert_eq!(
-                progress.withdrawal_reserve,
-                if spendable >= 110 { 110 } else { 0 }
-            );
-            assert_eq!(
-                progress.spendable - progress.withdrawal_reserve,
-                match spendable {
-                    100 => 100,
-                    110 => 0,
-                    _ => 2,
-                }
-            );
-            assert_eq!(
-                progress.phase,
-                if spendable >= 110 {
-                    RolloverPhase::Payments
-                } else {
-                    RolloverPhase::Shortfall
-                }
-            );
+            assert_eq!(progress.withdrawals_funded, None);
+            assert_eq!(progress.withdrawal_reserve, 0);
+            assert_eq!(progress.phase, RolloverPhase::Actions);
             assert_eq!(progress.pending_operations, 0);
             assert_eq!(first.status, WithdrawalStatus::Pending);
             assert_eq!(second.status, WithdrawalStatus::Pending);
@@ -959,238 +887,6 @@ fn rebate_cannot_consume_reserved_withdrawals_or_pay_during_shortfall_processing
     }
 }
 
-#[test]
-fn shortfall_cannot_finish_with_partial_or_duplicate_failures() {
-    for (failed_requests, failed_amount) in [(1, 110), (2, 60), (3, 110)] {
-        let mut progress = RolloverProgress {
-            active: true,
-            phase: RolloverPhase::Shortfall,
-            scan_bound: 2,
-            scan_cursor: 1,
-            due_amount: 110,
-            due_requests: 2,
-            withdrawals_funded: Some(false),
-            failed_amount,
-            failed_requests,
-            ..Default::default()
-        };
-        assert_eq!(
-            progress.advance_scan().unwrap_err(),
-            ComfiError::IncompleteWithdrawalScan.into()
-        );
-        assert_eq!(
-            progress.require_member_phase().unwrap_err(),
-            ComfiError::IncompleteWithdrawalScan.into()
-        );
-    }
-}
-
-impl RolloverProgress {
-    /// Consume exactly the head selected by the scan. All structural checks
-    /// must succeed before a genuine eligibility or destination failure can
-    /// release funds. CPI and accounting errors roll back the entire attempt.
-    #[inline(never)]
-    pub(crate) fn pay_next<'info>(
-        &mut self,
-        pool: &mut Account<'info, Pool>,
-        vault: &Account<'info, TokenAccount>,
-        accounts: &'info [AccountInfo<'info>],
-    ) -> Result<()> {
-        use crate::pool::{
-            pool_handlers::record_spend_benefit, transfer_from_pool_vault, Member, MemberStatus,
-        };
-        use anchor_spl::token::Token;
-
-        let [approval, info, requester, destination, token, provider @ ..] = accounts else {
-            return err!(ComfiError::IncompleteWithdrawalScan);
-        };
-        let mut proposal = read_proposal(approval, self.pool)?;
-        require!(
-            self.next_payment == Some(proposal.id)
-                && self.withdrawals_funded == Some(true)
-                && proposal.state == ProposalState::Executable
-                && proposal.executable_cycle <= self.ending_cycle
-                && proposal.executable_after <= self.cutoff
-                && !self.locked
-                && !pool.is_locked
-                && self.funded_members == pool.funded_member_count,
-            ComfiError::InvalidRolloverProposal
-        );
-        require!(
-            proposal.action
-                == ProposalAction::ApproveWithdrawal {
-                    request: info.key()
-                }
-                && info.is_writable,
-            ComfiError::InvalidWithdrawalAccount
-        );
-        let mut request = Account::<WithdrawalRequest>::try_from(info)?;
-        require!(
-            request.pool == self.pool
-                && request.requires_proposal
-                && request.status == WithdrawalStatus::Pending
-                && request.last_due_cycle == Some(self.ending_cycle)
-                && request.amount > 0,
-            ComfiError::InvalidWithdrawalAccount
-        );
-        require_keys_eq!(
-            destination.key(),
-            request.recipient,
-            ComfiError::RecipientMismatch
-        );
-        let token_program = Program::<Token>::try_from(token)?;
-        require_keys_eq!(vault.owner, self.pool, ComfiError::InvalidVault);
-        let reserve = pool.withdrawal_reserve;
-        require!(
-            reserve <= self.spendable
-                && reserve <= pool.total_conferred_capital
-                && reserve
-                    <= vault
-                        .amount
-                        .saturating_sub(pool.total_non_conferred_capital),
-            ComfiError::WithdrawalReserveProtected
-        );
-        let amount = request.amount;
-        pool.withdrawal_reserve = reserve
-            .checked_sub(amount)
-            .ok_or(ComfiError::WithdrawalNotReserved)?;
-
-        let mut member = None;
-        let eligible = if let Some(key) = request.installation {
-            use anchor_lang::solana_program::bpf_loader_upgradeable;
-            require_keys_eq!(
-                requester.key(),
-                key,
-                ComfiError::InvalidAutomationInstallation
-            );
-            let installation = Account::<crate::AutomationInstallation>::try_from(requester)?;
-            require_keys_eq!(
-                installation.pool,
-                self.pool,
-                ComfiError::InvalidAutomationInstallation
-            );
-            let [program, data] = provider else {
-                return err!(ComfiError::InvalidAutomationProgram);
-            };
-            require_keys_eq!(
-                program.key(),
-                installation.implementation_program,
-                ComfiError::InvalidAutomationProgram
-            );
-            let expected = Pubkey::find_program_address(
-                &[program.key.as_ref()],
-                &bpf_loader_upgradeable::id(),
-            )
-            .0;
-            require_keys_eq!(data.key(), expected, ComfiError::InvalidAutomationProgram);
-            // Legacy immutable programs have no ProgramData. For upgradeable
-            // deployments the exact PDA above is mandatory even after revocation.
-            let deployment = (program.owner == &bpf_loader_upgradeable::id()).then_some(data);
-            installation.usdc_spender(key) == request.requester
-                && installation.status == crate::AutomationInstallationStatus::Active
-                && program.executable
-                && deployment.is_none_or(|pd| {
-                    pd.owner == &bpf_loader_upgradeable::id() && !pd.data_is_empty()
-                })
-                && crate::automation::inspect_program_deployment(program, deployment)?.0
-                    == installation.approved_deployment_slot
-        } else {
-            require!(
-                provider.is_empty() && requester.is_writable,
-                ComfiError::InvalidWithdrawalAccount
-            );
-            require_keys_eq!(
-                requester.key(),
-                request.requester,
-                ComfiError::InvalidWithdrawalAccount
-            );
-            let mut account = Account::<Member>::try_from(requester)?;
-            Member::select(&mut account, self.ending_cycle, true)?;
-            require_keys_eq!(
-                account.pool,
-                self.pool,
-                ComfiError::InvalidWithdrawalAccount
-            );
-            let active = account.status == MemberStatus::Active
-                && account.is_funded_for_pool(pool)
-                && account.can_request_spend();
-            member = Some(account);
-            active
-        };
-
-        // An absent or malformed token account at the exact recorded address
-        // is a verified bad destination. Substitution was rejected above.
-        let valid_destination =
-            if destination.owner == &Token::id() && destination.key() != vault.key() {
-                let data = destination.try_borrow_data()?;
-                TokenAccount::try_deserialize(&mut &data[..])
-                    .is_ok_and(|to| to.mint == vault.mint && !to.is_frozen())
-            } else {
-                false
-            };
-        self.next_payment = request.next_payment.take();
-        if eligible && valid_destination {
-            require!(
-                destination.is_writable,
-                ComfiError::InvalidWithdrawalAccount
-            );
-            let to = Account::<TokenAccount>::try_from(destination)?;
-            transfer_from_pool_vault(&token_program, vault, &to, pool, amount)?;
-            record_spend_benefit(pool, member.as_deref_mut(), amount, true)?;
-            if let Some(account) = member {
-                account.exit(&crate::ID)?;
-            }
-            self.pending_operations = self
-                .pending_operations
-                .checked_add(1)
-                .ok_or(ComfiError::MathOverflow)?;
-            self.paid_requests = self.paid_requests.checked_add(1).ok_or(ComfiError::MathOverflow)?;
-            self.paid_amount = self.paid_amount.checked_add(amount).ok_or(ComfiError::MathOverflow)?;
-            request.status = WithdrawalStatus::Spent;
-            proposal.state = ProposalState::Executed;
-        } else {
-            self.failed_requests = self
-                .failed_requests
-                .checked_add(1)
-                .ok_or(ComfiError::MathOverflow)?;
-            self.failed_amount = self
-                .failed_amount
-                .checked_add(u128::from(amount))
-                .ok_or(ComfiError::MathOverflow)?;
-            self.withdrawal_reserve = self
-                .withdrawal_reserve
-                .checked_sub(amount)
-                .ok_or(ComfiError::WithdrawalNotReserved)?;
-            request.status = WithdrawalStatus::PaymentFailed;
-            request.failure = Some(if eligible {
-                WithdrawalFailure::InvalidDestination
-            } else if request.installation.is_some() {
-                WithdrawalFailure::AutomationUnauthorized
-            } else {
-                WithdrawalFailure::MemberIneligible
-            });
-            request.next_payment = self.next_failure.replace(proposal.id);
-            proposal.state = ProposalState::PaymentFailed;
-        }
-        pool.pending_approvals = pool.pending_approvals.checked_sub(1).ok_or(ComfiError::InvalidRolloverProgress)?;
-        self.ready_count = self
-            .ready_count
-            .checked_sub(1)
-            .ok_or(ComfiError::InvalidRolloverProgress)?;
-        require!(
-            self.next_payment.is_none() == (pool.withdrawal_reserve == 0),
-            ComfiError::IncompleteWithdrawalScan
-        );
-        if self.next_payment.is_none() {
-            self.phase = RolloverPhase::Members;
-            self.start_actions();
-        }
-        request.exit(&crate::ID)?;
-        proposal.try_serialize(&mut &mut approval.try_borrow_mut_data()?[..])?;
-        Ok(())
-    }
-}
-
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, InitSpace, PartialEq, Eq, Debug)]
 pub enum WithdrawalFailure {
     Shortfall,
@@ -1198,6 +894,7 @@ pub enum WithdrawalFailure {
     MemberIneligible,
     AutomationUnauthorized,
     PoolClosed,
+    BudgetRejected,
 }
 
 #[account]
@@ -1280,8 +977,7 @@ pub(crate) fn record_failure(ctx: Context<RecordWithdrawalFailure>, expected: cr
     });
     // Scheduling is independent of successor rent and consumes no new ID.
     if !pool.is_closing && request.status == WithdrawalStatus::FundingFailed {
-        approval.failed(progress.ending_cycle, crate::ExecutionReason::Shortfall)?;
-        approval.state = ProposalState::FundingFailed;
+        require!(approval.terms.runtime.disposition == crate::Disposition::Failed, ComfiError::InvalidRolloverProposal);
         request.retry_proposal = Some(approval.id);
     }
     // The payment link was repurposed when this request left the due list.
@@ -1313,6 +1009,7 @@ fn retry_excludes_older_delayed_approvals_and_manual_duplicates() {
         last_due_cycle: Some(7),
         installation: None,
         next_payment: None,
+        liability_index: None,
         retry_proposal: Some(4),
         failure: None,
     };
@@ -1361,6 +1058,6 @@ fn retry_excludes_older_delayed_approvals_and_manual_duplicates() {
             assert_eq!(progress.due_requests, 0);
         }
     }
-    assert_eq!(progress.next_payment, Some(4));
+    assert_eq!(progress.due_requests, 1);
     assert_eq!(progress.due_amount, 50);
 }

@@ -153,6 +153,12 @@ impl Published {
         );
         if p.active {
             // A committed successor occupies an inventory ID immediately.
+            // Acceptance commits the entire range and ending index at N.
+            // Provisional configuration, roster and rebate stay in the working image.
+            if c.phase == RolloverPhase::Budget && p.phase == RolloverPhase::BudgetResults {
+                self.root.withdrawal_reserve = pool.withdrawal_reserve;
+                self.root.cumulative_benefit_per_member = pool.cumulative_benefit_per_member;
+            }
             self.root.next_proposal_id = pool.next_proposal_id;
             self.root.pending_approvals = pool.pending_approvals;
             let info = pool.to_account_info();
@@ -201,13 +207,15 @@ impl Published {
                 && next.funded_member_count == p.plan_funded
                 && next.voting_member_count <= next.funded_member_count
                 && next.head_member.is_none() == (next.member_count == 0)
-                && next.withdrawal_reserve == 0
+                && next.withdrawal_reserve == self.root.withdrawal_reserve
+                && u128::from(next.withdrawal_reserve) == c.outstanding
+                && next.withdrawal_reserve >= p.outstanding_amount
                 && next.total_escrowed_surplus <= next.total_non_conferred_capital
                 && capital(&self.root) == capital(next) + u128::from(p.last_rebate_paid)
                 && p.planned_operations == Some(p.last_completed_operations)
-                && p.paid_amount == p.withdrawal_reserve
-                && p.failed_amount.checked_add(u128::from(p.paid_amount)) == Some(p.due_amount)
-                && p.paid_requests.checked_add(p.failed_requests) == Some(p.due_requests)
+                && p.paid_amount.checked_add(p.outstanding_amount) == Some(p.withdrawal_reserve)
+                && p.failed_amount.checked_add(u128::from(p.withdrawal_reserve)) == Some(p.due_amount)
+                && p.paid_requests.checked_add(p.outstanding_requests).and_then(|n| n.checked_add(p.failed_requests)) == Some(p.due_requests)
                 && p.next_payment.is_none()
                 && p.next_failure.is_none()
                 && p.ready_count == 0

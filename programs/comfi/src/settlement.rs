@@ -13,7 +13,7 @@ use anchor_spl::token::{Token, TokenAccount};
 
 impl RolloverProgress {
     pub(crate) fn start_actions(&mut self) {
-        if self.phase == RolloverPhase::Members && self.ready_count != 0 {
+        if self.phase == RolloverPhase::Members && (self.ready_count != 0 || self.budget_expected != 0) {
             self.phase = RolloverPhase::Actions;
         }
     }
@@ -34,6 +34,8 @@ impl RolloverProgress {
         pool: &mut Account<'info, Pool>,
         payer: &Signer<'info>,
         system: &Program<'info, System>,
+        control: &mut crate::Control,
+        vault: &Account<'info, TokenAccount>,
         accounts: &'info [AccountInfo<'info>],
     ) -> Result<()> {
         let [page, item, extras @ ..] = accounts else {
@@ -69,7 +71,9 @@ impl RolloverProgress {
         let terminal = self.phase == RolloverPhase::Terminal;
         let withdrawal = matches!(proposal.action, ProposalAction::ApproveWithdrawal { .. });
         let provider = proposal.action.is_automation_action();
-        if self.phase == RolloverPhase::Effects {
+        if matches!(self.phase, RolloverPhase::Budget | RolloverPhase::BudgetResults) {
+            self.budget_item(pool, control, vault, payer, &mut proposal, extras)?;
+        } else if self.phase == RolloverPhase::Effects {
             if provider && proposal.terms.runtime.transition == self.execution_transition {
                 let [info] = extras else { return err!(ComfiError::InvalidExecutionReceipt); };
                 let receipt = crate::ExecutionReceipt::load(info, &proposal, self.ending_cycle)?;
@@ -84,7 +88,7 @@ impl RolloverProgress {
             }
         } else if terminal && withdrawal && proposal.state == ProposalState::Executable {
             self.retire_approval(pool, &mut proposal, extras)?;
-        } else if !terminal && !withdrawal && !provider && self.due(&proposal) {
+        } else if !terminal && !withdrawal && !provider && proposal.terms.group != crate::MergeGroup::Budget && self.due(&proposal) {
             if proposal.action == ProposalAction::ClosePool {
                 require!(extras.is_empty(), ComfiError::InvalidRolloverProposal);
                 if self.voted_close {
@@ -111,11 +115,8 @@ impl RolloverProgress {
                 }
                 receipt.snapshot(&proposal);
                 receipt.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
-            } else if crate::governance::rollover_governance(pool, &mut proposal, payer, system, self.cutoff, extras)? {
-                proposal.state = ProposalState::Executed;
-                self.count(1)?;
             } else {
-                proposal.state = ProposalState::Superseded;
+                return err!(ComfiError::InvalidRolloverProposal);
             }
             self.ready_count = self.ready_count.checked_sub(1).ok_or(ComfiError::InvalidRolloverProgress)?;
         } else {
@@ -137,7 +138,11 @@ impl RolloverProgress {
                 self.phase = RolloverPhase::Effects;
             } else {
                 require!(self.ready_count == 0, ComfiError::IncompleteWithdrawalScan);
-                self.phase = RolloverPhase::Members;
+                self.phase = match self.phase {
+                    RolloverPhase::Actions | RolloverPhase::Effects if self.budget_expected > 0 => RolloverPhase::Budget,
+                    RolloverPhase::Budget => RolloverPhase::BudgetResults,
+                    _ => RolloverPhase::Members,
+                };
             }
         }
         Ok(())
@@ -326,7 +331,6 @@ impl RolloverProgress {
                 && self.ready_count == 0
                 && self.scan_cursor == self.scan_bound
                 && pool.rollover_cursor.is_none()
-                && pool.withdrawal_reserve == 0
                 && self
                     .planned_operations
                     .is_none_or(|n| n == self.pending_operations),
@@ -384,6 +388,7 @@ impl RolloverProgress {
         let net = vault
             .amount
             .checked_sub(rebate)
+            .filter(|n| *n >= pool.withdrawal_reserve)
             .ok_or(ComfiError::WithdrawalReserveProtected)?;
         match progress.phase {
             RolloverPhase::Terminal => {
@@ -391,6 +396,8 @@ impl RolloverProgress {
                     pool,
                     &ctx.accounts.cranker,
                     &ctx.accounts.system_program,
+                    &mut ctx.accounts.control,
+                    vault,
                     ctx.remaining_accounts,
                 )
             }
@@ -420,7 +427,7 @@ impl RolloverProgress {
                     rebate > 0
                         && progress.planned_operations == Some(progress.pending_operations)
                         && progress.fundable_at_completion()? == rebate
-                        && net >= pool.total_non_conferred_capital
+                        && net - pool.withdrawal_reserve >= pool.total_non_conferred_capital
                         && vault.owner == pool.key()
                         && recipient.mint == vault.mint
                         && recipient.owner == ctx.accounts.cranker.key()

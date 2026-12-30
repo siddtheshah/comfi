@@ -953,7 +953,7 @@ impl Pool {
             return;
         }
 
-        if self.member_count == 0 && self.withdrawal_reserve == 0 {
+        if self.member_count == 0 {
             self.enter_closure();
             self.is_locked = false;
             return;
@@ -980,7 +980,7 @@ impl Pool {
             });
 
             // Evaluate Auto-Closure trigger:
-            if self.withdrawal_reserve == 0 && self.auto_close_cycles_threshold > 0
+            if self.auto_close_cycles_threshold > 0
                 && self.locked_consecutive_cycles >= self.auto_close_cycles_threshold
             {
                 self.enter_closure();
@@ -1034,16 +1034,16 @@ impl Pool {
         self.is_closing = true;
         self.is_locked = false;
         self.closing_non_conferred_basis = self.total_non_conferred_capital;
-        self.closing_conferred_pool_capital = self.total_conferred_capital;
+        self.closing_conferred_pool_capital = self.total_conferred_capital.saturating_sub(self.withdrawal_reserve);
     }
 
     pub(crate) fn snapshot_closure_vault(&mut self, vault_balance: u64) {
         if !self.has_snapshotted_closure {
             if self.closing_non_conferred_basis == 0 && self.closing_conferred_pool_capital == 0 {
                 self.closing_non_conferred_basis = self.total_non_conferred_capital;
-                self.closing_conferred_pool_capital = self.total_conferred_capital;
+                self.closing_conferred_pool_capital = self.total_conferred_capital.saturating_sub(self.withdrawal_reserve);
             }
-            self.closing_vault_basis = vault_balance;
+            self.closing_vault_basis = vault_balance.saturating_sub(self.withdrawal_reserve);
             self.has_snapshotted_closure = true;
         }
     }
@@ -1058,7 +1058,7 @@ impl Pool {
         } else {
             face
         };
-        payout.min(vault)
+        payout.min(vault.saturating_sub(self.withdrawal_reserve))
     }
 
     fn settle_eviction_escrow(&mut self, member: &mut Member, vault: u64) -> Result<u64> {
@@ -1421,15 +1421,16 @@ pub struct WithdrawalRequest {
     pub bump: u8,
     pub last_due_cycle: Option<u64>,
     pub installation: Option<Pubkey>,
-    /// Previous distinct approval in the frozen scan, consumed in reverse order.
+    /// Previous failed approval, consumed by the outcome cursor.
     pub next_payment: Option<u64>,
-    /// After a failure only this fresh vote can authorize payment.
+    /// Only this deferred approval or fresh successor may authorize payment.
     pub retry_proposal: Option<u64>,
     pub failure: Option<crate::WithdrawalFailure>,
+    pub liability_index: Option<u64>,
 }
 
 impl WithdrawalRequest {
-    pub const SPACE: usize = 8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9 + 33 + 9 + 9 + 2;
+    pub const SPACE: usize = 8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9 + 33 + 9 + 9 + 2 + 9;
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
@@ -1601,6 +1602,7 @@ pub enum WithdrawalStatus {
     Cancelled,
     FundingFailed,
     PaymentFailed,
+    Outstanding,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -2224,18 +2226,10 @@ fn roll_batch<'info>(mut ctx: Context<'info, RollCycle<'info>>, expected: crate:
     require!(accounts.pool.to_account_info().data_len() >= Pool::SPACE, ComfiError::ClosureClaimsMigrationRequired);
     accounts.control.enter(accounts.pool.key(), &mut accounts.pool, &mut accounts.progress,
         expected, accounts.vault.amount, Clock::get()?.unix_timestamp)?;
-    // Scan and payment effects are committed at N. All later pool changes
-    // run against the working image and return the committed root to Anchor.
-    let published = if accounts.progress.phase == crate::RolloverPhase::Payments {
-        None
-    } else {
-        Some(crate::publication::Published::begin(&mut accounts.pool, &mut accounts.progress, &mut accounts.control)?)
-    };
+    let published = crate::publication::Published::begin(&mut accounts.pool, &mut accounts.progress, &mut accounts.control)?;
     apply_batch(&mut ctx, atomic_advance, testing)?;
-    if let Some(published) = published {
-        let a = &mut ctx.accounts;
-        published.finish(&mut a.pool, &mut a.progress, &mut a.control, Some(&mut a.cycle_electorate))?;
-    }
+    let a = &mut ctx.accounts;
+    published.finish(&mut a.pool, &mut a.progress, &mut a.control, Some(&mut a.cycle_electorate))?;
     ctx.accounts.control.checkpoint(&ctx.accounts.pool, &ctx.accounts.progress)
 }
 
@@ -2251,13 +2245,10 @@ fn apply_batch<'info>(ctx: &mut Context<'info, RollCycle<'info>>, atomic_advance
         return RolloverProgress::finish_batch(ctx);
     }
     require!(!pool.is_closing, ComfiError::PoolIsClosing);
-    if progress.phase == crate::RolloverPhase::Payments {
+    if matches!(progress.phase, RolloverPhase::Actions | RolloverPhase::Effects | RolloverPhase::Budget | RolloverPhase::BudgetResults) {
         require!(atomic_advance.is_none(), ComfiError::IncompleteWithdrawalScan);
-        return progress.pay_next(pool, &ctx.accounts.vault, ctx.remaining_accounts);
-    }
-    if matches!(progress.phase, RolloverPhase::Actions | RolloverPhase::Effects) {
-        require!(atomic_advance.is_none(), ComfiError::IncompleteWithdrawalScan);
-        return progress.action(pool, &ctx.accounts.cranker, &ctx.accounts.system_program, ctx.remaining_accounts);
+        return progress.action(pool, &ctx.accounts.cranker, &ctx.accounts.system_program,
+            &mut ctx.accounts.control, &ctx.accounts.vault, ctx.remaining_accounts);
     }
     // Even with a zero rate, freeze the exact count before fixing claim weights.
     if progress.phase == RolloverPhase::Planning || (progress.phase == RolloverPhase::Members
@@ -2271,7 +2262,6 @@ fn apply_batch<'info>(ctx: &mut Context<'info, RollCycle<'info>>, atomic_advance
             && !progress.planned_close && progress.reserved_rebate == 0 && progress.pending_operations == 0),
         ComfiError::IncompleteWithdrawalScan
     );
-    require!(pool.withdrawal_reserve == 0, ComfiError::IncompleteWithdrawalScan);
     pool.scanning_withdrawals = false;
     if pool.rollover_cursor.is_none() {
         let next_start = if testing { now } else { pool.next_cycle_start()? };
@@ -2481,6 +2471,7 @@ fn create_withdrawal(
     request.next_payment = None;
     request.retry_proposal = None;
     request.failure = None;
+    request.liability_index = None;
     request.bump = bump;
     pool.next_request_id = pool.next_request_id
         .checked_add(1)
@@ -3082,7 +3073,7 @@ pub(crate) fn tally_batch(
             let junior_balance = pool.closing_vault_basis
                 .saturating_sub(pool.closing_non_conferred_basis)
                 .saturating_sub(pool.total_settled_capital)
-                .min(vault_balance.saturating_sub(pool.total_non_conferred_capital));
+                .min(vault_balance.saturating_sub(pool.withdrawal_reserve).saturating_sub(pool.total_non_conferred_capital));
             (exited_claims, pool.head_member, junior_balance)
         }
         ClosureClaims::Counting { positive_claims, next_member, junior_balance } => {
@@ -3130,7 +3121,7 @@ pub(super) fn closure_conferred_refund(
     }
 
     // Non-conferred capital already includes unpaid eviction escrow.
-    let vault_for_junior = vault_balance
+    let vault_for_junior = vault_balance.saturating_sub(pool.withdrawal_reserve)
         .saturating_sub(pool.total_non_conferred_capital.max(non_conferred_refund));
     let share = u128::from(net_conferred_share) * u128::from(junior_balance) / positive_claims;
     share.min(u128::from(vault_for_junior)) as u64
@@ -3998,7 +3989,7 @@ mod tests {
         assert_eq!(SpenderCycle::SPACE, 8 + 32 + 32 + 8 + 8 + 8 + 1);
         assert_eq!(
             WithdrawalRequest::SPACE,
-            8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9 + 33 + 9 + 9 + 2
+            8 + 32 + 8 + 32 + 32 + 8 + 32 + 1 + 1 + 1 + 9 + 33 + 9 + 9 + 2 + 9
         );
         assert_eq!(
             Proposal::SPACE,
@@ -7839,7 +7830,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_closure_waits_for_the_live_withdrawal_reserve() {
+    fn automatic_closure_preserves_the_live_withdrawal_reserve() {
         for members in [0, 3] {
             let mut pool = create_test_pool();
             pool.member_count = members;
@@ -7849,11 +7840,9 @@ mod tests {
             pool.withdrawal_reserve = 110;
             let key = Pubkey::new_unique();
             pool.evaluate_lock_and_auto_close(key);
-            assert!(!pool.is_closing);
-            assert!(pool.is_locked);
             assert_eq!(pool.withdrawal_reserve, 110);
-            pool.withdrawal_reserve = 0;
-            pool.evaluate_lock_and_auto_close(key);
+            pool.snapshot_closure_vault(140);
+            assert_eq!(pool.closing_vault_basis, 30);
             assert!(pool.is_closing);
         }
     }

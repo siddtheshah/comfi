@@ -136,7 +136,7 @@ pub(crate) fn rollover_governance<'info>(
     require_due(pool, proposal, cutoff)?;
     match proposal.action {
         ProposalAction::SetSpenderLimit { member, .. } => {
-            return rollover_limit(pool, proposal, member, payer, accounts);
+            return rollover_limit(pool, proposal, member, payer, accounts, false);
         }
         ProposalAction::ConfigurationModification { .. } => {
             require!(accounts.is_empty(), ComfiError::ProposalTargetMismatch);
@@ -243,12 +243,13 @@ pub(crate) fn eligible_provider(
 }
 
 #[inline(never)]
-fn rollover_limit<'info>(
+pub(crate) fn rollover_limit<'info>(
     pool: &Account<'info, Pool>,
     proposal: &mut Proposal,
     spender: Pubkey,
     payer: &Signer<'info>,
     accounts: &'info [AccountInfo<'info>],
+    staging: bool,
 ) -> Result<bool> {
     let next = pool
         .current_cycle
@@ -300,13 +301,13 @@ fn rollover_limit<'info>(
         {
             return Ok(false);
         }
-        if member.role == MemberRole::Member {
+        if !staging && member.role == MemberRole::Member {
             member.role = MemberRole::Spender;
             member.stage(info, next)?;
         }
     }
     let mut cycle = if cycle_info.data_is_empty() {
-        init_cycle(payer, cycle_info, &seeds, bump)?;
+        allocate(payer, cycle_info, &[seeds[0], seeds[1], seeds[2], seeds[3], &[bump]], SpenderCycle::SPACE)?;
         SpenderCycle {
             pool: pool_key,
             member: spender,
@@ -325,19 +326,24 @@ fn rollover_limit<'info>(
                 && cycle.bump == bump,
             ComfiError::InvalidSpendCycle
         );
+        // Only the ordered budget pass can create an N+1 cycle. A second
+        // proposal for this target conflicts even if the first cap is zero.
+        if staging { return Ok(false); }
         cycle
     };
-    apply_spender_limit(pool_key, next, proposal, spender, &mut cycle, bump)?;
+    if !staging {
+        apply_spender_limit(pool_key, next, proposal, spender, &mut cycle, bump)?;
+    }
     cycle.try_serialize(&mut &mut cycle_info.try_borrow_mut_data()?[..])?;
     Ok(true)
 }
 
 /// Accept a prefunded PDA without charging the cranker for rent twice.
-fn init_cycle<'info>(
+pub(crate) fn allocate<'info>(
     payer: &Signer<'info>,
     info: &AccountInfo<'info>,
-    seeds: &[&[u8]; 4],
-    bump: u8,
+    signer: &[&[u8]],
+    space: usize,
 ) -> Result<()> {
     require_keys_eq!(
         *info.owner,
@@ -345,7 +351,7 @@ fn init_cycle<'info>(
         ComfiError::InvalidSpendCycle
     );
     let rent = Rent::get()?
-        .minimum_balance(SpenderCycle::SPACE)
+        .minimum_balance(space)
         .saturating_sub(info.lamports());
     if rent > 0 {
         system_program::transfer(
@@ -359,7 +365,6 @@ fn init_cycle<'info>(
             rent,
         )?;
     }
-    let signer: &[&[u8]] = &[seeds[0], seeds[1], seeds[2], seeds[3], &[bump]];
     system_program::allocate(
         CpiContext::new_with_signer(
             system_program::ID,
@@ -368,7 +373,7 @@ fn init_cycle<'info>(
             },
             &[signer],
         ),
-        SpenderCycle::SPACE as u64,
+        space as u64,
     )?;
     system_program::assign(
         CpiContext::new_with_signer(

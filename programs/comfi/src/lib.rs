@@ -8,6 +8,8 @@ pub mod rollover;
 mod control;
 pub use control::*;
 mod settlement;
+mod budget;
+pub use budget::*;
 mod execution;
 pub use execution::*;
 mod publication;
@@ -126,19 +128,20 @@ pub mod comfi {
     /// Scan the next indexed proposal prefix before member rollover. Supply
     /// the earlier output page when compacting across pages, then writable
     /// proposals with their governed installations or withdrawal requests.
+    /// Include the canonical receipt after each eligible budget item.
     pub fn scan_rollover_withdrawals<'info>(ctx: Context<'info,ScanRolloverWithdrawals<'info>>, page: u64, cursor: u64, expected: Checkpoint) -> Result<()> {
-        rollover::scan_batch(ctx, page, cursor, expected, RolloverPhase::Proposals)
-    }
-
-    /// Retire the complete due set after a verified collective shortfall.
-    pub fn fail_rollover_withdrawals<'info>(ctx: Context<'info,ScanRolloverWithdrawals<'info>>, page: u64, cursor: u64, expected: Checkpoint) -> Result<()> {
-        rollover::scan_batch(ctx, page, cursor, expected, RolloverPhase::Shortfall)
+        rollover::scan_batch(ctx, page, cursor, expected)
     }
 
     pub fn record_withdrawal_failure(ctx: Context<RecordWithdrawalFailure>, expected: Checkpoint) -> Result<()> {
         rollover::record_failure(ctx, expected)
     }
 
+    /// Budget passes use the inventory page, proposal, and writable budget.
+    /// For a frozen edit add its receipt, then in Budget pass the limit
+    /// target and N+1 cycle or request, liability, destination, requester
+    /// and provider deployment evidence. BudgetResults takes only accepted
+    /// limit member (if any) and cycle, or a non-accepted payment request.
     pub fn roll_cycle<'info>(ctx: Context<'info, RollCycle<'info>>, expected: crate::Checkpoint) -> Result<()> {
         pool::pool_handlers::roll_cycle(ctx, expected)
     }
