@@ -61,7 +61,7 @@ test('recover a deployed pool after reload, deposit, pause and departure', async
   expect(pools).toHaveLength(1)
   const pool = pools[0]
   expect(pool.memberCap).toBe(36); expect(pool.cycleDurationSeconds).toBe(14n * 86400n); expect(pool.voteThreshold).toBe(6000)
-  const member = (await walletMemberships(connection, program, [pool.address], wallet)).get(pool.address)!
+  const member = (await walletMemberships(connection, program, [pool], wallet)).get(pool.address)!
   expect(member.role).toBe('Admin'); expect(member.status).toBe('Active'); expect(member.depositedTotal).toBe(25_000_000n)
   const [global] = PublicKey.findProgramAddressSync([Buffer.from('global')], program)
   const config = await connection.getAccountInfo(global)
@@ -77,7 +77,7 @@ test('recover a deployed pool after reload, deposit, pause and departure', async
   await page.getByTestId(`pool-pool-${pool.id}`).click()
   await page.getByTestId('tab-people').click()
   await page.getByTestId('subnav-actions').click()
-  const currentMember = async () => (await walletMemberships(connection, program, [pool.address], wallet)).get(pool.address)
+  const currentMember = async () => (await walletMemberships(connection, program, [pool], wallet)).get(pool.address)
   await page.getByLabel('Amount (USDC)').fill('3')
   await page.getByRole('button', { name: 'Deposit USDC', exact: true }).click()
   await page.getByRole('button', { name: 'Approve action' }).click()

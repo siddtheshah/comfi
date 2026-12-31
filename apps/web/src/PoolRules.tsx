@@ -60,7 +60,7 @@ export function PoolRules({ pool }: { pool: OnChainPool }) {
       {spec('Withdrawals & admissions', deadline(pool.withdrawalDeadlineCycles || 1n, pool.withdrawalExecutionMode), deadline(pool.pendingWithdrawalDeadlineCycles || 1n, pool.pendingWithdrawalExecutionMode))}
       {spec('Configuration changes', deadline(pool.configModificationDeadlineCycles, pool.configModificationExecutionMode), deadline(pool.pendingConfigModificationDeadlineCycles, pool.pendingConfigModificationExecutionMode))}
       {metrics && spec('Eviction', deadline(metrics.evictionDeadlineCycles || pool.withdrawalDeadlineCycles, metrics.evictionExecutionMode), deadline(metrics.pendingEvictionDeadlineCycles || pool.pendingWithdrawalDeadlineCycles, metrics.pendingEvictionExecutionMode))}
-      {metrics && spec('Pool closure', deadline(metrics.closeDeadlineCycles, metrics.closeExecutionMode))}
+      {metrics && spec('Pool closure', duration(metrics.closureTiming.duration) + ' ballot · ' + duration(metrics.closureTiming.notice) + ' notice')}
     </div>
 
     {metrics && <>

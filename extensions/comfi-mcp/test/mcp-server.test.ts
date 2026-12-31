@@ -1,11 +1,12 @@
 import test from 'node:test'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
-import { decodeControl, decodeExecutionReceipt, decodeRebate, decodeRolloverProgress, decodeWithdrawal, DISCRIMINATORS } from '../src/rollover.js'
+import { fetchOperatorState, closureStatus, effectiveWithdrawalStatus, decodeControl, decodeExecutionReceipt, decodeRebate, decodeRolloverProgress, decodeWithdrawal, DISCRIMINATORS } from '../src/rollover.js'
 import type { AddressInfo } from 'node:net'
 import { Connection, PublicKey } from '@solana/web3.js'
 import {
   createSolanaComfiClient,
+  describeOperator,
   decodeMember,
   decodePoolSummary,
   decodeProposal,
@@ -267,7 +268,8 @@ test('execution links bind the live proposal and reject one-time approvals', asy
   assert.throws(() => prepareActionLink(base, args, record), /only at rollover/)
   assert.throws(() => prepareActionLink(base, args, { ...record, id: '2' }), /matching on-chain proposal/)
   assert.throws(() => prepareActionLink(base, args, { ...record, kind: 'ClosePool', state: 'Executed' }), /no longer executable/)
-  assert.equal(prepareActionLink(base, args, { ...record, kind: 'SetSpenderLimit' }).requiresWalletSignature, true)
+  assert.throws(() => prepareActionLink(base, args, { ...record, kind: 'SetSpenderLimit' }), { message: 'Budget proposals require collective rollover.' })
+  assert.equal(prepareActionLink(base, args, { ...record, kind: 'AdmitMember' }).requiresWalletSignature, true)
   assert.equal(prepareActionLink(base, { ...args, action: 'roll_cycle' }).requiresWalletSignature, false)
   const client = createMockClient()
   const server = new ComfiMcpServer(client)
@@ -391,4 +393,125 @@ test('member status checks both owners and wallet identity in the same RPC snaps
   await assert.rejects(lookup, { message: 'Member does not match pool and wallet' })
   member.data.set(wallet.toBytes(), 40)
   assert.equal((await lookup()).member?.address, key.toBase58())
+})
+
+test('operator state distinguishes staged, accepted and paid liabilities through closure', async t => {
+  const program = new PublicKey(SAMPLE_PROGRAM_ID)
+  const pool = new PublicKey(SAMPLE_POOL_ADDRESS)
+  const connection = new Connection('http://127.0.0.1:8899')
+  const seed = (id: bigint) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(id); return b }
+  const located = (name: keyof typeof DISCRIMINATORS, size: number, key: string, ...indices: bigint[]) => {
+    const [pubkey, bump] = PublicKey.findProgramAddressSync([Buffer.from(key), pool.toBytes(), ...indices.map(seed)], program)
+    const data = account(name, size)
+    data[8] = 1
+    data[9] = bump
+    data.set(pool.toBytes(), 10)
+    return { pubkey, account: { owner: program, data } }
+  }
+  const c = located('Control', 512, 'control')
+  c.account.data[42] = 1
+  c.account.data.writeBigUInt64LE(7n, 44)
+  const b = located('Budget', 256, 'budget', 7n)
+  for (const offset of [58, 66, 74, 90]) b.account.data.writeBigUInt64LE(1n, offset)
+  b.account.data.writeBigUInt64LE(7n, 42)
+  b.account.data.writeBigUInt64LE(125n, 98)
+  const l = located('Liability', 256, 'liability', 0n)
+  l.account.data.writeBigUInt64LE(7n, 50)
+  l.account.data.writeBigUInt64LE(125n, 58)
+  l.account.data.set(pool.toBytes(), 74)
+  t.mock.method(connection, 'getProgramAccounts', async (_: PublicKey, config: { filters: unknown[] }) =>
+    config.filters.length === 1 ? [c, b, l] : [])
+  const fetch = () => fetchOperatorState(connection, program, SAMPLE_POOL_ADDRESS)
+  const request = { ...decodeWithdrawal(SAMPLE_POOL_ADDRESS, account('WithdrawalRequest', 226)),
+    pool: SAMPLE_POOL_ADDRESS, amount: 125n, requiresProposal: true, status: 'Outstanding' as const,
+    liabilityIndex: 0n, lastDueCycle: 0n }
+  const staged = await fetch()
+  assert.equal(staged.stagedLiabilities.length, 1)
+  assert.equal(effectiveWithdrawalStatus(request, staged, false), 'Pending')
+  assert.equal(effectiveWithdrawalStatus(request, staged, true), 'PoolClosed')
+  assert.equal(closureStatus(staged, 100n, 150n, 99n).queuedBoundary, 0n)
+  assert.equal(closureStatus(staged, 100n, 150n, 14499n).recoveryDue, false)
+  assert.deepEqual(closureStatus(staged, 100n, 150n, 14500n),
+    { won: true, queuedBoundary: 7n, recoveryAt: 14500n, recoveryDue: true, requiredYes: null })
+  b.account.data[146] = 1
+  c.account.data.writeBigUInt64LE(1n, 164)
+  await assert.rejects(fetch, { message: 'Inconsistent accepted budget and liabilities' })
+  b.account.data.writeBigUInt64LE(125n, 114)
+  await assert.rejects(fetch, { message: 'Inconsistent outstanding reserves. Refresh operator state.' })
+  c.account.data.writeBigUInt64LE(125n, 284)
+  const accepted = await fetch()
+  assert.equal(effectiveWithdrawalStatus(request, accepted, true), 'Outstanding')
+  assert.throws(() => effectiveWithdrawalStatus({ ...request, amount: 1n }, accepted, false),
+    { message: 'Withdrawal does not match accepted liability' })
+  const client = createMockClient()
+  const initial = await client.getPoolGovernance(SAMPLE_POOL_ADDRESS)
+  client.getPoolGovernance = async () => ({ ...initial, operator: describeOperator(accepted, initial.pool, 100n),
+    withdrawals: [{ address: SAMPLE_POOL_ADDRESS, liabilityIndex: '0', effectiveStatus: 'Outstanding' }] as typeof initial.withdrawals })
+  const server = new ComfiMcpServer(client)
+  const args = { action: 'settle_withdrawal', poolAddress: SAMPLE_POOL_ADDRESS, index: '0' }
+  const payment = await server.callTool('comfi_prepare_action_link', args)
+  assert.match(JSON.stringify(payment), /index=0/)
+  await assert.rejects(server.callTool('comfi_prepare_action_link', { ...args, index: '18446744073709551616' }),
+    { message: 'Expected a decimal u64 index.' })
+  l.account.data[202] = 1
+  b.account.data.writeBigUInt64LE(0n, 114)
+  b.account.data.writeBigUInt64LE(125n, 122)
+  c.account.data.writeBigUInt64LE(0n, 284)
+  c.account.data[42] = 2
+  const paid = await fetch()
+  assert.equal(closureStatus(paid, 100n, 100n, 20000n).recoveryDue, false)
+  client.getPoolGovernance = async () => ({ ...initial, operator: describeOperator(paid, initial.pool, 20000n) })
+  await assert.rejects(server.callTool('comfi_prepare_action_link', args),
+    { message: 'No accepted unpaid withdrawal at this index.' })
+  b.account.data[9] ^= 1
+  await assert.rejects(fetch, { message: 'Invalid Budget account' })
+})
+
+test('governance RPC returns serializable confirmed state and rejects a concurrent checkpoint', async t => {
+  const client = createSolanaComfiClient(createMockClient().getConfig())
+  const owner = new PublicKey(SAMPLE_PROGRAM_ID)
+  const pool = new PublicKey(SAMPLE_POOL_ADDRESS)
+  const root = { owner, data: Buffer.alloc(825) }
+  createHash('sha256').update('account:Pool').digest().copy(root.data, 0, 0, 8)
+  const [pubkey, bump] = PublicKey.findProgramAddressSync([Buffer.from('control'), pool.toBytes()], owner)
+  const data = account('Control', 512)
+  data[8] = 1
+  data[9] = bump
+  data.set(pool.toBytes(), 10)
+  const final = { owner, data: Buffer.from(data) }
+  t.mock.method(Connection.prototype, 'getMultipleAccountsInfoAndContext', async () =>
+    ({ context: { slot: 100 }, value: [root, { owner, data }] }))
+  t.mock.method(Connection.prototype, 'getMultipleAccountsInfo', async () => [root, final])
+  t.mock.method(Connection.prototype, 'getProgramAccounts', async (_: PublicKey, opts: { filters: unknown[] }) =>
+    opts.filters.length === 1 ? [{ pubkey, account: { owner, data } }] : [])
+  t.mock.method(Connection.prototype, 'getTokenAccountBalance', async () => ({ value: { amount: '10' } }))
+  t.mock.method(Connection.prototype, 'getBlockTime', async () => 14500)
+  const state = await client.getPoolGovernance(SAMPLE_POOL_ADDRESS)
+  assert.equal(state.operator?.control?.owner, 'Open')
+  assert.equal(state.operator?.chainTime, '14500')
+  assert.doesNotThrow(() => JSON.stringify(state))
+  final.data.writeBigUInt64LE(1n, 332)
+  await assert.rejects(client.getPoolGovernance(SAMPLE_POOL_ADDRESS),
+    { message: 'Rollover changed during lookup. Refresh operator state.' })
+})
+
+test('ballot review links bind sequence and refuse stale votes or premature recovery', async () => {
+  const client = createMockClient()
+  const initial = await client.getPoolGovernance(SAMPLE_POOL_ADDRESS)
+  const ballot = { sequence: '3', result: 'Voting', openedAt: '1', deadline: '100' }
+  const operator = { chainTime: '99', control: { owner: 'Rollover', transition: '8' }, ballot, votes: [],
+    closure: { won: false, recoveryDue: false } } as unknown as ReturnType<typeof describeOperator>
+  client.getPoolGovernance = async () => ({ ...initial, operator })
+  const server = new ComfiMcpServer(client)
+  const run = (args: Record<string, string>) => server.callTool('comfi_prepare_action_link', { poolAddress: SAMPLE_POOL_ADDRESS, ...args })
+  const vote = { action: 'vote_closure', voteChoice: 'no', sequence: '3' }
+  assert.match(JSON.stringify(await run(vote)), /sequence=3&choice=no/)
+  await assert.rejects(run({ ...vote, sequence: '2' }), { message: 'Closure ballot action is unavailable.' })
+  operator.chainTime = '100'
+  await assert.rejects(run(vote), { message: 'Closure ballot action is unavailable.' })
+  assert.match(JSON.stringify(await run({ action: 'finalize_closure_ballot', sequence: '3' })), /sequence=3/)
+  const recover = { action: 'recover_closure', transition: '8' }
+  await assert.rejects(run(recover), { message: 'Closure recovery is not due at this transition.' })
+  operator.closure.recoveryDue = true
+  assert.match(JSON.stringify(await run(recover)), /transition=8/)
 })

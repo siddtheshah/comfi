@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 
 import { createHash } from 'node:crypto'
 import { Keypair, PublicKey, Transaction } from '@solana/web3.js'
-import { memberBytes, programId, writer } from '../test/fixtures/governance'
+import { memberBytes, programId, proposalBytes, writer } from '../test/fixtures/governance'
 import { toBase58 } from '../src/solana'
 import { creator, poolAddress, poolBytes } from '../test/fixtures/pool'
 
@@ -149,12 +149,33 @@ test('Copilot uses decoded metrics and has no fabricated proposals or execution 
     }]))
   })
   await showTestPool(page)
+  const [control, bump] = PublicKey.findProgramAddressSync(
+    [Buffer.from('control'), new PublicKey(poolAddress).toBytes()], new PublicKey(programId))
+  const bytes = Buffer.alloc(512)
+  createHash('sha256').update('account:Control').digest().copy(bytes, 0, 0, 8)
+  bytes[8] = 1
+  bytes[9] = bump
+  bytes.set(new PublicKey(poolAddress).toBytes(), 10)
+  bytes.writeBigUInt64LE(42n, 44)
+  let available = true
+  await page.route('http://127.0.0.1:8899/', route => {
+    const { method, params, id } = route.request().postDataJSON()
+    const answer = (result: unknown) => route.fulfill({ json: { jsonrpc: '2.0', id, result } })
+    if (method === 'getSlot') return answer(1)
+    if (method === 'getTokenAccountBalance') return answer({ context: { slot: 1 }, value: { amount: '100000000' } })
+    if (method === 'getAccountInfo' && params[0] !== poolAddress) return answer({ context: { slot: 1 }, value: null })
+    if (method === 'getProgramAccounts' && params[1].filters?.[0]?.memcmp?.offset === 10) {
+      return answer(available ? [{ pubkey: control.toBase58(), account: { owner: programId,
+        lamports: 1, rentEpoch: 0, executable: false, data: [bytes.toString('base64'), 'base64'] } }] : [])
+    }
+    return route.fallback()
+  })
   await page.goto('/?dev=true')
   await page.getByTestId('pool-pool-0').click()
   await page.getByTestId('copilot-toggle-btn').click()
   await page.getByRole('button', { name: /Pool Insights/ }).click()
   await expect(page.getByText('Duration: 2592000 seconds')).toBeVisible()
-  await expect(page.getByText('Proposal lifecycle integration is pending.')).toBeVisible()
+  await expect(page.getByText('Run Audit to refresh proposals, payments and closure status.')).toBeVisible()
   await expect(page.getByText('Authorize cycle budget')).toHaveCount(0)
   await page.getByRole('button', { name: /Assistant/, exact: false }).click()
   const input = page.getByPlaceholder('Ask Copilot about quorum or cycle deadlines…')
@@ -164,10 +185,12 @@ test('Copilot uses decoded metrics and has no fabricated proposals or execution 
   await input.fill('Execute passed proposals')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page.getByText(/No transaction has been submitted/)).toBeVisible()
-  for (const query of ['What is pending?', 'Crank', 'Run']) {
+  await expect(page.getByText(/Transition #42, Open/)).toBeVisible()
+  available = false
+  for (const [i, query] of ['What is pending?', 'Crank', 'Run'].entries()) {
     await input.fill(query)
     await page.getByRole('button', { name: 'Send', exact: true }).click()
-    await expect(page.getByText('Proposals, member refunds, and transaction signing are not connected yet. No transaction has been submitted.', { exact: true }).last()).toBeVisible()
+    await expect(page.getByText(/Unable to refresh governance.*No transaction has been submitted/s)).toHaveCount(i + 1)
   }
   await expect(page.getByText(/There are currently no active or pending proposals|No executable proposals found/)).toHaveCount(0)
   await expect(page.locator('.copilot-action-exec-btn')).toHaveCount(0)
@@ -285,6 +308,16 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
   let proposalKey = ''
   let admitted = false
   const broadcasts: string[] = []
+  // The pool's unresolved range starts at zero. RPC order need not match execution order.
+  const history = Array.from({ length: 5 }, (_, index) => {
+    const bytes = proposalBytes(0, 3)
+    bytes.writeBigUInt64LE(BigInt(index), 40)
+    const [address] = PublicKey.findProgramAddressSync(
+      [Buffer.from('proposal'), poolKey.toBuffer(), bytes.subarray(40, 48)], program,
+    )
+    return { pubkey: address.toBase58(), account: account(bytes) }
+  })
+  const rpcHistory = [...history].reverse()
   const proposal = () => {
     const data = writer('Proposal')
     data.key(poolAddress); data.u64(5n); data.key(memberPda); data.byte(5)
@@ -331,9 +364,11 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
       case 'getBlockHeight': result = 1; break
       case 'getSignatureStatuses': result = { context: { slot: 1 }, value: [{ slot: 1, confirmations: 1, err: null, confirmationStatus: 'confirmed' }] }; break
       case 'getProgramAccounts': {
-        const filter = params[1].filters[0].memcmp.bytes
+        const filter = params[1].filters[0].memcmp?.bytes
         if (filter === toBase58(tag('account:Member'))) result = [{ pubkey: memberPda, account: account(member) }]
-        else if (filter === toBase58(tag('account:Proposal'))) result = proposalState === undefined ? [] : [proposal()]
+        else if (filter === toBase58(tag('account:Proposal'))) {
+          result = proposalState === undefined ? rpcHistory : [proposal(), ...rpcHistory]
+        }
         else result = []
         break
       }
@@ -354,6 +389,7 @@ test('an invitation crosses browsers and tracks the signed on-chain admission li
         } else {
           expect(instruction.data.subarray(0, 8)).toEqual(tag('global:execute_admit_member'))
           expect(instruction.keys[3].pubkey.toBase58()).toBe(proposalKey)
+          expect(instruction.keys.slice(7).map(key => key.pubkey.toBase58())).toEqual(history.map(item => item.pubkey))
           proposalState = 3
           admitted = true
           broadcasts.push('execute')
@@ -529,7 +565,7 @@ test('provider deploys and publishes an AutomationDeployer and pool tab proposes
       case 'getLatestBlockhash': result = { context, value: { blockhash: creator, lastValidBlockHeight: 1000 } }; break
       case 'getSignatureStatuses': result = { context, value: [{ slot: 1, confirmations: 1, err: null, confirmationStatus: 'confirmed' }] }; break
       case 'getProgramAccounts': {
-        const filter = params[1].filters[0].memcmp.bytes
+        const filter = params[1].filters[0].memcmp?.bytes
         if (filter === toBase58(tag('account:Member'))) result = [{ pubkey: memberPda, account: account(member) }]
         else if (filter === toBase58(Buffer.concat([tag('account:RegisteredAutomationDeployer'), Buffer.from([1])]))) result = published.map(({ pubkey, account }) => ({ pubkey, account }))
         else if (filter === toBase58(tag('account:AutomationInstallation'))) result = [...installations.entries()].map(([pubkey, acc]) => ({ pubkey, account: acc }))

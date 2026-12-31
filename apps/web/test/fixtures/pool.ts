@@ -5,7 +5,7 @@ export const poolAddress = 'H3hTVqczBEqDXw4CPNVXnEdeFSNz1jgY7W2oqMVspm9M'
 export const creator = 'GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB'
 
 // Independent Borsh writer in Rust Pool declaration order, including Option payloads.
-export function poolBytes({ head = true, cursor = false, prev = false, pending = false, closing = false, locked = true, open = false } = {}) {
+export function poolBytes({ head = true, cursor = false, prev = false, pending = false, closing = false, locked = true, open = false, winningDeadline = 0n, scanning = false } = {}) {
   const parts: Buffer[] = []
   const byte = (v: number) => parts.push(Buffer.from([v]))
   const u32 = (v: number) => { const b = Buffer.alloc(4); b.writeUInt32LE(v); parts.push(b) }
@@ -31,9 +31,9 @@ export function poolBytes({ head = true, cursor = false, prev = false, pending =
   byte(+pending); if (pending) byte(1)
   optionU64(pending, 3n); optionU64(pending, 2n)
   u64(250_000n); u64(3_000_000n); u64(500_000n); u64(4_000_000n)
-  byte(0); u64(2_500_000n); u64(0n)
+  byte(+scanning); u64(scanning ? 5_250_000n : 2_500_000n); u64(0n)
   u64(7n); u32(1); u32(3)
-  u64(2n); u64(7n); u64(0n); u64(3600n)
+  u64(2n); u64(7n); u64(winningDeadline); u64(3600n)
   u64(86400n); u64(3600n)
   return Buffer.concat(parts, 825)
 }

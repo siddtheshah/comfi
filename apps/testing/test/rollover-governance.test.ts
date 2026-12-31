@@ -54,3 +54,8 @@ test('governance planner rejects unrepresentable cycles, missing installation lo
   await assert.rejects(accounts(program, pool, { action: { evictMember: { member } }, actionBinding: installation }, ending),
     /Expected one governance action/)
 })
+
+test('accepted limit publication does not depend on the approved provider still being available', async () => {
+  assert.deepEqual(await accounts(program, pool, { action: limit, actionBinding: installation }, ending, true), [writable(cycle)])
+  assert.deepEqual(await accounts(program, pool, { action: limit }, ending, true), [writable(member), writable(cycle)])
+})

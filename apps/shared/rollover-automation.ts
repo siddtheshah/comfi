@@ -36,7 +36,7 @@ const meta = (pubkey: PublicKey, isWritable = false): AccountMeta => ({ pubkey, 
 // Supply only the suffix after the proposal. Keep repeated invocation roles in
 // their exact approved order. The provider receives only the dispatch PDA signer.
 export async function rolloverAutomationAccounts(
-  program: RolloverAutomationProgram, pool: PublicKey, action: RolloverAutomationAction,
+  program: RolloverAutomationProgram, pool: PublicKey, action: RolloverAutomationAction, expired = false,
 ): Promise<AccountMeta[]> {
   const staged = action.installAutomation ?? action.configureAutomation ?? action.invokeAutomation
   const installation = staged?.installation ?? action.uninstallAutomation?.installation
@@ -57,6 +57,7 @@ export async function rolloverAutomationAccounts(
     throw new Error('Invalid automation spec hash')
   }
   const spec = derive('automation_spec', pool.toBuffer(), Buffer.from(staged.specHash))
+  if (expired) return [meta(installation, true), meta(spec)]
   const programData = PublicKey.findProgramAddressSync([info.implementationProgram.toBuffer()], loader)[0]
   const accounts = [
     meta(installation, true), meta(spec), meta(info.implementationProgram), meta(programData),

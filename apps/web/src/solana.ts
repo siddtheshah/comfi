@@ -113,6 +113,8 @@ export type PoolMetrics = {
   scanningWithdrawals: boolean
   withdrawalReserve: bigint
   pendingApprovals: bigint
+  firstUnresolved: bigint
+  editVersions: bigint[]
   electorate: { version: bigint; funded: number; contributors: number }
   ballot: { sequence: bigint; rosterVersion: bigint; winningDeadline: bigint; noticeSeconds: bigint }
   closureTiming: { duration: bigint; notice: bigint }
@@ -165,6 +167,8 @@ function decodeMetrics(bytes: Uint8Array): PoolMetrics {
     pendingProposalExecutionDelayCycles: option(u64),
     rebateRate: u64(), rebateCap: u64(), pendingRebateRate: u64(), pendingRebateCap: u64(), scanningWithdrawals: bool(),
     withdrawalReserve: u64(), pendingApprovals: u64(),
+    firstUnresolved: view.getBigUint64(817, true),
+    editVersions: Array.from({ length: 11 }, (_, i) => view.getBigUint64(729 + i * 8, true)),
     electorate: { version: u64(), funded: u32(), contributors: u32() },
     ballot: { sequence: u64(), rosterVersion: u64(), winningDeadline: i64(), noticeSeconds: i64() },
     closureTiming: { duration: i64(), notice: i64() },

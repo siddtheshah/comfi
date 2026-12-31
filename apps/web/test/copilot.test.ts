@@ -241,7 +241,7 @@ test('evaluatePoolGovernance Tier 1 (Advisory Mode) issues recommendations witho
   }
 
   const decisions = evaluatePoolGovernance(pool, advisoryConfig, now)
-  assert.equal(decisions.length, 3)
+  assert.equal(decisions.length, 2)
 
   // 1. Quorum locked alert
   const lockedAlert = decisions.find(d => d.actionType === 'quorum_alert')
@@ -255,11 +255,7 @@ test('evaluatePoolGovernance Tier 1 (Advisory Mode) issues recommendations witho
   assert.equal(cycleRoll?.status, 'recommended')
   assert.equal(cycleRoll?.confidenceScore, 95)
 
-  // 3. Proposal execution recommendation
-  const propExec = decisions.find(d => d.actionType === 'execute_proposal')
-  assert.ok(propExec)
-  assert.equal(propExec?.status, 'recommended')
-  assert.equal(propExec?.confidenceScore, 94)
+  assert.ok(!decisions.some(d => d.actionType === 'execute_proposal'))
 })
 
 test('evaluatePoolGovernance records supervised recommendations and approval requirements', () => {
@@ -275,7 +271,7 @@ test('evaluatePoolGovernance records supervised recommendations and approval req
     proposals: [
       {
         id: 10,
-        actionType: 'SetSpenderLimit',
+        actionType: 'InvokeAutomation',
         state: 'Executable',
         yesVotes: 5,
         noVotes: 0,
@@ -388,15 +384,8 @@ test('evaluatePoolGovernance records recommendations even when the stored policy
 
   const decisions = evaluatePoolGovernance(pool, autonomousConfig, now)
 
-  const cycleRoll = decisions.find(d => d.actionType === 'roll_cycle')
-  assert.ok(cycleRoll)
-  assert.equal(cycleRoll?.status, 'recommended')
-  assert.equal(cycleRoll?.confidenceScore, 99)
-
-  const propExec = decisions.find(d => d.actionType === 'execute_proposal')
-  assert.ok(propExec)
-  assert.equal(propExec?.status, 'recommended')
-  assert.equal(propExec?.confidenceScore, 98)
+  assert.ok(!decisions.some(d => d.actionType === 'roll_cycle' || d.actionType === 'execute_proposal'))
+  assert.equal(processCopilotQuery('execute proposals', pool).actionSuggestion, undefined)
 
   const refundClaim = decisions.find(d => d.actionType === 'claim_refund')
   assert.ok(refundClaim)
@@ -417,7 +406,7 @@ test('processCopilotQuery handles quorum, proposals, cycle, tier, and help queri
     proposals: [
       {
         id: 1,
-        actionType: 'SetSpenderLimit',
+        actionType: 'InvokeAutomation',
         state: 'Executable',
         yesVotes: 5,
         noVotes: 0,
@@ -491,4 +480,37 @@ test('Copilot never offers standalone execution for an approved withdrawal', () 
       }
     }
   }
+})
+
+test('Copilot explains recovery, staged budget evidence and committed obligations without promising execution', async () => {
+  const { describeGovernance } = await import('../src/copilot-operator.ts')
+  const snapshot = {
+    now: 14500n, members: [], proposals: [],
+    pool: { address: 'pool', currentCycle: 4n, cycleStartedAt: 0n, cycleDurationSeconds: 400n,
+      metrics: { electorate: { version: 4n }, ballot: { sequence: 1n, winningDeadline: 100n, noticeSeconds: 60n } } },
+    progress: { active: true, stagedPool: [1], reservedRebate: 1n },
+    operator: {
+      control: { owner: 'Rollover', transition: 3n, phase: 'Budget', batch: 4n, queuedBoundary: 0n,
+        ballotSequence: 1n, configVersion: 4n, stagedVersion: 5n, stagedConfigVersion: 5n,
+        outstanding: 1000000n, rebateReserve: 2000000n },
+      ballot: { sequence: 1n, result: 'Voting', deadline: 100n, denominator: 3n, thresholdBps: 5001,
+        yes: 2n, no: 1n, fallback: true, noticeSeconds: 60n, rosterVersion: 4n },
+      budgets: [{ transition: 2n, cycle: 3n }], liabilities: [{ index: 0n, amount: 1000000n, transition: 2n }],
+      votes: [], executions: [], rebates: [{ transition: 2n, cranker: 'wallet', amount: 2000000n, paid: false }],
+    },
+    withdrawals: [0n, 1n].map(id => ({ id, amount: 1000000n, status: 'Outstanding', requiresProposal: true,
+      liabilityIndex: id, lastDueCycle: 3n })),
+  } as unknown as import('../src/governance.ts').GovernanceSnapshot
+  const text = describeGovernance(snapshot)
+  assert.match(text, /Requires 2 of 3 contributors/)
+  assert.match(text, /Recovery deadline 14500. Anyone can recover closure now/)
+  assert.match(text, /Staged roster v5/)
+  assert.match(text, /Liability #0 can be settled by any wallet/)
+  assert.match(text, /Unaccepted and not payable/)
+  assert.match(text, /earned, collectible/)
+  assert.doesNotMatch(text, /resume the current checkpoint/)
+  snapshot.pool.metrics.isClosing = true
+  assert.match(describeGovernance(snapshot), /PoolClosed/)
+  assert.throws(() => describeGovernance({ ...snapshot, operator: undefined }),
+    { message: 'Pool control unavailable. Check the pool migration before acting.' })
 })

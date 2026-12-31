@@ -83,6 +83,7 @@ export interface CopilotProposalSnapshot {
   voteThreshold: number
   deadline?: number
   isPassed: boolean
+  group?: 'Budget' | 'Closure' | 'Independent'
   isExecutable: boolean
   isRoutine: boolean
   targetMember?: string

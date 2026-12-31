@@ -1785,3 +1785,10 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .governance-proposal:target, .governance-proposal:focus { outline: 2px solid #41774d; scroll-margin-top: 90px; }
 .governance-proposal .proposal-fundingfailed, .governance-proposal .proposal-paymentfailed { background: #fcece2; color: #873f20; }
 .governance-proposal .proposal-superseded { background: #eeefec; color: #455049; }
+.vote-terms { padding: 12px 16px; background: #f1f5ef; border-radius: 10px; font-size: 14px; color: #254532; }
+.vote-terms p { margin: 6px 0 0; line-height: 1.5; }
+.operator-payment { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding-top: 12px; margin-top: 12px; border-top: 1px solid #d9ded8; }
+.rollover-status, .operator-payment { overflow-wrap: anywhere; scroll-margin-top: 90px; }
+.rollover-status .governance-actions:empty { display: none; }
+.governance-dialog label.policy-toggle { display: flex; align-items: center; }
+.governance-dialog .policy-toggle input { width: auto; }

@@ -56,7 +56,7 @@ export const COMFI_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'comfi_get_pool_governance',
-    description: 'Fetch full governance state for a ComFi pool including metrics, active/historical proposals, and member records.',
+    description: 'Fetch full governance state for a ComFi pool including committed and staged state, proposal terms, closure vote and recovery deadline, accepted liabilities, rebates and member records.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -108,10 +108,13 @@ export const COMFI_MCP_TOOLS: McpToolDefinition[] = [
           minimum: 0,
           description: 'Proposal ID (required for vote, finalize_proposal, and execute_proposal).',
         },
+        sequence: { type: 'string', description: 'Decimal u64 ballot sequence for opening, voting or finalization.' },
+        index: { type: 'string', description: 'Decimal u64 accepted liability index for settle_withdrawal.' },
+        transition: { type: 'string', description: 'Decimal u64 control transition for recovery or earned rebate transition for collection.' },
         voteChoice: {
           type: 'string',
           enum: ['yes', 'no'],
-          description: 'Vote direction (required when action is vote).',
+          description: 'Vote direction (required for vote and vote_closure).',
         },
         walletAddress: {
           type: 'string',
@@ -222,17 +225,57 @@ export class ComfiMcpServer {
         const proposalId = args.proposalId
         const voteChoice = args.voteChoice !== undefined ? (String(args.voteChoice) as 'yes' | 'no') : undefined
         const walletAddress = args.walletAddress !== undefined ? requireStringArg(args, 'walletAddress') : undefined
-        const snapshot = action === 'execute_proposal' ? await this.client.getPoolGovernance(poolAddress) : null
-        if (snapshot?.progress?.active || snapshot?.pool.metrics?.scanningWithdrawals || snapshot?.pool.metrics?.rolloverCursor) {
-          throw new Error('Finish rollover before executing a proposal.')
+        const snapshot = action === 'roll_cycle' ? null : await this.client.getPoolGovernance(poolAddress)
+        const proposal = snapshot?.proposals.find(p => p.id === String(proposalId))
+        const operator = snapshot?.operator
+        const metrics = snapshot?.pool.metrics
+        const { control, ballot, closure } = operator ?? {}
+        const now = BigInt(operator?.chainTime ?? 0)
+        const input = {
+          action, poolAddress, proposalId, voteChoice, walletAddress,
+          ...Object.fromEntries(['index', 'transition', 'sequence'].filter(k => args[k] !== undefined)
+            .map(k => [k, requireStringArg(args, k)])),
         }
-        result = prepareActionLink(this.client.getConfig().appUrl, {
-          action,
-          poolAddress,
-          proposalId,
-          voteChoice,
-          walletAddress,
-        }, snapshot?.proposals.find(p => p.id === String(proposalId)))
+        const link = prepareActionLink(this.client.getConfig().appUrl, input, proposal)
+        const closed = metrics?.isClosing || control?.owner === 'Closure'
+        if (['vote', 'finalize_proposal', 'execute_proposal', 'leave_pool'].includes(action)) {
+          if (closed || closure?.won) throw new Error('Closure supersedes ordinary pool actions.')
+          if (proposal?.kind !== 'ClosePool' && (snapshot?.progress?.active || metrics?.scanningWithdrawals ||
+              metrics?.rolloverCursor || control?.owner === 'Rollover')) throw new Error('Finish rollover before ordinary pool actions.')
+          if (action === 'execute_proposal' && proposal && snapshot && proposal.kind !== 'ClosePool' &&
+              (metrics?.isLocked || BigInt(snapshot.pool.currentCycle) < BigInt(proposal.executableCycle) ||
+               now < BigInt(proposal.executableAfter))) throw new Error('Proposal execution is not due.')
+          if ((action === 'vote' || action === 'finalize_proposal') && (!proposal || !['Queued', 'Open'].includes(proposal.state))) {
+            throw new Error('Proposal is not pending.')
+          }
+        }
+        if (action === 'claim_closure_refund' && (!closed || !control || now < BigInt(control.noticeEnd))) {
+          throw new Error('Closure refund is not due.')
+        }
+        if (action === 'open_closure_ballot' && (!control || closed || closure?.won ||
+            String(BigInt(control.ballotSequence) + 1n) !== args.sequence || (control.ballotSequence !== '0' && ballot?.result !== 'Lost'))) {
+          throw new Error('Cannot open this closure ballot.')
+        }
+        if (action === 'vote_closure' || action === 'finalize_closure_ballot') {
+          if (!ballot || ballot.sequence !== args.sequence || ballot.result !== 'Voting' ||
+              (action === 'vote_closure' ? closed || now < BigInt(ballot.openedAt) || now >= BigInt(ballot.deadline) ||
+                operator?.votes.some(v => v.wallet === walletAddress) : now < BigInt(ballot.deadline))) {
+            throw new Error('Closure ballot action is unavailable.')
+          }
+        }
+        if (action === 'recover_closure' && (closed || !closure?.recoveryDue || control?.transition !== args.transition)) {
+          throw new Error('Closure recovery is not due at this transition.')
+        }
+        if (action === 'settle_withdrawal' && !operator?.liabilities.some(l => l.index === args.index && !l.paid &&
+            snapshot?.withdrawals?.some(w => w.address === l.request && w.liabilityIndex === l.index && w.effectiveStatus === 'Outstanding'))) {
+          throw new Error('No accepted unpaid withdrawal at this index.')
+        }
+        if (action === 'collect_rebate' && !operator?.rebates.some(r => r.transition === args.transition && !r.paid &&
+            control && snapshot && BigInt(r.amount) > 0n && BigInt(control.rebateReserve) >= BigInt(r.amount) &&
+            BigInt(r.cycle) < BigInt(snapshot.pool.currentCycle))) {
+          throw new Error('No unpaid earned rebate at this transition.')
+        }
+        result = link
         break
       }
       default:
@@ -371,7 +414,7 @@ export class ComfiMcpServer {
                 role: 'user',
                 content: {
                   type: 'text',
-                  text: `Call comfi_get_pool_governance for poolAddress "${poolAddress}". Summarize quorum health, whether the cycle is overdue, open votes, withdrawal outcomes and rollover progress. One-time approvals settle only at rollover. Prepare browser review links with comfi_prepare_action_link for any recommended actions.`,
+                  text: `Call comfi_get_pool_governance for poolAddress "${poolAddress}". Summarize quorum health, whether the cycle is overdue, open votes, withdrawal outcomes and rollover progress. Distinguish committed state from staged work. Report pinned vote terms, the closure queue, recovery deadline, outstanding accepted payments and earned unpaid rebates. Budget acceptance happens at rollover. Any wallet can settle accepted liabilities after closure. Prepare browser review links with comfi_prepare_action_link for any recommended actions.`,
                 },
               },
             ],

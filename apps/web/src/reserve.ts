@@ -9,6 +9,7 @@ const allocations: Record<string, [number, number][]> = {
   create_pool: [[4, 825], [5, 512], [6, 165], [8, 662]],
   join_pool: [[5, 662]], deposit: [],
   execute_admit_member: [[5, 662]],
+  create_proposal_with_terms: [[3, 314]], open_closure_ballot: [[4, 256]], vote_closure: [[5, 128]],
   create_proposal: [[3, 314]], vote: [[4, 74]],
   execute_spender_limit: [[4, 97]], execute_automation_spender_limit: [[6, 97]],
   create_deployer: [[1, 487]], deploy_automation: [[3, 716]],

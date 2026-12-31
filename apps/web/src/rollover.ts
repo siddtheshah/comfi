@@ -45,7 +45,7 @@ export function forecastRollover(snapshot: GovernanceSnapshot) {
   if (closes) operations += BigInt(roster.filter(m => m.status === 'Active').length)
   return estimateRolloverFunding({
     vault: pool.vaultBalanceAtomic, nonConferred: m.totalNonConferredCapital, conferred: m.totalConferredCapital,
-    otherReserves: 0n, fundedMembers: BigInt(m.fundedMemberCount), rate: m.rebateRate, cap: m.rebateCap,
+    otherReserves: m.withdrawalReserve, fundedMembers: BigInt(m.fundedMemberCount), rate: m.rebateRate, cap: m.rebateCap,
     otherOperations: operations, withdrawals,
   })
 }
@@ -57,7 +57,7 @@ export function actionReview(search: string) {
   if (action === null) return null
   const governance = ['review_proposal', 'execute_proposal', 'finalize_proposal', 'vote'].includes(action)
   const membership = ['claim_closure_refund', 'claim_eviction_refund', 'leave_pool'].includes(action)
-  if (!governance && !membership && action !== 'roll_cycle') throw new Error('Unsupported ComFi action.')
+  if (!governance && !membership && !['roll_cycle', 'open_closure_ballot', 'vote_closure', 'finalize_closure_ballot', 'recover_closure', 'settle_withdrawal', 'collect_rebate'].includes(action)) throw new Error('Unsupported ComFi action.')
   const pool = new PublicKey(params.get('pool') ?? '').toBase58()
   const wallet = params.has('wallet') ? new PublicKey(params.get('wallet')!).toBase58() : null
   const proposal = params.get('proposalId')

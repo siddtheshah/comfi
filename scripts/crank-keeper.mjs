@@ -1,3 +1,4 @@
+import { rolloverOperator, chainSeconds } from '../apps/shared/rollover-operator.ts';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +9,7 @@ import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.j
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const rpcUrl = process.env.COMFI_RPC_URL ?? process.env.COMFI_LOCALNET_RPC ?? 'http://127.0.0.1:8899';
 const programId = new PublicKey('3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP');
-const localnetDirectory = resolve(root, '.localnet');
+const localnetDirectory = resolve(process.env.COMFI_LOCALNET_STATE_DIR ?? resolve(root, '.localnet'));
 const isOnce = process.argv.includes('--once');
 const pollIntervalMs = Number(process.env.COMFI_CRANK_INTERVAL_MS ?? 5000);
 
@@ -39,8 +40,8 @@ async function ensureFunded(wallet, minLamports = LAMPORTS_PER_SOL) {
     try {
       const sig = await connection.requestAirdrop(wallet.publicKey, 2 * LAMPORTS_PER_SOL);
       await connection.confirmTransaction(sig, 'confirmed');
-    } catch {
-      // In non-localnet environments, airdrop may fail; proceed with existing balance
+    } catch (error) {
+      throw new Error('Cranker needs SOL for rent and fees', { cause: error });
     }
   }
 }
@@ -78,48 +79,82 @@ export async function processPoolCycleRoll(program, poolItem, cranker, options =
 
   if (pool.isClosing && !pool.scanningWithdrawals) return { rolled: false, reason: 'closed' };
   const timing = getPoolTiming(pool);
-  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+  const nowSec = options.nowSec ?? (program
+    ? await chainSeconds(program.provider.connection)
+    : Math.floor(Date.now() / 1000));
+  const win = pool.ballot?.winningDeadline;
+  const pending = win?.gtn(0) && win.lte(new BN(nowSec));
 
-  if (!pool.scanningWithdrawals && !timing.isResuming && nowSec < timing.nextStart.toNumber()) {
+  if (!pending && !pool.scanningWithdrawals && !timing.isResuming && nowSec < timing.nextStart.toNumber()) {
     return { rolled: false, reason: 'cycle_not_elapsed', nextStart: timing.nextStart.toNumber() };
   }
 
-  const poolKeyStr = poolPubkey?.toBase58 ? poolPubkey.toBase58() : String(poolPubkey);
-  console.log(`[Keeper] Pool ${poolKeyStr} cycle ${timing.currentCycle.toString()} has elapsed (nextStart: ${timing.nextStart.toString()}, now: ${nowSec}, isResuming: ${timing.isResuming}). Rolling cycle...`);
-
-  if (!program) {
-    if (options.dryRun) {
-      return { rolled: false, reason: 'dry_run', timing };
-    }
-    throw new Error('Program is required to execute cycle roll');
-  }
-
+  if (options.dryRun) return { rolled: false, reason: 'dry_run', timing, pending };
+  if (!program) throw new Error('Program is required to execute cycle roll');
   if (!cranker) {
     throw new Error('Cranker signer is required to execute cycle roll');
   }
 
   const result = await crankBoundary(program, poolPubkey, cranker, pool, {
-    chunkSize: options.chunkSize, allChunks: options.allChunks,
-    connection: options.skipBalanceCheck ? undefined : options.connection ?? connection,
+    chunkSize: options.chunkSize, allChunks: options.allChunks, maxBatches: options.maxBatches,
+    connection: options.skipBalanceCheck ? undefined : options.connection ?? program.provider.connection,
   });
-  console.log(`[Keeper] Pool ${poolKeyStr} transaction ${result.tx}, net cranker SOL change in lamports ${result.netLamports}. USDC amounts in atomic units.`, result.costs);
-  return { rolled: true, ...result };
+  return { rolled: result.published, ...result };
 }
 
+// Payments and retry votes use independent transactions. A failed provider
+// or frozen token account is reported and cannot suppress another pool.
 export async function runKeeperCycle(program, cranker) {
   const pools = await program.account.pool.all();
+  const errors = [];
   let rolledCount = 0;
-
-  for (const poolItem of pools) {
+  for (const item of pools) {
+    const key = item.publicKey.toBase58();
+    const op = rolloverOperator(program, item.publicKey, cranker);
+    const report = (operation, error) => {
+      const message = key + ' ' + operation + ' ' + String(error);
+      console.error('[Keeper]', message);
+      errors.push(message);
+    };
     try {
-      const result = await processPoolCycleRoll(program, poolItem, cranker);
+      const result = await processPoolCycleRoll(program, item, cranker);
       if (result.rolled) rolledCount++;
-    } catch (err) {
-      console.error(`[Keeper] Error processing pool ${poolItem.publicKey.toBase58()}:`, err);
+      for (const failure of result.errors ?? []) report('provider', failure);
+      if (!result.reason) console.log('[Keeper] boundary', key, result);
+    } catch (error) {
+      report('boundary', error);
+    }
+    try {
+      const { c } = await op.snapshot();
+      if (!c.outstanding.isZero() || !c.rebateReserve.isZero()) {
+        for (const entry of await op.payments()) {
+          if (entry.error) report('payment ' + (entry.index ?? 'rebate ' + entry.transition), entry.error);
+          else console.log('[Keeper] payment', key, entry);
+        }
+      }
+    } catch (error) {
+      report('payment journal', error);
+    }
+    try {
+      const { p, schedule, now, c } = await op.snapshot();
+      if (schedule.sealed || schedule.won || !c.owner.open || p.isLocked) continue;
+      const timing = getPoolTiming(p);
+      if (timing.nextStart.lte(new BN(now))) continue;
+      const status = await op.status();
+      for (const q of status.proposals) {
+        if (q.successorDue === null || q.successor !== null || timing.currentCycle.lt(new BN(q.successorDue))) continue;
+        try {
+          const result = await op.successor(new PublicKey(q.address));
+          console.log('[Keeper] successor', q.address, result);
+        } catch (error) {
+          report('successor ' + q.id, error);
+        }
+      }
+    } catch (error) {
+      report('retry votes', error);
     }
   }
-
-  return { totalPools: pools.length, rolledCount };
+  return { totalPools: pools.length, rolledCount, errors };
 }
 
 async function main() {
@@ -141,6 +176,7 @@ async function main() {
 
   if (isOnce) {
     const summary = await runKeeperCycle(program, cranker);
+    if (summary.errors.length) process.exitCode = 1;
     console.log(`[Keeper] Single pass completed: checked ${summary.totalPools} pools, rolled ${summary.rolledCount}.`);
     return;
   }

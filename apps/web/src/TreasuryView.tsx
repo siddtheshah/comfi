@@ -90,9 +90,11 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
   const metrics = pool.metrics
   const membersByAddress = new Map(members.map(member => [member.address, member]))
   const isFunded = (member: VotingMember) => member.isFunded && member.fundedCycle === pool.currentCycle && member.depositedTotal >= pool.memberObligationAmountAtomic
-  const pending = withdrawals.filter(request => request.status === 'Pending')
+  const pending = withdrawals.filter(request => request.status === 'Pending' && !metrics.isClosing)
+  const outstanding = withdrawals.filter(request => request.status === 'Outstanding' && snapshot.operator?.liabilities.some(l => !l.paid && l.index === request.liabilityIndex))
+  const staged = withdrawals.filter(request => request.status === 'Outstanding' && !outstanding.includes(request))
   const spent = withdrawals.filter(request => request.status === 'Spent')
-  const failed = withdrawals.filter(request => request.status === 'FundingFailed' || request.status === 'PaymentFailed')
+  const failed = withdrawals.filter(request => request.status === 'FundingFailed' || request.status === 'PaymentFailed' || request.status === 'Cancelled' || (metrics.isClosing && request.status === 'Pending'))
   const rolling = Boolean(metrics.scanningWithdrawals || metrics.rolloverCursor || snapshot.progress?.active)
   const directByMember = new Map<string, bigint>()
   for (const request of spent) {
@@ -101,6 +103,7 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
 
   let restriction = ''
   if (metrics?.isClosing) restriction = 'The pool is closing and spending is disabled.'
+  else if (now !== null && metrics.ballot.winningDeadline > 0n && now >= metrics.ballot.winningDeadline) restriction = 'Closure has priority. Capped spending is disabled.'
   else if (metrics?.isLocked) restriction = 'The pool is locked and spending is paused.'
   else if (rolling) restriction = 'Spending resumes after cycle rollover finishes.'
   else if (!pool.testingEnabled) {
@@ -138,6 +141,12 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
       {pending.map(request => <RequestCard snapshot={snapshot} key={request.address} request={request} requester={membersByAddress.get(request.requester)} />)}
     </section>
 
+    {outstanding.length > 0 && <section><h3>Accepted withdrawals awaiting delivery</h3>
+      {outstanding.map(request => <RequestCard snapshot={snapshot} key={request.address} request={request} requester={membersByAddress.get(request.requester)} />)}
+    </section>}
+    {staged.length > 0 && <section><h3>{metrics.isClosing ? 'Discarded' : 'Staged'} requests</h3>
+      {staged.map(request => <RequestCard snapshot={snapshot} key={request.address} request={request} requester={membersByAddress.get(request.requester)} />)}
+    </section>}
     {failed.length > 0 && <section aria-labelledby="treasury-failures">
       <h3 id="treasury-failures">Unpaid withdrawals</h3>
       {failed.map(request => <RequestCard snapshot={snapshot} key={request.address} request={request} requester={membersByAddress.get(request.requester)} />)}
@@ -153,9 +162,8 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
       <p>Capped withdrawals pay the requester directly. Capped member withdrawals allocate the accounting benefit to other funded members. Automation and governance-approved withdrawals share it across all funded members. Settled accounting benefit includes group spending.</p>
       {!members.length && <p>No member accounts are available.</p>}
       {members.map(member => {
-        // During rollover, some members have moved into the next cycle and their
-        // remaining index delta cannot be interpreted from the current pool cycle.
-        const delta = metrics && !rolling && isFunded(member)
+        // Member images and the pool index are selected at the same committed slot.
+        const delta = metrics && isFunded(member)
           && metrics.cumulativeBenefitPerMember > member.lastBenefitIndex
           ? metrics.cumulativeBenefitPerMember - member.lastBenefitIndex : 0n
         return <article className="treasury-record" key={member.address}>
@@ -163,7 +171,7 @@ function TreasuryDetails({ snapshot }: { snapshot: TreasurySnapshot }) {
             <div className="treasury-address"><dt>Member wallet</dt><dd><CopyAddress address={member.wallet} label="member wallet address" /></dd></div>
             <div><dt>Direct capped withdrawals</dt><dd>{usdc(directByMember.get(member.address) ?? 0n)}</dd></div>
             <div><dt>Settled accounting benefit</dt><dd>{usdc(member.cumulativeBenefitReceived)}</dd></div>
-            <div><dt>Unsettled group benefit</dt><dd>{metrics && !rolling ? usdc(delta / BENEFIT_SCALE) : 'Unavailable'}</dd></div>
+            <div><dt>Unsettled group benefit</dt><dd>{metrics ? usdc(delta / BENEFIT_SCALE) : 'Unavailable'}</dd></div>
           </dl>
         </article>
       })}
@@ -211,7 +219,7 @@ function WithdrawalCosts({ request, vault }: { request: Withdrawal; vault: strin
     <button className="text-button" disabled={busy} onClick={() => void load()}>{busy ? 'Reading fees…' : 'Check SOL fees and receipts'}</button>
     {error && <p role="alert">{error}</p>}
     {history && <>
-      {([['Request', history.request], ['Rollover', history.rollover]] as const).map(([label, cost]) => cost &&
+      {([['Request', history.request], ['Delivery', history.rollover]] as const).map(([label, cost]) => cost &&
         <p key={label}>{label} transaction · {cost.fee.toLocaleString()} lamports in fees
           {cost.rent !== undefined && ` · ${cost.rent.toLocaleString()} lamports in request rent`}
           {' '}· Fee payer <CopyAddress address={cost.payer} label={`${label} fee payer`} />

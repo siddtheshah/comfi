@@ -101,7 +101,7 @@ async function setupPool(page: Page) {
         result = { context: { slot: 1 }, value: { blockhash: creator, lastValidBlockHeight: 1000 } }
         break
       case 'getProgramAccounts': {
-        const discriminator = params[1].filters[0].memcmp.bytes
+        const discriminator = params[1].filters[0].memcmp?.bytes
         const encode = (bytes: Buffer) => {
           let n = BigInt('0x' + bytes.toString('hex')),
             s = ''

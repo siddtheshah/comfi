@@ -12,7 +12,7 @@ function snapshot(): GovernanceSnapshot {
   const pool = poolFromAccount(poolAddress,poolBytes({ locked:false }).toString('base64'),'100000000')
   pool.metrics.withdrawalReserve = 0n
   pool.voteThreshold=5001;pool.metrics!.fundedMemberCount=3;pool.metrics!.votingMemberCount=3
-  return { pool, now:1_790_000_000n, members:[decodeVotingMember(memberAddress,memberBytes(), 9n)],proposals:[decodeProposal(proposalAddress,proposalBytes())], withdrawals:[], receipts:[] }
+  return { pool, now:1_790_000_000n, members:[decodeVotingMember(memberAddress,memberBytes(), 9n)],proposals:[decodeProposal(proposalAddress,proposalBytes(5))], withdrawals:[], receipts:[] }
 }
 test('closure preparation rejects an incomplete member chain before sending a transaction', async () => {
   const owner = new PublicKey(programId)
@@ -157,16 +157,16 @@ test('automation installation, invoke, uninstall, and vault actions bind specs, 
   const inst = s.installations[0]
   const spender = automationSpenderId(programId, inst)
   const limit = { ...proposal, actionBinding: inst.address, action: { kind: 'SetSpenderLimit' as const, member: spender, cap: 3_000_000n } }
-  assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal: limit }), /inactive/)
+  assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal: limit }), /Budget changes execute only at rollover/)
   inst.status = 'Active'
   const staleUninstall = { ...proposal, actionBinding: creator,
     action: { kind: 'UninstallAutomation' as const, installation: inst.address } }
   assert.throws(() => buildGovernanceTransaction(programId, creator, s,
     { kind: 'execute', proposal: staleUninstall }), /earlier installation/)
-  const grant = buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal: limit }).instructions[0]
-  assert.equal(grant.keys[3].pubkey.toBase58(), inst.address)
-  assert.equal(grant.keys[4].pubkey.toBase58(), inst.implementationProgram)
-  assert.equal(grant.keys[5].pubkey.toBase58(), programId) // immutable program
+  assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'execute', proposal: limit }), /Budget changes execute only at rollover/)
+  s.members[0].fundedCycle = s.pool.currentCycle
+  const grant = buildGovernanceTransaction(programId, creator, s, { kind: 'create', action: limit.action }).instructions[0]
+  assert.equal(grant.keys[5].pubkey.toBase58(), inst.address)
   assert.notEqual(spender, automationSpenderId(programId, { ...inst, generation: 1n }))
   assert.notEqual(spender, automationSpenderId(programId, { ...inst, approvedDeploymentSlot: 43n }))
   assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'spend', request: proposalAddress }), /not pending a capped spend/)
@@ -253,8 +253,9 @@ test('action encoding validates configuration and account fields',()=>{
 })
 test('transaction create and vote use correct PDAs, instructions and privileges',()=>{
  const s=snapshot(), p=s.proposals[0]
- const tx=buildGovernanceTransaction(programId,creator,s,{kind:'create',action:{kind:'ClosePool'}})
- assert.equal(tx.instructions[0].data.toString('hex'),createHash('sha256').update('global:create_proposal').digest().subarray(0,8).toString('hex')+'03')
+ assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'create',action:{kind:'ClosePool'}}),/independent closure ballot/)
+ const tx=buildGovernanceTransaction(programId,creator,s,{kind:'create',action:p.action})
+ assert.equal(tx.instructions[0].data.subarray(0,9).toString('hex'),createHash('sha256').update('global:create_proposal').digest().subarray(0,8).toString('hex')+'05')
  assert.equal(tx.instructions[0].keys[2].pubkey.toBase58(),memberAddress);assert.equal(tx.instructions[0].keys[0].isSigner,true)
  const evictTx=buildGovernanceTransaction(programId,creator,s,{kind:'create',action:{kind:'EvictMember',member:proposalAddress}})
  assert.equal(evictTx.instructions[0].keys.length,6);assert.equal(evictTx.instructions[0].keys[5].pubkey.toBase58(),proposalAddress)
@@ -266,6 +267,11 @@ test('transaction create and vote use correct PDAs, instructions and privileges'
 test('standalone execution builders match contract accounts and reject approved withdrawals',()=>{
  for(let tag=0;tag<6;tag++){
   const s=snapshot(),p=decodeProposal(proposalAddress,proposalBytes(tag,2));s.pool.currentCycle=11n;s.members[0].fundedCycle=11n;s.pool.metrics!.headMember=memberAddress
+  if(tag===0){
+    assert.equal(proposalEligibility(s.pool,p,s.now).canExecute,false)
+    assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'execute',proposal:p}),/Budget changes execute only at rollover/)
+    continue
+  }
   if(tag===1){
     s.withdrawals=[decodeWithdrawal(proposalAddress,withdrawalBytes())]
     assert.equal(proposalEligibility(s.pool,p,s.now).canExecute,false)
@@ -292,7 +298,7 @@ test('transaction builders reject ineligible actions before signing',()=>{
  assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'execute',proposal:p}),/not executable/)
  assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'finalize',proposal:p}),/cannot be finalized/)
  assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'vote',proposal:p,approve:'yes' as unknown as boolean}),/boolean/)
- s.members=[];assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'create',action:{kind:'ClosePool'}}),/active pool membership/)
+ s.members=[];assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'create',action:p.action}),/active pool membership/)
  s.pool.currentCycle=11n;p.state='Executable';p.action={kind:'ApproveWithdrawal',request:proposalAddress};assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'execute',proposal:p}),/only at rollover/)
  p.action={kind:'EvictMember',member:memberAddress};assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'execute',proposal:p}),/not an active member/)
 })
@@ -329,6 +335,10 @@ test('treasury reads confirmed scoped accounts and rejects mismatched RPC respon
     getProgramAccounts: async (program: PublicKey, config: { withContext: boolean; commitment: string; filters: { memcmp: { bytes: string; offset: number } }[] }) => {
       assert.ok(program.equals(owner))
       assert.equal(config.commitment, 'confirmed')
+      if (!config.withContext) {
+        assert.equal(config.filters.at(-1)?.memcmp.bytes, poolAddress)
+        return []
+      }
       assert.equal(config.withContext, true)
       assert.deepEqual(config.filters[1].memcmp, { offset: 8, bytes: poolAddress })
       if (config.filters[0].memcmp.bytes === disc('SpenderCycle')) {
@@ -381,6 +391,7 @@ test('treasury retries across a cycle change and waits for matching confirmed sl
       return { context: { slot: 20 + poolReads }, value: { owner, data: pool } }
     },
     async getProgramAccounts(_program: PublicKey, config: { filters: { memcmp: { bytes: string; offset: number } }[] }) {
+      if (!config.filters[0].memcmp || config.filters[0].memcmp.offset === 10) return []
       const cycleFilter = config.filters.find(filter => filter.memcmp.offset === 72)
       if (cycleFilter) cycleFilters.push(cycleFilter.memcmp.bytes)
       // The member list is stale on the second attempt, even after the filter has the new cycle.
@@ -483,6 +494,11 @@ test('only capped requests can be spent manually and scans block changes even in
   const capped = decodeWithdrawal(proposalAddress, withdrawalBytes({ requiresProposal: false }))
   s.withdrawals = [capped]
   const spend = { kind: 'spend', request: capped.address } as const
+  assert.throws(() => buildGovernanceTransaction(programId, creator, s, spend), /Insufficient remaining limit/)
+  s.limits = [decodeSpenderCycle(proposalAddress, spenderCycleBytes({cap: 6_000_000n, spent: 1_000_000n}))]
+  s.pool.metrics.withdrawalReserve = 66_000_000n
+  assert.throws(() => buildGovernanceTransaction(programId, creator, s, spend), /protected reserves/)
+  s.pool.metrics.withdrawalReserve = 65_000_000n
   const [ix] = buildGovernanceTransaction(programId, creator, s, spend).instructions
   assert.deepEqual(ix.data, createHash('sha256').update('global:spend').digest().subarray(0, 8))
   assert.equal(ix.keys.at(-1)?.pubkey.toBase58(), programId)
@@ -492,8 +508,8 @@ test('only capped requests can be spent manually and scans block changes even in
   assert.throws(() => buildGovernanceTransaction(programId, creator, s, { kind: 'leave_pool' }), /Finish cycle rollover/)
   s.pool.metrics.scanningWithdrawals = false
   s.pool.metrics.pendingApprovals = 1n
-  const close = { ...s.proposals[0], state: 'Executable' as const, executableCycle: 9n }
-  assert.equal(proposalEligibility(s.pool, close, s.now).canExecute, false)
+  const close = decodeProposal(proposalAddress, proposalBytes(3, 2))
+  assert.equal(proposalEligibility(s.pool, close, s.now).canExecute, true)
   s.pool.metrics.pendingApprovals = 0n
   assert.equal(proposalEligibility(s.pool, close, s.now).canExecute, true)
   s.withdrawals = [{ ...capped, requiresProposal: true, retryProposal: 7n }]

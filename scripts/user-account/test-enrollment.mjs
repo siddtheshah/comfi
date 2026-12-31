@@ -54,6 +54,7 @@ export async function testEnrollment({ program, administrator, creator, global, 
     await program.methods
       .createProposal({ admitMember: { candidateWallet: candidate.publicKey, vouchedBy: creator.publicKey } })
       .accounts({ proposerWallet: creator.publicKey, pool, proposer: member, proposal: proposals[i] })
+      .remainingAccounts([{ pubkey: memberFor(pool, candidate.publicKey), isSigner: false, isWritable: false }])
       .rpc();
   }
 
@@ -187,6 +188,7 @@ export async function testEnrollment({ program, administrator, creator, global, 
   await program.methods
     .createProposal({ admitMember: { candidateWallet: first.publicKey, vouchedBy: creator.publicKey } })
     .accounts({ proposerWallet: creator.publicKey, pool: secondPool.pool, proposer: secondPool.member, proposal: secondPoolProposal })
+    .remainingAccounts([{ pubkey: memberFor(secondPool.pool, first.publicKey), isSigner: false, isWritable: false }])
     .rpc();
   await roll(secondPool);
   const receipt2 = pda(Buffer.from('vote'), secondPoolProposal.toBuffer(), secondPool.member.toBuffer());

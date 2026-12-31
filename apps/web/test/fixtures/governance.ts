@@ -29,7 +29,7 @@ export function proposalBytes(kind = 3, state = 0, mode = 0, targetIsVoter?: boo
   w.u32(2);w.u32(0);for(const v of [9n,10n,11n,2_000_000_000n,1_790_000_000n])w.u64(v)
   w.byte(state);w.byte(255);w.byte(mode);w.u32(5001)
   w.byte(targetIsVoter ? 1 : 0); w.byte(0)
-  w.byte(kind === 1 ? 1 : kind === 3 ? 2 : 0)
+  w.byte(kind === 0 || kind === 1 ? 1 : kind === 3 ? 2 : 0)
   w.zeros(3); w.u64(8n); w.u64(0n); w.zeros(2)
   return Buffer.concat([w.result()], 314)
 }

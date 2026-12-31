@@ -1,3 +1,6 @@
+import { Connection } from '@solana/web3.js'
+import { fetchGovernance } from './governance'
+import { describeGovernance } from './copilot-operator'
 import { CopyAddress } from './CopyAddress'
 import { FC, FormEvent, useEffect, useMemo, useState } from 'react'
 import type { PoolItem } from './data'
@@ -50,7 +53,7 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
       sender: 'assistant',
       timestamp: Date.now(),
       confidenceScore: 99,
-      text: 'Hello! I am your ComFi Copilot. I can explain the loaded pool metrics and suggest actions. Transaction signing and proposal data are not connected yet.',
+      text: 'Hello! I am your ComFi Copilot. I can explain the loaded pool metrics and suggest actions. Ask about rollover, ballots or payments to refresh on-chain records. I cannot sign transactions.',
     },
   ])
   const [evaluating, setEvaluating] = useState(false)
@@ -84,17 +87,28 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
     setAuditLog([])
   }
 
-  // Review the loaded pool metrics
-  const runEvaluation = () => {
+  async function inspectGovernance() {
+    if (!rpcUrl || !programId || !poolSnapshot?.address) throw new Error('Select an on-chain pool with a configured network.')
+    const snapshot = await fetchGovernance(new Connection(rpcUrl, 'confirmed'), programId, poolSnapshot.address)
+    return { snapshot, description: describeGovernance(snapshot, walletAddress) }
+  }
+
+  const runEvaluation = async () => {
     if (!poolSnapshot) {
       setActionNotice('Please select an active pool to evaluate.')
       return
     }
     setEvaluating(true)
     try {
-      const decisions = evaluatePoolGovernance(poolSnapshot, config)
+      const { snapshot, description } = await inspectGovernance()
+      const decisions = evaluatePoolGovernance({ ...poolSnapshot,
+        isLocked: snapshot.pool.metrics.isLocked, isClosing: snapshot.pool.metrics.isClosing,
+        cycleStartedAt: undefined,
+      }, config, Number(snapshot.now))
+      setMessages(prev => [...prev, { id: `audit-${Date.now()}`, timestamp: Date.now(), sender: 'assistant', text: description }])
+      setTab('chat')
       if (decisions.length === 0) {
-        setActionNotice('No recommendations from the loaded pool metrics. Proposals and member refunds are not loaded.')
+        setActionNotice('Refreshed governance, payments and closure records.')
       } else {
         let currentLogs = auditLog
         for (const d of decisions) {
@@ -103,13 +117,15 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
         setAuditLog(currentLogs)
         setActionNotice(`Recorded ${decisions.length} recommendation(s) from the loaded pool metrics.`)
       }
+    } catch (error) {
+      setActionNotice(error instanceof Error ? error.message : String(error))
     } finally {
       setEvaluating(false)
     }
   }
 
   // Handle conversational query submission
-  const handleQuerySubmit = (e: FormEvent) => {
+  const handleQuerySubmit = async (e: FormEvent) => {
     e.preventDefault()
     const trimmed = queryInput.trim()
     if (!trimmed) return
@@ -124,11 +140,18 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
     const query = trimmed.toLowerCase()
     const metrics = selectedPool?.chain.metrics
     let assistantMsg: CopilotMessage
-    if (/withdraw|payment|rebate|crank|rollover/.test(query)) {
+    if (/withdraw|payment|rebate|crank|roll|cycle|deadline|proposal|execute|vote|refund|claim|vouch|invite|pending|run|clos|ballot|recover|budget|staged|liabilit|settle|outstanding|committed/.test(query)) {
+      setEvaluating(true)
+      let description
+      try {
+        description = (await inspectGovernance()).description
+      } catch (error) {
+        description = `Unable to refresh governance. ${error instanceof Error ? error.message : String(error)}`
+      } finally {
+        setEvaluating(false)
+      }
       assistantMsg = { id: `msg-${Date.now()}`, sender: 'assistant', timestamp: Date.now(),
-        text: 'Review Proposals for rollover progress and Treasury for payment receipts or fresh votes. Approved withdrawals settle only at eligible rollover. The cranker pays SOL fees and rent and may receive a USDC rebate at completion. No transaction has been submitted.' }
-    } else if (/proposal|execute|vote|refund|claim|vouch|invite|pending|run/.test(query)) {
-      assistantMsg = { id: `msg-${Date.now()}`, sender: 'assistant', timestamp: Date.now(), text: 'Proposals, member refunds, and transaction signing are not connected yet. No transaction has been submitted.' }
+        text: `${description}\nNo transaction has been submitted.` }
     } else if (/quorum|participation|locked/.test(query) && metrics && selectedPool) {
       const health = quorumHealth(metrics, selectedPool.chain.memberCount)
       assistantMsg = { id: `msg-${Date.now()}`, sender: 'assistant', timestamp: Date.now(), text: `Funded participation: ${metrics.fundedMemberCount} / ${selectedPool.chain.memberCount} (${(health.participationBps / 100).toFixed(2)}%). Minimum: ${metrics.minQuorumMembers} members and ${(metrics.minQuorumBps / 100).toFixed(2)}%. Quorum ${health.satisfied ? 'satisfied' : 'below minimum'}. Pool ${metrics.isClosing ? 'closing' : metrics.isLocked ? 'locked' : 'unlocked'}.` }
@@ -250,7 +273,7 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
 
         {/* Content Body */}
         <div className="copilot-body">
-          <p className="copilot-section-desc">Advisory only. Proposals and member refunds are not loaded. Transaction signing is unavailable.</p>
+          <p className="copilot-section-desc">Advisory only. Governance queries read confirmed chain records. Transaction signing is unavailable.</p>
           {/* TAB 1: Conversational Chat */}
           {tab === 'chat' && (
             <div className="copilot-chat-view">
@@ -265,7 +288,7 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
                         </span>
                       )}
                     </div>
-                    <p className="copilot-msg-text">{msg.text}</p>
+                    <p className="copilot-msg-text" style={{ whiteSpace: 'pre-line', overflowWrap: 'anywhere' }}>{msg.text}</p>
                   </div>
                 ))}
               </div>
@@ -281,9 +304,9 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
                 </button>
                 <button
                   className="copilot-chip"
-                  onClick={() => handleSuggestedPrompt('What is our cycle deadline?')}
+                  onClick={() => handleSuggestedPrompt('Show rollover, payments and closure ballots')}
                 >
-                  Cycle deadline
+                  Rollover and closure
                 </button>
               </div>
 
@@ -296,7 +319,7 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
                   value={queryInput}
                   onChange={e => setQueryInput(e.target.value)}
                 />
-                <button type="submit" className="copilot-send-btn" disabled={!queryInput.trim()}>
+                <button type="submit" className="copilot-send-btn" disabled={evaluating || !queryInput.trim()}>
                   Send
                 </button>
               </form>
@@ -396,7 +419,7 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
                     <strong>
                       {poolSnapshot.memberCount} / {poolSnapshot.memberCap} Members
                     </strong>
-                    <span>Vote Threshold: {poolSnapshot.voteThreshold} votes</span>
+                    <span>Vote threshold: {(poolSnapshot.voteThreshold ?? 0) / 100}%</span>
                   </div>
 
                   <div className="copilot-insight-card">
@@ -406,9 +429,8 @@ export const CopilotPanel: FC<CopilotPanelProps> = ({
                   </div>
 
                   <div className="copilot-insight-card">
-                    <small>Active Proposals</small>
-                    <strong>Not loaded</strong>
-                    <span>Proposal lifecycle integration is pending.</span>
+                    <small>Governance</small>
+                    <span>Run Audit to refresh proposals, payments and closure status.</span>
                   </div>
                 </div>
               ) : (

@@ -79,35 +79,11 @@ test('automation planning rejects missing or ambiguous approvals and substituted
   await assert.rejects(rolloverAutomationAccounts(offline, pool, { installAutomation: staged }), /RPC failed/)
 })
 
-import BN from 'bn.js'
-import { settlementBatch, type SettlementProgram, type SettlementState } from '../../shared/rollover-settlement.ts'
-
-test('settlement rejects stale, inactive, out-of-range and oversized action batches before signing', async () => {
-  const signer = Keypair.generate()
-  const cycle = new BN(3)
-  const state: SettlementState = {
-    active: true, phase: { actions: {} }, endingCycle: cycle, workCursor: new BN(0), unresolvedCount: new BN(1),
-    locked: false, cutoff: new BN(100), plannedOperations: null, planNext: null,
-    rebateRate: new BN(1), rebateCap: new BN(1), reservedRebate: new BN(0),
-  }
-  const account = {
-    ...program.account,
-    pool: { fetch: async () => ({ currentCycle: cycle, vault: address(), headMember: null }) },
-    rolloverInventory: { fetch: async () => ({ ids: [new BN(0)] }) },
-    proposal: { fetch: async () => ({
-      state: { executable: {} }, executableCycle: cycle, executableAfter: new BN(90),
-      action: { invokeAutomation: staged },
-    }) },
-    automationProposalSpec: { fetch: async () => ({ pool, spec: { installation, calls: [
-      { accounts: Array.from({ length: 24 }, () => ({ pubkey: address(), isWritable: false })) },
-    ] } }) },
-  }
-  const client = { programId, account } as unknown as SettlementProgram
-  const run = (changes: Partial<SettlementState>, expected = cycle) =>
-    settlementBatch(client, pool, address(), signer, { ...state, ...changes }, expected)
-  await assert.rejects(run({}, new BN(2)), /Stale rollover cycle/)
-  await assert.rejects(run({ active: false }), /Inactive rollover/)
-  await assert.rejects(run({ workCursor: new BN(1) }), /Invalid action cursor/)
-  await assert.rejects(run({}), /transaction account budget/)
-  await assert.rejects(run({ phase: { completion: {} } }), /Invalid rollover settlement phase/)
+test('timeout uses only ComFi evidence, never provider roles, program or deployment', async () => {
+  const offline = { programId, account: { automationInstallation: program.account.automationInstallation } }
+  const metas = await rolloverAutomationAccounts(offline, pool, { invokeAutomation: staged }, true)
+  assert.deepEqual(metas.map(m => m.pubkey), [installation, spec])
+  assert.deepEqual(metas.map(m => m.isWritable), [true, false])
+  const uninstall = await rolloverAutomationAccounts(offline, pool, { uninstallAutomation: { installation } }, true)
+  assert.deepEqual(uninstall.map(m => m.pubkey), [installation])
 })

@@ -1,4 +1,4 @@
-import { proposalEligibility, type GovernanceSnapshot } from './governance.ts'
+import { proposalEligibility, standaloneProof, type GovernanceSnapshot } from './governance.ts'
 import type { InvitationRecord } from './invitation-types.ts'
 
 export function invitationGovernance(record: InvitationRecord, snapshot: GovernanceSnapshot) {
@@ -19,6 +19,7 @@ export function invitationGovernance(record: InvitationRecord, snapshot: Governa
   if (member?.status === 'Active') return { status: 'admitted', proposal } as const
   if (proposal) {
     const eligibility = proposalEligibility(snapshot.pool, proposal, snapshot.now, snapshot.cycleElectorates?.[proposal.deadlineCycle.toString()])
+    const proof = eligibility.canExecute ? standaloneProof(snapshot, proposal) : undefined
     const executionBlocker = eligibility.status !== 'Executable' ? undefined
       : member ? 'This wallet already has a membership record.'
       : inviter?.status !== 'Active' ? 'The inviter must be an active member.'
@@ -27,6 +28,7 @@ export function invitationGovernance(record: InvitationRecord, snapshot: Governa
       : snapshot.pool.metrics?.isLocked ? 'The pool is locked.'
       : !eligibility.cycleCurrent ? 'The pool needs to roll over to the next cycle.'
       : !eligibility.canExecute ? 'Waiting for the proposal’s execution delay.'
+      : typeof proof === 'string' ? proof
       : undefined
     const status = eligibility.status === 'Executed' ? 'admitted'
       : eligibility.status === 'Rejected' ? 'proposal_rejected'

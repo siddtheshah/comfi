@@ -335,3 +335,131 @@ export function decodeRebate(bytes: Uint8Array, pool: string) {
     paid: r.bool(),
   }
 }
+
+type Located<T> = T & { address: string }
+type Budget = Located<ReturnType<typeof decodeBudget>>
+type Liability = Located<ReturnType<typeof decodeLiability>>
+export interface OperatorState {
+  control: Located<ReturnType<typeof decodeControl>> | null
+  ballot: Located<ReturnType<typeof decodeClosureBallot>> | null
+  votes: Located<ReturnType<typeof decodeClosureVote>>[]
+  budget: Budget | null
+  budgets: Budget[]
+  liabilities: Liability[]
+  stagedLiabilities: Liability[]
+  rebates: Located<ReturnType<typeof decodeRebate>>[]
+  executions: Located<ReturnType<typeof decodeExecutionReceipt>>[]
+}
+
+function indexSeed(n: bigint) {
+  const bytes = new Uint8Array(8)
+  new DataView(bytes.buffer).setBigUint64(0, n, true)
+  return bytes
+}
+
+// Read the versioned records together. Rebates predate the version header
+// and use offset 8. Neither a staged request nor a failed budget is payable.
+export async function fetchOperatorState(
+  connection: Connection, program: PublicKey, pool: string, minContextSlot?: number,
+): Promise<OperatorState> {
+  const config = { commitment: 'confirmed' as const, minContextSlot }
+  const [records, payouts] = await Promise.all([
+    connection.getProgramAccounts(program, { ...config, filters: [{ memcmp: { offset: 10, bytes: pool } }] }),
+    connection.getProgramAccounts(program, { ...config, filters: [
+      { dataSize: ACCOUNT_SIZES.Rebate! }, { memcmp: { offset: 8, bytes: pool } },
+    ] }),
+  ])
+  function read<T extends object>(
+    name: keyof typeof DISCRIMINATORS, decode: (bytes: Uint8Array, pool: string) => T,
+    seed: string, suffix: (record: T) => Uint8Array[],
+  ): Located<T>[] {
+    return (name === 'Rebate' ? payouts : records).flatMap(({ account, pubkey }) => {
+      if (!DISCRIMINATORS[name].every((v, i) => account.data[i] === v)) return []
+      const record = decode(account.data, pool)
+      const [key, bump] = PublicKey.findProgramAddressSync([
+        new TextEncoder().encode(seed), new PublicKey(pool).toBytes(), ...suffix(record),
+      ], program)
+      if (!account.owner.equals(program) || !pubkey.equals(key) || ('bump' in record && record.bump !== bump)) {
+        throw new Error(`Invalid ${name} account`)
+      }
+      return [{ ...record, address: pubkey.toBase58() }]
+    })
+  }
+  const control = read('Control', decodeControl, 'control', () => [])[0] ?? null
+  const ballots = read('ClosureBallot', decodeClosureBallot, 'ballot', b => [indexSeed(b.sequence)])
+  const ballot = ballots.find(b => b.sequence === control?.ballotSequence) ?? null
+  const votes = read('ClosureVote', decodeClosureVote, 'vote', v => [indexSeed(v.sequence), new PublicKey(v.wallet).toBytes()])
+    .filter(v => v.sequence === ballot?.sequence)
+  const budgets = read('Budget', decodeBudget, 'budget', b => [indexSeed(b.transition)])
+  const budget = budgets.find(b => b.transition === control?.transition) ?? null
+  const executions = read('ExecutionReceipt', decodeExecutionReceipt, 'receipt', e => [indexSeed(e.transition), indexSeed(e.proposal)])
+  const rebates = read('Rebate', decodeRebate, 'rebate', r => [indexSeed(r.transition)])
+  const entries = read('Liability', decodeLiability, 'liability', l => [indexSeed(l.index)])
+  const accepted = new Map(budgets.filter(b => b.decision === 'Accepted').map(b => [b.transition, b]))
+  const liabilities: Liability[] = [], stagedLiabilities: Liability[] = []
+  const totals = new Map<bigint, { paid: bigint; reserved: bigint; count: bigint }>()
+  for (const l of entries) {
+    const b = accepted.get(l.transition)
+    if (!b) {
+      if (l.paid) throw new Error('Paid liability without an accepted budget')
+      if (budget?.transition === l.transition && budget.decision === 'Staging') stagedLiabilities.push(l)
+      continue
+    }
+    if (l.index < b.first || l.index >= b.end || !l.amount) throw new Error('Invalid accepted liability range')
+    const tally = totals.get(l.transition) ?? { paid: 0n, reserved: 0n, count: 0n }
+    tally[l.paid ? 'paid' : 'reserved'] += l.amount
+    tally.count++
+    totals.set(l.transition, tally)
+    liabilities.push(l)
+  }
+  let outstanding = 0n
+  for (const b of accepted.values()) {
+    const { count, paid, reserved } = totals.get(b.transition) ?? { count: 0n, paid: 0n, reserved: 0n }
+    if (!control || !b.transition || b.transition > control.transition || b.end > control.liabilityTail ||
+        b.scanned !== b.expected || b.end - b.first !== b.distinct || count !== b.distinct ||
+        paid !== b.paid || reserved !== b.reserved || paid + reserved !== b.requested) {
+      throw new Error('Inconsistent accepted budget and liabilities')
+    }
+    outstanding += reserved
+  }
+  const earned = rebates.reduce((sum, r) => sum + (r.paid ? 0n : r.amount), 0n)
+  if (outstanding !== (control?.outstanding ?? 0n) || earned !== (control?.rebateReserve ?? 0n)) {
+    throw new Error('Inconsistent outstanding reserves. Refresh operator state.')
+  }
+  return { control, ballot, votes, budget, budgets, liabilities, stagedLiabilities, rebates, executions }
+}
+
+export function effectiveWithdrawalStatus(request: Withdrawal, state: OperatorState, closed: boolean) {
+  if (request.status === 'Outstanding') {
+    const liability = state.liabilities.find(l => l.index === request.liabilityIndex)
+    if (!liability) return closed ? 'PoolClosed' : 'Pending'
+    const budget = state.budgets.find(b => b.transition === liability.transition)
+    if (!budget || request.lastDueCycle !== budget.cycle || liability.paid ||
+        liability.request !== request.address || liability.amount !== request.amount ||
+        liability.beneficiary !== request.requester || liability.destination !== request.recipient ||
+        liability.pool !== request.pool || !request.requiresProposal) {
+      throw new Error('Withdrawal does not match accepted liability')
+    }
+  }
+  if (request.failure === 'PoolClosed' || (closed && request.status === 'Pending' && request.requiresProposal)) return 'PoolClosed'
+  return request.status
+}
+
+// Mirrors Control::queue, including a winning mirror that has not yet been
+// finalized. A sealed pool may retain the old queue as historical evidence.
+export function closureStatus(state: OperatorState, winningDeadline: bigint, nextCycleStart: bigint, now: bigint) {
+  const { control, ballot } = state
+  const requiredYes = ballot ? (ballot.denominator * BigInt(ballot.thresholdBps) + 9999n) / 10000n : null
+  const won = winningDeadline > 0n && now >= winningDeadline
+  let queuedBoundary = 0n, recoveryAt = 0n
+  if (control && control.owner !== 'Closure') {
+    queuedBoundary = control.queuedBoundary
+    recoveryAt = control.recoveryAt
+    if (won && !queuedBoundary) {
+      if (control.owner === 'Rollover') queuedBoundary = control.transition
+      else if (nextCycleStart <= winningDeadline) queuedBoundary = control.transition + 1n
+      if (queuedBoundary) recoveryAt = winningDeadline + 14400n
+    }
+  }
+  return { won, queuedBoundary, recoveryAt, recoveryDue: queuedBoundary > 0n && recoveryAt > 0n && now >= recoveryAt, requiredYes }
+}

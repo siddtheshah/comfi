@@ -47,11 +47,11 @@ This scaffold is **not audited** and must not manage production funds.
 | `join_pool` | user, user USDC ATA, `JoinPoolArgs` | Adds a funded member and stores alias hash + encryption public key. |
 | `deposit` | member, source USDC ATA, amount | Transfers native USDC into that pool vault. |
 | `request_automation_withdrawal` | active installation, instance PDA signer, rent payer, `WithdrawalArgs` | Creates the same immutable USDC request as a member. |
-| `execute_automation_spender_limit` | executor, active installation, approved `SetSpenderLimit` | Sets the current `SpenderCycle` cap without adding a member. |
+| `execute_automation_spender_limit` | executor, active installation, approved `SetSpenderLimit` | Rejects standalone changes. Use the collective budget. |
 | `spend_automation` | funded member, active installation, capped request | Uses the shared vault transfer and allocates accounting benefit across all funded members. |
 | `request_withdrawal` | spender/admin member, recipient, amount, hash, proposal flag | Records an immutable request; no funds move. |
 | `create_proposal`, `vote`, `finalize_proposal` | eligible member | Creates, votes on, then resolves an action after deadline/timelock. |
-| `execute_spender_limit` | any executor + passed `SetSpenderLimit` proposal | Creates/updates the spender's current-cycle cap. |
+| `execute_spender_limit` | any executor + passed `SetSpenderLimit` proposal | Rejects standalone changes. An accepted grant applies in the successor cycle. |
 | `spend` | funded executor, requester's member/cycle, capped request | Performs the guarded vault transfer. |
 | `set_alias`, `roll_cycle` | member / any cranker signer | Member-funded alias update / advances a monotonic accounting cycle. |
 | `sponsored_join_pool` | joining member (`user`) | Fronts own SOL setup fees, creates a one-time member-to-pool association, and receives a fixed USDC reward from the pool's USDC enrollment budget. |
@@ -73,95 +73,58 @@ page number. The submitting cranker funds rent on first use. The
 [shared planner](../../apps/shared/rollover-inventory.ts) reads confirmed
 progress after each batch and limits submissions to the free page space.
 
-Call `scan_rollover_withdrawals` with the current cycle, page and confirmed
-cursor while the active phase is `Proposals`. Supply
-writable proposals in ID order. Include the installation after each open
-or queued governed action and the request after each open, queued or
-executable withdrawal. For an open or queued vote whose deadline cycle has
-passed, include the deadline electorate after any installation and before
-any request. This lets an unlocked pool revisit votes missed during a lock.
-When the compacted output page precedes the input
-page, supply that writable output page before the proposals. Stop at either
-page boundary. Only the first `unresolved_count` entries remain live after
-the scan. Pages are reused.
+Use `runRollover(program, pool, snapshot, cranker, options)` from that
+planner for one boundary. The snapshot contains the published currentCycle,
+nextProposalId and vault. Use `maxBatches: 1` to step a single transaction.
+The planner reads pool, control, progress and chain clock together. Each
+phase write carries the expected owner, phase, transition, published cycle
+and batch. An uncertain response requires a new read. Continue only from
+confirmed progress. A payment can change the batch without moving the cursor.
 
-The first scan batch freezes the cutoff, electorates, lock, timing, funded
-count and spendable USDC. With no unresolved IDs the first member batch
-captures these values directly. The scan resolves eligible votes, checks
-new and existing approvals together and retires rejected or executed IDs.
-`ready_count` tracks executable proposals past both delays. `blocked_count`
-tracks locked or expired unresolved votes and locked executable actions.
-Other retained items are pending.
+| Stage | Operator checks |
+| --- | --- |
+| Proposals | Scan the frozen inventory. The quorum decision and cutoff are fixed. Supply the ordered electorate, target and receipt accounts selected by the planner. |
+| Actions and Effects | Process independent proposals and attempt providers separately. A reverted call leaves its receipt pending. Try unrelated installations and resume the pending ticket before expiry or record its elapsed window afterward. Inspect `waiting` and `errors`. |
+| Budget and BudgetResults | Stage all eligible financial edits, then decide the group. Acceptance adds the full withdrawal reserve and ending benefits. Count each distinct accepted request once. An outstanding request needs an accepted budget range and a matching liability before payment. |
+| Outcomes and Terminal | Record failures and retire terminal approvals where required. A scheduled successor needs a new vote with current eligibility and zero inherited votes. Closure suppresses new votes. |
+| Planning, Members and Closure | Follow staged links, including the predecessor on resume. The published cycle still selects the old member image. Preserve senior principal and escrow while computing claims. |
+| Completion | Publish once. Supply the rebate PDA for a positive earned rebate. The publishing wallet is the immutable beneficiary. A zero rebate still requires publication. |
 
-Each distinct pending request due at the frozen cutoff contributes once
-to the widened `due_amount`. An affordable set reserves the entire sum.
-The progress PDA keeps the original decision. The Pool's
-`withdrawal_reserve` tracks the balance still owed. Capped spends must
-leave both the reserve and non-conferred capital intact. Neither a rebate
-estimate nor a later deposit changes the funding decision.
+### Keeper and console
 
-A shortfall resets the cursors for a second pass over the retained IDs.
-While the phase is `Shortfall`, call `fail_rollover_withdrawals` with the
-same page rules and supply a request only after an executable withdrawal
-proposal. The program marks every due approval and its request
-`FundingFailed`. Duplicates count once. Member processing waits until
-the failed count and amount match the original due set. Failure adds no
-benefit or rebate units. A shortfall cannot be retried as a standalone spend.
+Run `npm run keeper:crank -- --once` against the matching deployment with
+`COMFI_RPC_URL` and `COMFI_LOCALNET_STATE_DIR` set. The latter contains
+the local cranker keypair. Omit `--once` for polling. The keeper checks
+winning votes even on otherwise idle pools, handles expired recovery,
+tries accepted payments and earned rebates separately, and materializes
+eligible successor votes. A one-pass invocation reports failures after
+trying the other pools and destinations. Check the receipt after an
+uncertain confirmation before signing again.
 
-Pass writable progress and vault accounts to `roll_cycle`. The scan links
-distinct due requests in reverse proposal ID order. A duplicate due approval
-becomes `Superseded`. In `Payments`, supply the approval at `next_payment`,
-its request, requester member or installation, exact recipient token account
-and SPL Token program. For an automation append its implementation program
-and derived upgradeable ProgramData address. The approval, request, member
-and destination must be writable. The cranker needs no membership.
+The [local console](../../apps/testing/src/backend/localnet.ts) accepts
+these actions through `executeAction`. Supply poolAddress and the local
+walletName for the chosen signer, or crankerWallet for roll_cycle.
 
-Each call transfers one full payment, records the ending members' benefit,
-reduces the live reserve and commits both statuses together. A verified
-invalid recipient or ineligible requester yields `PaymentFailed` without
-a transfer or benefit. Missing or substituted accounts and transaction errors
-leave the same payment for retry. Pool locks defer approvals. The next scan
-drops terminal entries.
+| Action | Additional input or result |
+| --- | --- |
+| `rollover_status` | Committed and staged settings, ballot, queue, recovery and notice timestamps, terms, budgets, unpaid liabilities and earned rebates. Amounts use atomic USDC. |
+| `create_proposal` | Optional policy contains blocking, deferCycles and reproposeAfter. Specify null for absent cycle counts. Supplied counts must be 1–366. Only eligible nonfinancial configuration votes can block. |
+| `roll_cycle` | Optional chunkSize and allChunks. Check published and waiting before continuing. |
+| `settle_withdrawal` | Liability index. The recipient is fixed. |
+| `collect_rebate` | Transition ID and optional destination owned by the recorded cranker. |
+| `materialize_successor` | The failed predecessor's proposalAddress. |
+| `open_closure_ballot`, `vote_closure`, `finalize_closure_ballot` | Vote with a boolean approve value. Finalization is permissionless after the exclusive voting deadline. |
+| `recover_closure` | Available at the winning deadline plus 14,400 seconds if the owed boundary remains incomplete. |
 
-### Actions, claims and completion
-
-Use [the settlement planner](../../apps/shared/rollover-settlement.ts) and the
-[governance effective dates](adrs/0010-governance.md) when constructing batches.
-Keep the same program and pool across all batches. Refresh confirmed progress
-after a submission, including when a signature times out.
-
-- **Actions** revisits retained IDs in ascending order after payments. Supply
-  the inventory page, writable proposal and action-specific accounts. Each vote
-  resolved and each approved action successfully executed earns one unit.
-  An already executed proposal earns nothing. Provider jobs remain independent.
-- **Planning** follows the linked roster and projects quorum, departures and
-  closure. The program counts the cycle, remaining member updates and required
-  closure entries once. It caps the widened product of rate and total units,
-  then reserves the full amount or zero. A member funded in the ending cycle
-  shares the benefit of each successful payment and funded rebate equally,
-  even when departing. Incoming members first funded next cycle are excluded.
-- **Members** updates the linked list. Include the previous retained member on
-  resume. **Terminal** retires any unpaid delayed approvals on closure. During
-  **Outcomes**, `record_withdrawal_failure` writes the PDA derived from
-  `["withdrawal-outcome", approval]`. Continuing pools link to a new vote on
-  the same terms with zero votes in the new cycle. Failure handling earns no
-  execution units.
-- **Closure** tallies linked entries in bounded batches using the vault net of
-  any reserved rebate. Claims remain unavailable during rollover. A separate
-  close must wait for the boundary and outstanding approvals. Between cycles,
-  a standalone close preserves the last payout record and earns no rebate.
-- **Completion** checks the committed count and exhausted cursors. For a funded
-  payout supply a writable USDC account owned by the completing cranker and
-  the SPL Token program. Invalid accounts abort the batch. Another wallet
-  can resume. Zero payouts complete without a deferred claim. Read
-  `last_completed_cycle`, `last_completed_operations` and `last_rebate_paid`
-  together. SOL costs and rent are paid by each submitting wallet.
-
-Use fresh development pools and regenerate the IDL for this layout.
-
-Run `node scripts/test-closure-claims.mjs "$COMFI_LOCALNET_RPC" funding`
-with `COMFI_LOCALNET_STATE_DIR` set to an isolated testing deployment to
-exercise the 100, 110, 111 and 112 USDC cases with competing crankers.
+Use decimal strings for large identifiers. A payment or rebate transfer
+reduces cash, gross conferred capital and the combined reserve together.
+Only a paid receipt confirms collection. A winning vote seals immediately
+when no boundary was due. Otherwise publish directly into closure or use
+recovery to discard only unpublished changes. Tally the committed roster
+with pool, vault and control before distribution. Both refund paths check
+the notice deadline. See [bounds and layouts](adrs/0011-bounds.md) for
+the transaction account lists and [rollout](../../fixtures/adr11/README.md)
+for deployment compatibility.
 
 ### Proposal electorate at rollover
 
@@ -195,6 +158,8 @@ Key architectural decisions, economic mechanisms, and security invariants are re
 - [ADR 0001: Fair Closure Algorithm](adrs/0001-fair-closure-algorithm.md) — Multi-cycle liquidation waterfall, $O(1)$ cumulative spend-benefit streaming accumulator, and anti-cartel settlement.
 
 - [ADR 0010](adrs/0010-pool-rebate-eligibility.md) covers settlement order, eligibility and operation counts.
+
+- [ADR 0011](adrs/0011-rollover-liveness.md) supersedes the rollover, withdrawal and closure rules above.
 
 ## Security Vulnerability & Audit Tracker
 

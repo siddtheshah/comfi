@@ -1,5 +1,6 @@
 import { publishedMembers } from '../../../shared/member-images.ts'
-import { finishWithdrawalOutcomes, prepareRollover, rolloverProgressAddress } from '../../../shared/rollover-inventory.ts'
+import { rolloverOperator } from '../../../shared/rollover-operator.ts'
+import { runRollover, rolloverProgressAddress } from '../../../shared/rollover-inventory.ts'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -63,7 +64,7 @@ export function getPoolTiming(pool: any): PoolTiming {
   const cycleStartedAt = new BN(rawStart.toString())
 
   const cursor = pool.rolloverCursor ?? pool.rollover_cursor
-  const isResuming = cursor !== null && cursor !== undefined
+  const isResuming = Boolean(pool.scanningWithdrawals || pool.scanning_withdrawals || cursor)
 
   // Next cycle boundary formula: cycleStartedAt + cycleDurationSeconds
   const nextStart = cycleStartedAt.add(cycleDurationSeconds)
@@ -325,9 +326,9 @@ export function buildRolloverRemainingAccounts(
   const head = poolAccount.headMember ?? poolAccount.head_member
   const chainMembers = traverseMemberChain(cursor ?? head, poolMembers)
 
-  // Fixed accounts include electorate and progress PDAs, vault and System Program. A distinct
+  // Include the control PDA, 26-byte checkpoint, electorate, progress, vault and System Program. A distinct
   // fee payer adds a key and signature. Test advances add an eight-byte count.
-  const fixedBytes = (options?.separateFeePayer === false ? 343 : 439) + (options?.atomic ? 8 : 0)
+  const fixedBytes = (options?.separateFeePayer === false ? 402 : 498) + (options?.atomic ? 8 : 0)
   const accountLimit = Math.floor((PACKET_DATA_SIZE - fixedBytes) / 33)
   const rawChunkSize = options?.chunkSize ?? (options?.atomic ? accountLimit : DEFAULT_CHUNK_SIZE)
   const chunkSize = Number(rawChunkSize)
@@ -381,7 +382,7 @@ export function fixtureRpcUrl(url = fixtureValidator) {
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')
 const rpcUrl = fixtureRpcUrl(process.env.VITE_SOLANA_RPC ?? process.env.COMFI_LOCALNET_RPC)
 const programId = new PublicKey('3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP')
-const localnetDirectory = resolve(root, '.localnet')
+const localnetDirectory = resolve(process.env.COMFI_LOCALNET_STATE_DIR ?? resolve(root, '.localnet'))
 const usdcDecimals = 6
 const oneUsdc = 10n ** BigInt(usdcDecimals)
 
@@ -428,82 +429,32 @@ async function getProgram(): Promise<any> {
   return new anchor.Program(idl, provider)
 }
 
-// The console and keeper resume the same boundary, including the period
-// after currentCycle has advanced but the last cranker has yet to be paid.
+// Publication earns a rebate. Its transfer has an independent receipt.
 export async function crankBoundary(
   program: Awaited<ReturnType<typeof getProgram>>, pool: PublicKey, cranker: Keypair,
   initial: {
     currentCycle: BN, nextProposalId: BN, vault: PublicKey, scanningWithdrawals: boolean,
     rolloverCursor: PublicKey | null, headMember: PublicKey | null,
   },
-  options: { chunkSize?: number, allChunks?: boolean, testing?: boolean, connection?: Connection } = {},
+  options: { chunkSize?: number, allChunks?: boolean, testing?: boolean, connection?: Connection, maxBatches?: number } = {},
 ) {
   const chunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE
   if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) throw new Error('Invalid chunkSize: must be a positive integer')
   const progress = rolloverProgressAddress(program.programId, pool)
   const feePayer: PublicKey = program.provider?.publicKey ?? cranker.publicKey
-  const txs: string[] = []
-  const inventoryTxs: string[] = []
   const rpc = options.connection
   const initialBalance = await rpc?.getBalance(cranker.publicKey, 'confirmed')
-  let current = initial
-  let lastTx: string | undefined
-  const sent = (sigs: string[]) => {
-    inventoryTxs.push(...sigs)
-    if (sigs.length) lastTx = sigs.at(-1)
+  const op = rolloverOperator(program, pool, cranker)
+  const { p, c, schedule } = await op.snapshot()
+  if (!p.currentCycle.eq(initial.currentCycle)) throw new Error('Pool advanced before rollover. Refresh the checkpoint.')
+  if (schedule.sealed) throw new Error('Pool is already closing')
+  if (schedule.recoveryDue || (schedule.won && !schedule.owed)) {
+    const outcome = schedule.recoveryDue ? await op.recover() : await op.ballotAction('finalize')
+    return { ...outcome, pool: pool.toBase58(), published: false, sealed: true, recovered: schedule.recoveryDue }
   }
-  let capturedPlan: { endingCycle: BN, plannedOperations: BN, reservedRebate: BN } | undefined
-  const capturePlan = async () => {
-    const state = await program.account.rolloverProgress.fetch(progress, 'confirmed')
-    if (state.active && state.plannedOperations != null) capturedPlan = state
-  }
-  try {
-    if (current.scanningWithdrawals) {
-      await capturePlan()
-      sent(await finishWithdrawalOutcomes(program, pool, cranker))
-    }
-    if (!lastTx) {
-      if (!current.rolloverCursor) {
-        sent(await prepareRollover(program, pool, current, cranker))
-        // Admission and eviction may have modified the registry.
-        current = await program.account.pool.fetch(pool, 'confirmed')
-        if (!current.currentCycle.eq(initial.currentCycle)) throw new Error('Boundary advanced during rollover preparation')
-      }
-      const visited = new Set<string>()
-      for (;;) {
-        const cursor = (current.rolloverCursor ?? current.headMember)?.toBase58() ?? 'empty'
-        if (visited.has(cursor)) throw new Error('Rollover member cursor did not advance')
-        visited.add(cursor)
-        const members = await program.account.member.all([{ memcmp: { offset: 8, bytes: pool.toBase58() } }], 'confirmed')
-        const plan = buildRolloverRemainingAccounts(pool, current, members, { chunkSize, separateFeePayer: !feePayer.equals(cranker.publicKey) })
-        // Unpaid boundaries can publish in the final member batch.
-        if (plan.isComplete) await capturePlan()
-        const instruction = options.testing ? program.methods.testRollCycle() : program.methods.rollCycle()
-        const signature: string = await instruction.accounts({
-          pool, vault: current.vault, cranker: cranker.publicKey, progress,
-          cycleElectorate: cycleElectorateAddress(program.programId, pool, plan.endingCycle),
-        }).remainingAccounts(plan.remainingAccounts).signers([cranker]).rpc({ commitment: 'confirmed' })
-        txs.push(signature)
-        lastTx = signature
-        if (plan.isComplete) {
-          sent(await finishWithdrawalOutcomes(program, pool, cranker))
-          break
-        }
-        if (!options.allChunks) break
-        current = await program.account.pool.fetch(pool, 'confirmed')
-        if (!current.rolloverCursor) break
-      }
-    }
-  } catch (cause) {
-    // Never resubmit a cached instruction after an ambiguous RPC result.
-    // Surface both the original error and the authoritative resume point.
-    const confirmed = await program.account.rolloverProgress.fetchNullable(progress, 'confirmed')
-    const fresh = await program.account.pool.fetch(pool, 'confirmed')
-    const phase = Object.keys(confirmed?.phase ?? {})[0] ?? 'uninitialized'
-    const cursor = fresh.rolloverCursor ?? confirmed?.planNext ?? confirmed?.nextPayment
-      ?? confirmed?.nextFailure ?? (phase === 'actions' || phase === 'terminal' ? confirmed?.workCursor : confirmed?.scanCursor)
-    throw new Error(`Rollover submission failed at confirmed cycle ${fresh.currentCycle}, phase ${phase}, cursor ${cursor ?? '-'}: ${cause}`, { cause })
-  }
+  const run = await runRollover(program, pool, initial, cranker, { ...options, chunkSize })
+  const { txs, inventoryTxs } = run
+  const lastTx = txs.at(-1) ?? inventoryTxs.at(-1)
   const result = await program.account.rolloverProgress.fetch(progress, 'confirmed')
   const netLamports = rpc && initialBalance !== undefined
     ? await rpc.getBalance(cranker.publicKey, 'confirmed') - initialBalance : null
@@ -515,19 +466,39 @@ export async function crankBoundary(
       fees = (fees ?? 0) + record.meta.fee
     }
   }
-  const complete = Boolean(result.phase.completed)
+  const complete = run.published && Boolean(result.phase.completed)
   const rentLamports = netLamports === null || (feePayer.equals(cranker.publicKey) && fees === null)
     ? null : -netLamports - (feePayer.equals(cranker.publicKey) ? fees! : 0)
-  const estimate = complete ? (capturedPlan?.endingCycle.eq(result.endingCycle) ? capturedPlan : undefined) : result
+  const estimate = complete ? undefined : result
+  const earned = complete ? await program.account.rebate.fetchNullable(PublicKey.findProgramAddressSync(
+    [Buffer.from('rebate'), pool.toBuffer(), (c.owner.rollover ? c.transition : c.transition.addn(1)).toArrayLike(Buffer, 'le', 8)], program.programId,
+  )[0], 'confirmed') : null
+  if (earned && !earned.cycle.eq(initial.currentCycle)) throw new Error('Unexpected rebate cycle')
   const costs = {
     solPayer: feePayer.toBase58(), rentPayer: cranker.publicKey.toBase58(), feeLamports: fees, rentLamports,
     endingCycle: result.endingCycle?.toString(), completedOperations: (complete ? result.lastCompletedOperations : result.pendingOperations)?.toString(),
     rate: result.rebateRate?.toString(), cap: result.rebateCap?.toString(),
     plannedOperations: estimate?.plannedOperations?.toString() ?? null,
     estimatedRebate: estimate?.plannedOperations == null ? null : estimate.reservedRebate.toString(),
+    earnedRebate: complete ? earned?.amount.toString() ?? '0' : null,
+    rebateRecipient: earned?.cranker.toBase58() ?? null,
     confirmedRebate: complete ? result.lastRebatePaid?.toString() : null,
   }
-  return { tx: lastTx, txs, inventoryTxs, chunksRolled: txs.length, pool: pool.toBase58(), netLamports, costs }
+  return { ...run, tx: lastTx, chunksRolled: txs.length, pool: pool.toBase58(), netLamports, costs }
+}
+
+async function earlierProposals(proposal: any) {
+  if (proposal.terms.group.budget) throw new Error('Budget changes require collective acceptance at rollover')
+  const info = await connection.getAccountInfo(proposal.pool, 'confirmed')
+  if (!info?.owner.equals(programId) || info.data.length !== 825) throw new Error('Missing pool edit history')
+  const first = info.data.readBigUInt64LE(817)
+  const count = BigInt(proposal.id.toString()) - first
+  if (count < 0n || count > 18n) throw new Error('Proposal requires ordered rollover execution')
+  return Array.from({ length: Number(count) }, (_, i) => ({
+    pubkey: PublicKey.findProgramAddressSync([Buffer.from('proposal'), proposal.pool.toBuffer(),
+      new BN(String(first + BigInt(i))).toArrayLike(Buffer, 'le', 8)], programId)[0],
+    isWritable: false, isSigner: false,
+  }))
 }
 
 export async function executeAction(action: string, payload: any): Promise<any> {
@@ -832,6 +803,40 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       return { tx, pool: poolAddress, member: memberPda.toBase58(), paused }
     }
 
+    case 'rollover_status':
+    case 'open_closure_ballot':
+    case 'vote_closure':
+    case 'finalize_closure_ballot':
+    case 'recover_closure':
+    case 'settle_withdrawal':
+    case 'collect_rebate':
+    case 'materialize_successor': {
+      const { poolAddress, walletName = 'creator' } = payload
+      if (!poolAddress) throw new Error('Missing poolAddress for ' + action)
+      const signer = wallets[walletName as keyof typeof wallets]
+      if (!signer) throw new Error('Invalid wallet name: ' + walletName)
+      const pool = new PublicKey(poolAddress)
+      const op = rolloverOperator(await getProgram(), pool, signer)
+      if (action === 'rollover_status') return op.status()
+      if (action === 'recover_closure') return op.recover()
+      if (action === 'open_closure_ballot') return op.ballotAction('open')
+      if (action === 'finalize_closure_ballot') return op.ballotAction('finalize')
+      if (action === 'vote_closure') {
+        if (typeof payload.approve !== 'boolean') throw new Error('Missing closure vote choice')
+        return op.ballotAction(payload.approve ? 'approve' : 'reject')
+      }
+      if (action === 'materialize_successor') {
+        if (!payload.proposalAddress) throw new Error('Missing proposalAddress for materialize_successor')
+        return op.successor(new PublicKey(payload.proposalAddress))
+      }
+      const key = action === 'settle_withdrawal' ? payload.index : payload.transition
+      if (!/^(0|[1-9][0-9]{0,19})$/.test(String(key)) || (typeof key === 'number' && !Number.isSafeInteger(key))) {
+        throw new Error('Invalid payment identifier')
+      }
+      return action === 'settle_withdrawal' ? op.settle(new BN(String(key))) :
+        op.collect(new BN(String(key)), payload.destination ? new PublicKey(payload.destination) : undefined)
+    }
+
     case 'roll_cycle':
     case 'test_roll_cycle': {
       const { poolAddress, crankerWallet, chunkSize, allChunks = true } = payload
@@ -853,34 +858,16 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       if (!Number.isSafeInteger(count) || count <= 0) throw new Error(`Invalid count for test_advance_cycles: ${count}`)
       const poolPubkey = new PublicKey(poolAddress)
       const program = await getProgram()
-      let poolAccount = await program.account.pool.fetch(poolPubkey)
-      if (poolAccount.scanningWithdrawals) {
-        const outcomes = await finishWithdrawalOutcomes(program, poolPubkey, wallets.administrator)
-        if (outcomes.length) return { tx: outcomes.at(-1), pool: poolAddress, count: 0, inventoryTxs: outcomes }
+      const runs = []
+      for (let i = 0; i < count; i++) {
+        const current = await program.account.pool.fetch(poolPubkey, 'confirmed')
+        if (current.isClosing) break
+        const run = await crankBoundary(program, poolPubkey, wallets.administrator, current,
+          { testing: true, allChunks: true, connection })
+        runs.push(run)
+        if (!run.published) break
       }
-      const inventoryTxs = await prepareRollover(program, poolPubkey, poolAccount, wallets.administrator)
-      poolAccount = await program.account.pool.fetch(poolPubkey, 'confirmed')
-      const filters = [{ memcmp: { offset: 8, bytes: poolPubkey.toBase58() } }]
-      const poolMembers = await program.account.member.all(filters)
-      const rolloverPlan = buildRolloverRemainingAccounts(
-        poolPubkey, poolAccount, poolMembers,
-        { separateFeePayer: false, atomic: true },
-      )
-
-      const tx = await program.methods
-        .testAdvanceCycles(new BN(count))
-        .accounts({
-          pool: poolPubkey,
-          cranker: wallets.administrator.publicKey,
-          progress: rolloverProgressAddress(programId, poolPubkey),
-          vault: poolAccount.vault,
-          cycleElectorate: cycleElectorateAddress(programId, poolPubkey, rolloverPlan.endingCycle),
-        })
-        .remainingAccounts(rolloverPlan.remainingAccounts)
-        .rpc()
-
-      inventoryTxs.push(...await finishWithdrawalOutcomes(program, poolPubkey, wallets.administrator))
-      return { tx, pool: poolAddress, count, inventoryTxs }
+      return { tx: runs.at(-1)?.tx, pool: poolAddress, count: runs.filter(r => r.published).length, runs }
     }
 
     case 'test_set_cycle': {
@@ -971,9 +958,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           },
         }
       } else if (actionKind === 'ClosePool' || actionKind === 'close_pool') {
-        actionPayload = {
-          closePool: {},
-        }
+        throw new Error('Use open_closure_ballot for independent closure voting')
       } else if (actionKind === 'EvictMember' || actionKind === 'evict_member') {
         if (payload.targetMemberAddress) {
           targetMemberPubkey = new PublicKey(payload.targetMemberAddress)
@@ -1009,16 +994,17 @@ export async function executeAction(action: string, payload: any): Promise<any> 
         let vouchedByPubkey: PublicKey
         if (payload.vouchedBy) {
           vouchedByPubkey = new PublicKey(payload.vouchedBy)
-        } else if (payload.inviterMemberAddress) {
-          vouchedByPubkey = new PublicKey(payload.inviterMemberAddress)
         } else if (payload.inviterWalletName) {
           const iw = wallets[payload.inviterWalletName as keyof typeof wallets]
-          if (!iw) throw new Error(`Invalid inviterWalletName: ${payload.inviterWalletName}`)
-          const [pda] = PublicKey.findProgramAddressSync([Buffer.from('member'), poolPubkey.toBuffer(), iw.publicKey.toBuffer()], programId)
-          vouchedByPubkey = pda
+          if (!iw) throw new Error('Invalid inviter wallet')
+          vouchedByPubkey = iw.publicKey
         } else {
-          const [proposerMemberPda] = PublicKey.findProgramAddressSync([Buffer.from('member'), poolPubkey.toBuffer(), proposer.publicKey.toBuffer()], programId)
-          vouchedByPubkey = proposerMemberPda
+          vouchedByPubkey = proposer.publicKey
+        }
+        const [inviter] = PublicKey.findProgramAddressSync(
+          [Buffer.from('member'), poolPubkey.toBuffer(), vouchedByPubkey.toBuffer()], programId)
+        if (payload.inviterMemberAddress && !inviter.equals(new PublicKey(payload.inviterMemberAddress))) {
+          throw new Error('Inviter member does not match the vouching wallet')
         }
 
         actionPayload = {
@@ -1043,17 +1029,17 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       const [proposerMemberPda] = PublicKey.findProgramAddressSync([Buffer.from('member'), poolPubkey.toBuffer(), proposer.publicKey.toBuffer()], programId)
       const [proposalPda] = PublicKey.findProgramAddressSync([Buffer.from('proposal'), poolPubkey.toBuffer(), nextProposalId.toArrayLike(Buffer, 'le', 8)], programId)
 
-      const remainingAccounts = []
-      if ((actionKind === 'EvictMember' || actionKind === 'evict_member') && targetMemberPubkey) {
-        remainingAccounts.push({
-          pubkey: targetMemberPubkey,
-          isWritable: false,
-          isSigner: false,
-        })
+      const candidate = actionPayload.admitMember?.candidateWallet
+      const target = targetMemberPubkey ?? actionPayload.setSpenderLimit?.member ?? actionPayload.approveWithdrawal?.request ??
+        (candidate && PublicKey.findProgramAddressSync([Buffer.from('member'), poolPubkey.toBuffer(), candidate.toBuffer()], programId)[0])
+      const remainingAccounts = target ? [{ pubkey: target, isWritable: false, isSigner: false }] : []
+      const policy = payload.policy
+      if (policy !== undefined && (!policy || typeof policy.blocking !== 'boolean' ||
+          [policy.deferCycles, policy.reproposeAfter].some(n => n !== null && (!Number.isInteger(n) || n < 1 || n > 366)))) {
+        throw new Error('Invalid execution policy')
       }
-
-      const tx = await program.methods
-        .createProposal(actionPayload)
+      const create = policy ? program.methods.createProposalWithTerms(actionPayload, policy) : program.methods.createProposal(actionPayload)
+      const tx = await create
         .accounts({
           proposerWallet: proposer.publicKey,
           pool: poolPubkey,
@@ -1119,34 +1105,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       const executor = wallets[executorWalletName as keyof typeof wallets]
       if (!executor) throw new Error(`Invalid executorWalletName: ${executorWalletName}`)
 
-      const proposalPubkey = new PublicKey(proposalAddress)
-      const program = await getProgram()
-      const proposalAccount = await program.account.proposal.fetch(proposalPubkey)
-      const poolAccount = await program.account.pool.fetch(proposalAccount.pool)
-
-      if (!proposalAccount.action.setSpenderLimit) {
-        throw new Error('Proposal action is not SetSpenderLimit.')
-      }
-      const targetMemberPubkey = proposalAccount.action.setSpenderLimit.member
-      const currentCycle = new BN(poolAccount.currentCycle.toString())
-      const [spenderCyclePda] = PublicKey.findProgramAddressSync(
-        [Buffer.from('cycle'), proposalAccount.pool.toBuffer(), targetMemberPubkey.toBuffer(), currentCycle.toArrayLike(Buffer, 'le', 8)],
-        programId
-      )
-
-      const tx = await program.methods
-        .executeSpenderLimit()
-        .accounts({
-          executor: executor.publicKey,
-          pool: proposalAccount.pool,
-          proposal: proposalPubkey,
-          spenderMember: targetMemberPubkey,
-          spenderCycle: spenderCyclePda,
-        })
-        .signers([executor])
-        .rpc()
-
-      return { tx, proposal: proposalAddress, spenderCycle: spenderCyclePda.toBase58() }
+      throw new Error('Spender limits require collective budget acceptance at rollover')
     }
 
     case 'execute_configuration_modification': {
@@ -1170,6 +1129,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           pool: proposalAccount.pool,
           proposal: proposalPubkey,
         })
+        .remainingAccounts(await earlierProposals(proposalAccount))
         .signers([executor])
         .rpc()
 
@@ -1197,6 +1157,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           proposal: proposalPubkey,
           vault: poolAccount.vault,
         })
+        .remainingAccounts(finalizationAccounts(await program.account.proposal.fetch(proposalPubkey)))
         .signers([caller])
         .rpc()
 
@@ -1249,6 +1210,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           targetUsdc: targetUsdcAddress ? new PublicKey(targetUsdcAddress) : null,
           tokenProgram: new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'),
         })
+        .remainingAccounts(await earlierProposals(await program.account.proposal.fetch(proposalPubkey)))
         .signers([caller])
         .rpc()
 
@@ -1272,7 +1234,8 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       }
 
       const candidateWalletPubkey = proposalAccount.action.admitMember.candidateWallet
-      const inviterMemberPubkey = proposalAccount.action.admitMember.vouchedBy
+      const [inviterMemberPubkey] = PublicKey.findProgramAddressSync(
+        [Buffer.from('member'), poolPubkey.toBuffer(), proposalAccount.action.admitMember.vouchedBy.toBuffer()], programId)
 
       const [candidateMemberPda] = PublicKey.findProgramAddressSync(
         [Buffer.from('member'), poolPubkey.toBuffer(), candidateWalletPubkey.toBuffer()],
@@ -1290,6 +1253,7 @@ export async function executeAction(action: string, payload: any): Promise<any> 
           candidateMember: candidateMemberPda,
           systemProgram: anchor.web3.SystemProgram.programId,
         })
+        .remainingAccounts(await earlierProposals(proposalAccount))
         .signers([payer])
         .rpc()
 
@@ -1347,6 +1311,12 @@ export async function executeAction(action: string, payload: any): Promise<any> 
       const poolPubkey = new PublicKey(poolAddress)
       const program = await getProgram()
       const poolAccount = await program.account.pool.fetch(poolPubkey)
+      if (poolAccount.isClosing) {
+        const members = await publishedMembers(program, poolPubkey, poolAccount.currentCycle)
+        await prepareClosureClaims(connection, programId, poolPubkey, poolAccount.vault, poolAccount.headMember?.toBase58() ?? null,
+          new Map(members.map(({ publicKey, account }) => [publicKey.toBase58(), account.nextMember?.toBase58() ?? null])),
+          transaction => program.provider.sendAndConfirm(transaction))
+      }
       const globalAccount = await program.account.globalConfig.fetch(globalPda)
       const mint = globalAccount.usdcMint
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import BN from 'bn.js'
 import { Keypair, PublicKey, type AccountMeta } from '@solana/web3.js'
-import { finishWithdrawalOutcomes, indexNewProposals, prepareRollover, rolloverProgressAddress } from '../../shared/rollover-inventory.ts'
+import { indexNewProposals, runRollover, rolloverProgressAddress } from '../../shared/rollover-inventory.ts'
 
 const pool = Keypair.generate().publicKey
 const programId = Keypair.generate().publicKey
@@ -67,235 +67,272 @@ test('inventory rejects invalid counters, stale plans and stalled confirmations'
   await assert.rejects(fixture(0, 0, true).run(new BN(1)), /Rollover inventory did not advance/)
 })
 
-test('withdrawal scan resumes an old inventory at a page boundary and rejects stale or incomplete input', async () => {
-  const snapshot = { currentCycle: new BN(7), nextProposalId: new BN(75), vault: Keypair.generate().publicKey }
-  const request = Keypair.generate().publicKey
-  const base = { nextUnindexed: new BN(75), unresolvedCount: new BN(75) }
-  let cursor = 63
-  let retired = 0
-  const installation = Keypair.generate().publicKey
-  let stale = false
-  let missing = false
-  let stalled = false
+const address = () => Keypair.generate().publicKey
+const vault = address(), request = address(), recipient = address(), requester = address()
+const zero = new BN(0), cycle = new BN(7), transition = new BN(5)
+const snapshot = { currentCycle: cycle, nextProposalId: new BN(2), vault }
+const proposalKey = (id: number) => derive('proposal', u64(id))
+const receipt = (id: number) => derive('receipt', u64(5), u64(id))
+
+function boundary(phase: string) {
+  const proposals = [0, 1].map(id => ({
+    id: new BN(id), state: { executable: {} }, action: { approveWithdrawal: { request } },
+    executableCycle: cycle, executableAfter: zero,
+    terms: { group: { budget: {} }, policy: {}, runtime: {
+      transition, expiry: new BN(200), firstEligible: cycle, disposition: { pending: {} } as Record<string, object>,
+    } },
+  }))
+  const current = { ...snapshot, headMember: null, isLocked: false }
+  const control = {
+    schema: 1, pool, phase: { [phase]: {} }, endingCycle: cycle, owner: { rollover: {} } as Record<string, object>, transition,
+    batch: new BN(9), liabilityTail: new BN(10),
+  }
+  const progress = {
+    pool, phase: control.phase, endingCycle: cycle, upperBound: snapshot.nextProposalId, active: true,
+    nextUnindexed: snapshot.nextProposalId, unresolvedCount: new BN(2), planNext: null, nextFailure: zero,
+    scanCursor: zero, retainedCount: zero, scanBound: new BN(2), workCursor: zero, pendingOperations: zero,
+    locked: false, cutoff: new BN(100), reservedRebate: new BN(1), stagedPool: Buffer.alloc(0),
+  }
+  const clock = Buffer.alloc(40)
+  clock.writeBigInt64LE(100n, 32)
+  const images = { pool: current, control, rolloverProgress: progress }
+  const account = {
+    proposal: { fetch: async (key: PublicKey) => proposals.find(p => key.equals(proposalKey(p.id.toNumber()))) },
+    rolloverInventory: { fetch: async () => ({ ids: [zero, new BN(1)] }) },
+    withdrawalRequest: { fetch: async () => ({ requester, recipient }) },
+    budget: { fetch: async () => ({ end: new BN(11), decision: { accepted: {} } as Record<string, object> }) },
+  }
+  const connection = {
+    getMultipleAccountsInfo: async () => [0, 1, 2, 3].map(i => ({ owner: programId, data: i === 3 ? clock : Buffer.alloc(0) })),
+    getAccountInfo: async (_key: PublicKey): Promise<{ owner: PublicKey, data: Buffer } | null> => null,
+  }
+  const submissions: any[] = []
+  const handler = { send: async (_tx: any): Promise<void> => { throw new Error('No handler') } }
+  function method(name: string, expected: any) {
+    const tx: any = { name, expected }
+    return {
+      accounts(keys: any) { tx.keys = keys; return this },
+      signers(keys: Keypair[]) { tx.signer = keys[0]; return this },
+      remainingAccounts(metas: AccountMeta[]) { tx.metas = metas; return this },
+      preInstructions() { return this },
+      async rpc() {
+        submissions.push(tx)
+        assert(tx.keys.control.equals(derive('control')))
+        assert(tx.expected.batch.eq(control.batch))
+        assert(tx.expected.cycle.eq(cycle))
+        assert.deepEqual(tx.expected.phase, control.phase)
+        await handler.send(tx)
+        return name
+      },
+    }
+  }
   const program = {
-    programId,
-    account: {
-      rolloverProgress: {
-        fetchNullable: async () => base,
-        fetch: async () => ({
-          ...base, active: true, withdrawalsFunded: null, endingCycle: new BN(stale ? 6 : 7), scanCursor: new BN(cursor),
-          scanBound: new BN(75), retainedCount: new BN(cursor - retired),
-        }),
-      },
-      rolloverInventory: { fetch: async () => ({
-        ids: Array.from({ length: 64 }, (_, i) => new BN(cursor < 64 ? i : i + 64)),
-      }) },
-      proposal: { fetchMultiple: async (keys: PublicKey[]) => keys.map((key, index) => {
-        assert(key.equals(derive('proposal', u64(cursor + index))))
-        if (cursor === 64 && index === 0) return { state: { queued: {} }, action: { invokeAutomation: { installation } } }
-        return missing ? null : { state: { executable: {} }, action: { approveWithdrawal: { request } } }
-      }) },
-    },
+    programId, account, provider: { connection },
+    coder: { accounts: { decode: (name: string, _data: Buffer): object => ({ ...images[name as keyof typeof images] }) } },
     methods: {
-      indexRolloverProposals() { throw new Error('Unexpected discovery') },
-      failRolloverWithdrawals() { throw new Error('Unexpected shortfall') },
-      scanRolloverWithdrawals(page: BN, offset: BN, cycle: BN) {
-        assert.equal(page.toNumber(), Math.floor(cursor / 64))
-        assert.equal(offset.toNumber(), cursor)
-        assert(cycle.eqn(7))
-        return { accounts: () => ({ remainingAccounts: (accounts: AccountMeta[]) => {
-          assert(accounts.every(account => account.isWritable && !account.isSigner))
-          const earlier = cursor >= 64 && cursor - retired < 64
-          if (earlier) assert(accounts[0].pubkey.equals(derive('rollover-inventory', u64(0))))
-          const metas = accounts.slice(earlier ? 1 : 0)
-          assert(metas.length <= 20)
-          assert(metas[1].pubkey.equals(cursor === 64 ? installation : request))
-          return { signers: () => ({ rpc: async () => {
-            const signature = String(cursor)
-            if (!stalled) cursor += metas.length / 2
-            return signature
-          } }) }
-        } }) }
-      },
+      rollCycle: (expected: any) => method('roll', expected),
+      attemptAutomation: (expected: any) => method('attempt', expected),
+      scanRolloverWithdrawals: (_page: BN, _cursor: BN, expected: any) => method('scan', expected),
+      recordWithdrawalFailure: (expected: any) => method('outcome', expected),
     },
   }
-  const run = () => prepareRollover(program, pool, snapshot, cranker)
-  stale = true
-  await assert.rejects(run(), /Inconsistent withdrawal scan/)
-  stale = false
-  missing = true
-  await assert.rejects(run(), /Missing indexed rollover proposal/)
-  missing = false
-  stalled = true
-  await assert.rejects(run(), /Withdrawal scan did not advance/)
-  stalled = false
-  assert.deepEqual(await run(), ['63', '64', '74'])
-  assert.deepEqual(await run(), [])
-  cursor = 64
-  retired = -1
-  await assert.rejects(run(), /Inconsistent withdrawal scan/)
-  retired = 2
-  assert.deepEqual(await run(), ['64', '66'])
+  const advance = (phase: string) => {
+    progress.phase = control.phase = { [phase]: {} }
+    control.batch = control.batch.addn(1)
+    if (phase === 'completed') {
+      progress.active = false
+      current.currentCycle = cycle.addn(1)
+      control.owner = { open: {} }
+    }
+  }
+  const run = (signer = cranker, options = {}) => runRollover(program as any, pool, snapshot, signer, options)
+  return { run, program, account, current, control, progress, clock, proposals, submissions, advance, handler }
+}
+
+test('uncertain outcome resumes from committed cursor and another wallet publishes exactly once', async () => {
+  const b = boundary('outcomes')
+  b.handler.send = async tx => {
+    assert.equal(tx.name, 'outcome')
+    assert(tx.keys.approval.equals(proposalKey(0)))
+    assert(tx.keys.request.equals(request))
+    assert.equal(tx.keys.successor, undefined)
+    b.advance('completion')
+    throw new Error('Confirmation lost')
+  }
+  const first = await b.run(cranker, { maxBatches: 1 })
+  assert.equal(first.reconciled, 1)
+  assert.equal(first.published, false)
+  const last = Keypair.generate()
+  b.handler.send = async tx => {
+    assert(tx.signer === last)
+    assert.deepEqual(tx.metas, [{ pubkey: derive('rebate', u64(5)), isWritable: true, isSigner: false }])
+    b.advance('completed')
+  }
+  assert.equal((await b.run(last)).published, true)
+  assert.equal((await b.run()).published, true)
+  assert.equal(b.submissions.length, 2)
 })
 
-test('a collective shortfall restarts at zero, supplies only executable requests and rejects a stalled failure pass', async () => {
-  const request = Keypair.generate().publicKey
-  const snapshot = { currentCycle: new BN(7), nextProposalId: new BN(2), vault: Keypair.generate().publicKey }
-  const base = { nextUnindexed: new BN(2), unresolvedCount: new BN(2) }
-  let failed = false
-  let stalled = true
-  let cursor = 0
-  function batch(shortfall: boolean, offset: BN) {
-    assert.equal(shortfall, failed)
-    assert(offset.isZero())
-    return { accounts: () => ({ remainingAccounts: (accounts: AccountMeta[]) => {
-      assert.deepEqual(accounts.map(a => a.pubkey), [
-        derive('proposal', u64(0)), request, derive('proposal', u64(1)), ...(failed ? [] : [derive('cycle-electorate', u64(6)), request]),
-      ])
-      return { signers: () => ({ rpc: async () => {
-        if (!failed) {
-          failed = true
-          return 'scan'
-        }
-        if (!stalled) cursor = 2
-        return 'failure'
-      } }) }
-    } }) }
+test('an unrelated payment changing only the batch cannot reconcile an unconfirmed outcome', async () => {
+  const b = boundary('outcomes')
+  b.handler.send = async () => {
+    b.control.batch = b.control.batch.addn(1)
+    throw new Error('Confirmation lost')
   }
-  const program = {
-    programId,
-    account: {
-      rolloverProgress: {
-        fetchNullable: async () => base,
-        fetch: async () => ({
-          ...base, active: true, endingCycle: snapshot.currentCycle, scanBound: new BN(2),
-          scanCursor: new BN(cursor), retainedCount: new BN(0), withdrawalsFunded: failed ? false : null,
-        }),
-      },
-      rolloverInventory: { fetch: async () => ({ ids: [new BN(0), new BN(1)] }) },
-      proposal: { fetchMultiple: async () => [{ executable: {} }, { queued: {} }].map(state =>
-        ({ state, deadlineCycle: new BN(6), action: { approveWithdrawal: { request } } })) },
-    },
-    methods: {
-      indexRolloverProposals() { throw new Error('Unexpected discovery') },
-      scanRolloverWithdrawals: (_page: BN, offset: BN) => batch(false, offset),
-      failRolloverWithdrawals: (_page: BN, offset: BN) => batch(true, offset),
-    },
-  }
-  const run = () => prepareRollover(program, pool, snapshot, cranker)
-  await assert.rejects(run(), /Withdrawal scan did not advance/)
-  stalled = false
-  assert.deepEqual(await run(), ['failure'])
-  assert.deepEqual(await run(), [])
+  await assert.rejects(b.run(), { message: 'Confirmation lost' })
+  b.handler.send = async () => {}
+  await assert.rejects(b.run(), /Confirmed rollover batch did not advance at 7\/5\/outcomes/)
+  b.progress.nextFailure = new BN(2)
+  await assert.rejects(b.run(), { message: 'Invalid withdrawal failure cursor' })
+  b.current.currentCycle = new BN(6)
+  await assert.rejects(b.run(), { message: 'Inconsistent rollover checkpoint' })
 })
 
-test('payment planning resumes at the confirmed approval and rejects missing or repeated work', async () => {
-  const snapshot = { currentCycle: new BN(7), nextProposalId: new BN(4), vault: Keypair.generate().publicKey }
-  const request = Keypair.generate().publicKey
-  const requester = Keypair.generate().publicKey
-  const recipient = Keypair.generate().publicKey
-  const base = { nextUnindexed: new BN(4), unresolvedCount: new BN(2) }
-  let head: BN | null = new BN(3)
-  let stalled = true
-  let missing = true
-  const program = {
-    programId,
-    account: {
-      rolloverProgress: {
-        fetchNullable: async () => base,
-        fetch: async () => ({
-          ...base, active: true, endingCycle: snapshot.currentCycle, scanCursor: new BN(4),
-          scanBound: new BN(4), retainedCount: new BN(2), withdrawalsFunded: true,
-          phase: head ? { payments: {} } : {}, nextPayment: head,
-        }),
-      },
-      rolloverInventory: { fetch: async () => { throw new Error('Unexpected inventory read') } },
-      proposal: { fetchMultiple: async () => [
-        missing ? null : { state: { executable: {} }, action: { approveWithdrawal: { request } } },
-      ] },
-      withdrawalRequest: { fetch: async () => ({ requester, recipient, installation: null }) },
-    },
-    methods: {
-      indexRolloverProposals() { throw new Error('Unexpected indexing') },
-      scanRolloverWithdrawals() { throw new Error('Unexpected scan') },
-      failRolloverWithdrawals() { throw new Error('Unexpected shortfall') },
-      rollCycle: () => ({ accounts: (keys: Record<string, PublicKey>) => ({
-        remainingAccounts: (accounts: AccountMeta[]) => {
-          assert(keys.cycleElectorate.equals(derive('cycle-electorate', u64(7))))
-          assert.deepEqual(accounts.slice(0, 4).map(a => a.pubkey), [
-            derive('proposal', u64(head!.toNumber())), request, requester, recipient,
-          ])
-          assert(accounts.slice(0, 4).every(a => a.isWritable && !a.isSigner))
-          return { signers: () => ({ rpc: async () => {
-            const signature = head!.toString()
-            if (!stalled) head = head!.isZero() ? null : new BN(0)
-            return signature
-          } }) }
-        },
-      }) }),
-    },
+test('staging uses the complete ordered budget, its append cursor and distinct result suffixes', async () => {
+  for (const phase of ['budget', 'budgetResults']) {
+    for (const accepted of [false, true]) {
+      const b = boundary(phase)
+      b.progress.workCursor = new BN(1)
+      b.account.budget.fetch = async () => ({ end: new BN(11), decision: { [accepted ? 'accepted' : 'shortfall']: {} } })
+      b.handler.send = async tx => {
+        const suffix = phase === 'budget' ? [request, derive('liability', u64(11)), recipient, requester]
+          : accepted ? [] : [request]
+        assert.deepEqual(tx.metas.map((m: AccountMeta) => m.pubkey), [
+          derive('rollover-inventory', u64(0)), proposalKey(1), derive('budget', u64(5)), receipt(1), ...suffix,
+        ])
+        b.advance('members')
+      }
+      assert.deepEqual((await b.run(cranker, { maxBatches: 1 })).txs, ['roll'])
+    }
   }
-  const run = () => prepareRollover(program, pool, snapshot, cranker)
-  await assert.rejects(run(), /Missing executable withdrawal approval/)
-  missing = false
-  await assert.rejects(run(), /Invalid rollover payment cursor/)
-  stalled = false
-  assert.deepEqual(await run(), ['3', '0'])
-  assert.deepEqual(await run(), [])
 })
 
-test('outcomes resume after a lost confirmation without allocating a duplicate vote', async () => {
-  const request = Keypair.generate().publicKey
-  let head: BN | null = new BN(3)
-  let closing = false
-  let missing = false
-  let stalled = false
-  const submitted: Array<Record<string, PublicKey | null>> = []
-  const program = {
-    programId,
-    account: {
-      rolloverProgress: { fetch: async () => ({
-        phase: head ? { outcomes: {} } : {}, active: !!head, endingCycle: new BN(7),
-        nextFailure: head, upperBound: new BN(4),
-      }) },
-      proposal: { fetch: async () => ({ action: missing ? {} : { approveWithdrawal: { request } } }) },
-      pool: { fetch: async () => ({
-        currentCycle: new BN(8), nextProposalId: new BN(4 + submitted.length), isClosing: closing,
-      }) },
-    },
-    methods: {
-      recordWithdrawalFailure: () => ({
-        accounts: (keys: Record<string, PublicKey | null>) => ({
-          signers: () => ({
-            rpc: async () => {
-              submitted.push(keys)
-              if (!stalled) head = head?.eqn(3) ? new BN(0) : null
-              if (submitted.length === 1) throw new Error('Confirmation lost')
-              return 'confirmed'
-            },
-          }),
-        }),
-      }),
-    },
+test('scan compacts across pages and allocates receipt plus ticket for an immediately passing vote', async () => {
+  const b = boundary('proposals')
+  b.current.nextProposalId = b.progress.upperBound = b.progress.nextUnindexed = b.progress.scanBound = new BN(65)
+  b.progress.scanCursor = new BN(64)
+  Object.assign(b.progress, { governanceVoters: 2, executionDelay: zero, timelockSeconds: zero })
+  const installation = address()
+  Object.assign(b.proposals[0], {
+    action: { invokeAutomation: { installation } }, state: { queued: {} }, votingCycle: cycle, deadlineCycle: cycle,
+    yesVotes: 2, noVotes: 0, voteThreshold: 5001, terms: { group: { independent: {} }, runtime: { firstEligible: null }, policy: {} },
+  })
+  Object.assign(b.account, { automationInstallation: { fetch: async () => ({ governance: { timelockSeconds: zero } }) } })
+  b.handler.send = async tx => {
+    assert.equal(tx.name, 'scan')
+    assert.deepEqual(tx.metas.map((m: AccountMeta) => m.pubkey), [
+      derive('rollover-inventory', u64(0)), proposalKey(0), installation, receipt(0), installation,
+    ])
+    assert(tx.metas.every((m: AccountMeta) => m.isWritable && !m.isSigner))
+    b.advance('actions')
   }
-  const run = () => finishWithdrawalOutcomes(program, pool, cranker)
-  await assert.rejects(run, { message: 'Confirmation lost' })
-  assert.deepEqual(await run(), ['confirmed'])
-  assert.deepEqual(await run(), [])
-  assert.equal(submitted.length, 2)
-  for (const [index, keys] of submitted.entries()) {
-    assert(keys.approval?.equals(derive('proposal', u64(index ? 0 : 3))))
-    assert(keys.successor?.equals(derive('proposal', u64(4 + index))))
-    assert(keys.request?.equals(request))
+  await runRollover(b.program as any, pool, b.current, cranker, { maxBatches: 1 })
+  assert.equal(b.submissions.length, 1)
+})
+
+test('persistent provider failure leaves the cursor pending and still resolves an unrelated installation', async () => {
+  const b = boundary('effects')
+  const instances = [address(), address()]
+  const installations = instances.map(k => derive('automation_installation', k.toBuffer()))
+  b.proposals.forEach((p, i) => Object.assign(p, { action: { uninstallAutomation: { installation: installations[i] } } }))
+  Object.assign(b.account, { automationInstallation: { fetch: async (key: PublicKey) => ({
+    pool, instance: instances[installations.findIndex(k => k.equals(key))],
+  }) } })
+  b.handler.send = async tx => {
+    assert.equal(tx.name, 'attempt')
+    assert.equal(tx.signer, undefined)
+    if (tx.keys.installation.equals(installations[0])) throw new Error('Provider offline')
+    b.proposals[1].terms.runtime.disposition = { executed: {} }
+    throw new Error('Confirmation lost')
   }
-  head = new BN(4)
-  await assert.rejects(run, { message: 'Invalid withdrawal failure cursor' })
-  head = new BN(1)
-  missing = true
-  await assert.rejects(run, { message: 'Missing failed withdrawal request' })
-  assert.equal(submitted.length, 2)
-  missing = false
-  closing = stalled = true
-  await assert.rejects(run, { message: 'Invalid withdrawal failure cursor' })
-  assert.equal(submitted[2].successor, null)
+  const first = await b.run()
+  assert.equal(first.waiting, true)
+  assert.equal(first.reconciled, 1)
+  assert.deepEqual(first.errors, ['Proposal 0: Error: Provider offline'])
+  assert.equal(b.submissions.length, 2)
+  b.clock.writeBigInt64LE(200n, 32)
+  b.handler.send = async tx => {
+    assert(tx.keys.installation.equals(installations[0]))
+    assert.deepEqual(tx.metas, [])
+    b.proposals[0].terms.runtime.disposition = { failed: {} }
+  }
+  assert.deepEqual((await b.run(Keypair.generate(), { maxBatches: 1 })).txs, ['attempt'])
+  assert.equal(b.submissions.length, 3)
+})
+
+test('single-batch planning and staged member writes distinguish consecutive Members checkpoints', async () => {
+  const b = boundary('members')
+  const first = address(), second = address()
+  const staged = { headMember: first, rolloverCursor: null, rolloverPrevMember: null }
+  b.progress.stagedPool = Buffer.from([1])
+  const decode = b.program.coder.accounts.decode
+  b.program.coder.accounts.decode = (name, data) => {
+    if (name === 'pool' && data.length) return staged
+    if (name === 'member') {
+      assert.equal(data[151], 1, 'read the staged image at N+1')
+      return { pool, nextMember: data[152] ? second : null }
+    }
+    return decode(name, data)
+  }
+  b.program.provider.connection.getAccountInfo = async key => {
+    const data = Buffer.alloc(662)
+    const tag = Buffer.from([54, 19, 162, 21, 29, 166, 17, 198])
+    tag.copy(data)
+    data.writeBigUInt64LE(8n, 317)
+    tag.copy(data, 325)
+    data[325 + 151] = 1
+    data[325 + 152] = Number(key.equals(first))
+    return { owner: programId, data }
+  }
+  b.handler.send = async tx => {
+    const step = b.submissions.length
+    assert.deepEqual(tx.metas.map((m: AccountMeta) => m.pubkey), step === 2 ? [first] : [first, second])
+    if (step === 1) {
+      assert(tx.metas.every((m: AccountMeta) => !m.isWritable))
+      Object.assign(b.progress, { plannedOperations: new BN(3) })
+    } else if (step === 2) {
+      Object.assign(staged, { rolloverCursor: second, rolloverPrevMember: first })
+      b.progress.pendingOperations = new BN(1)
+    } else if (step === 3) {
+      assert(tx.metas.every((m: AccountMeta) => m.isWritable))
+      b.advance('completion')
+      return
+    }
+    b.advance('members')
+  }
+  const plan = await b.run(cranker, { maxBatches: 1 })
+  assert.deepEqual(plan.txs, ['roll'])
+  // Start the next call at the first write and stop after processing one link.
+  assert.deepEqual((await b.run(cranker, { chunkSize: 1, allChunks: false })).txs, ['roll'])
+  assert.deepEqual((await b.run(Keypair.generate(), { chunkSize: 1, maxBatches: 1 })).txs, ['roll'])
+})
+
+test('closure tally resumes from the next staged link after an uncertain confirmation', async () => {
+  const b = boundary('closure')
+  const first = address(), second = address()
+  Object.assign(b.progress, { planNext: first })
+  const decode = b.program.coder.accounts.decode
+  b.program.coder.accounts.decode = (name, data) => name === 'member'
+    ? { pool, nextMember: data[151] ? second : null } : decode(name, data)
+  b.program.provider.connection.getAccountInfo = async key => {
+    const data = Buffer.alloc(662)
+    data.set([54, 19, 162, 21, 29, 166, 17, 198])
+    data[151] = Number(key.equals(first))
+    return { owner: programId, data }
+  }
+  b.handler.send = async tx => {
+    assert.equal(tx.metas.length, 1)
+    assert.equal(tx.metas[0].isWritable, false)
+    if (b.submissions.length === 1) {
+      assert(tx.metas[0].pubkey.equals(first))
+      Object.assign(b.progress, { planNext: second, pendingOperations: new BN(1) })
+      b.advance('closure')
+      throw new Error('Confirmation lost')
+    }
+    assert(tx.metas[0].pubkey.equals(second))
+    b.advance('completion')
+  }
+  const result = await b.run(cranker, { chunkSize: 1, maxBatches: 2 })
+  assert.equal(result.reconciled, 1)
+  assert.deepEqual(result.txs, ['roll'])
 })

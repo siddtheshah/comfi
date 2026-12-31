@@ -1,119 +1,106 @@
-import BN from 'bn.js'
-import { ComputeBudgetProgram, PublicKey, type AccountMeta, type Keypair, type TransactionInstruction } from '@solana/web3.js'
-import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID } from '@solana/spl-token'
-import { rolloverGovernanceAccounts, type GovernanceProposal } from './rollover-governance.ts'
-import { rolloverAutomationAccounts, type RolloverAutomationProgram, type RolloverAutomationAction } from './rollover-automation.ts'
+import { PublicKey, type AccountMeta } from '@solana/web3.js'
+import { selectMemberImage } from '../../extensions/comfi-mcp/src/rollover.ts'
+import { rolloverGovernanceAccounts } from './rollover-governance.ts'
+import { automation, inventoryItem, meta, type Pool, type Proposal, type State } from './rollover-state.ts'
 
-type SettlementState = {
-  active: boolean, endingCycle: BN, phase: Record<string, object>, plannedOperations: BN | null,
-  planNext: PublicKey | null, workCursor: BN, unresolvedCount: BN, locked: boolean, cutoff: BN,
-  rebateRate: BN, rebateCap: BN, reservedRebate: BN,
-}
-type Proposal = GovernanceProposal & {
-  state: { executable?: object }, executableCycle: BN, executableAfter: BN,
-  action: RolloverAutomationAction & { closePool?: object, approveWithdrawal?: { request: PublicKey } }
-}
-type Read<T> = { fetch(key: PublicKey, commitment: 'confirmed'): Promise<T> }
-type SettlementProgram = RolloverAutomationProgram & {
-  account: {
-    pool: Read<{ currentCycle: BN, headMember: PublicKey | null, vault: PublicKey, usdcMint?: PublicKey }>
-    rolloverProgress: Read<SettlementState>
-    rolloverInventory: Read<{ ids: BN[] }>
-    member: Read<{ nextMember: PublicKey | null }>
-    proposal: Read<Proposal>
-  }
-  provider: { connection: { getAccountInfo(key: PublicKey, commitment: 'confirmed'): Promise<{ data: Buffer, owner: PublicKey } | null> } }
-  methods: {
-    rollCycle(): {
-      accounts(keys: Record<string, PublicKey>): {
-        remainingAccounts(accounts: AccountMeta[]): {
-          preInstructions(ix: TransactionInstruction[]): {
-            signers(keys: Keypair[]): { rpc(options: { commitment: 'confirmed' }): Promise<string> }
-          }
-        }
-      }
+async function budgetAccounts(s: State, p: Proposal) {
+  const { program, pool, expected, derive } = s
+  const budget = derive('budget', expected.transition)
+  const accounts = [meta(budget, true)]
+  if (!p.terms.group.budget || !p.terms.runtime.transition.eq(expected.transition)) return accounts
+  accounts.push(meta(derive('receipt', expected.transition, p.id), true))
+  const request = p.action.approveWithdrawal?.request
+  if (expected.phase.budgetResults) {
+    const { decision } = await program.account.budget.fetch(budget, 'confirmed')
+    if (decision.accepted && p.action.setSpenderLimit) {
+      accounts.push(...await rolloverGovernanceAccounts(program, pool, p, expected.cycle, true))
+    } else if (!decision.accepted && request) {
+      accounts.push(meta(request, true))
     }
-  }
-}
-const meta = (pubkey: PublicKey, isWritable = false) => ({ pubkey, isWritable, isSigner: false })
-
-async function actionAccounts(program: SettlementProgram, pool: PublicKey, state: SettlementState, terminal: boolean) {
-  const cursor = state.workCursor
-  if (cursor.isNeg() || cursor.gte(state.unresolvedCount)) throw new Error('Invalid action cursor')
-  const derive = (seed: string, id: BN) => PublicKey.findProgramAddressSync(
-    [Buffer.from(seed), pool.toBuffer(), id.toArrayLike(Buffer, 'le', 8)], program.programId,
-  )[0]
-  const inventory = derive('rollover-inventory', cursor.divn(64))
-  const { ids } = await program.account.rolloverInventory.fetch(inventory, 'confirmed')
-  const id = ids[cursor.modn(64)]
-  if (!id || id.isNeg() || id.bitLength() > 64) throw new Error('Missing rollover action ID')
-  const key = derive('proposal', id)
-  const proposal = await program.account.proposal.fetch(key, 'confirmed')
-  const { action } = proposal
-  const accounts: AccountMeta[] = [meta(inventory), meta(key, true)]
-  if (!proposal.state.executable) return accounts
-  if (terminal) {
-    if (action.approveWithdrawal) accounts.push(meta(action.approveWithdrawal.request, true))
-  } else if (!state.locked && !action.approveWithdrawal && !action.closePool
-      && proposal.executableCycle.lte(state.endingCycle) && proposal.executableAfter.lte(state.cutoff)) {
-    const suffix = action.installAutomation || action.configureAutomation || action.invokeAutomation || action.uninstallAutomation
-      ? await rolloverAutomationAccounts(program, pool, action)
-      : await rolloverGovernanceAccounts(program, pool, proposal, state.endingCycle)
-    accounts.push(...suffix)
+  } else if (request) {
+    const { installation, recipient, requester } = await program.account.withdrawalRequest.fetch(request, 'confirmed')
+    const end = s.progress!.workCursor.isZero() ? s.control.liabilityTail
+      : (await program.account.budget.fetch(budget, 'confirmed')).end
+    accounts.push(meta(request, true), meta(derive('liability', end), true), meta(recipient), meta(installation ?? requester))
+    if (installation) {
+      const { implementationProgram } = await program.account.automationInstallation.fetch(installation, 'confirmed')
+      const loader = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111')
+      accounts.push(meta(implementationProgram), meta(PublicKey.findProgramAddressSync([implementationProgram.toBuffer()], loader)[0]))
+    }
+  } else if (p.action.setSpenderLimit) {
+    accounts.push(...await rolloverGovernanceAccounts(program, pool, p, expected.cycle))
   }
   return accounts
 }
 
-// Plan and tally from the linked list, including any members admitted by the
-// preceding action pass. Never use a cached list from before that pass.
-async function linkedBatch(program: SettlementProgram, head: PublicKey | null) {
-  const accounts: AccountMeta[] = []
-  let next = head
-  while (next && accounts.length < 16) {
-    if (accounts.some(a => a.pubkey.equals(next!))) throw new Error('Cyclic rollover member list')
-    accounts.push(meta(next))
-    next = (await program.account.member.fetch(next, 'confirmed')).nextMember
+export async function actionAccounts(s: State) {
+  const { program, pool, expected, derive } = s
+  const { workCursor, unresolvedCount, locked, cutoff } = s.progress!
+  if (workCursor.isNeg() || workCursor.gte(unresolvedCount)) throw new Error('Invalid action cursor')
+  const { inventory, key, proposal: p } = await inventoryItem(s, workCursor)
+  const { phase, transition, cycle } = expected
+  const accounts = [meta(inventory), meta(key, true)]
+  if (phase.budget || phase.budgetResults) {
+    accounts.push(...await budgetAccounts(s, p))
+  } else if (phase.effects) {
+    if (automation(p.action) && p.terms.runtime.transition.eq(transition)) {
+      accounts.push(meta(derive('receipt', transition, p.id)))
+    }
+  } else if (phase.terminal) {
+    if (p.state.executable && p.action.approveWithdrawal) accounts.push(meta(p.action.approveWithdrawal.request, true))
+  } else if (!locked && p.state.executable && p.terms.group.independent && !automation(p.action)
+      && p.executableCycle.lte(cycle) && p.executableAfter.lte(cutoff)) {
+    accounts.push(meta(derive('receipt', transition, p.id), true))
+    if (s.now.lt(p.terms.runtime.expiry)) accounts.push(...await rolloverGovernanceAccounts(program, pool, p, cycle))
+  }
+  return { accounts, proposal: p }
+}
+
+export async function outcomeBatch(s: State, cranker: PublicKey) {
+  const id = s.progress!.nextFailure
+  if (!id || id.isNeg() || id.gte(s.current.nextProposalId)) throw new Error('Invalid withdrawal failure cursor')
+  const approval = s.derive('proposal', id)
+  const item = await s.program.account.proposal.fetch(approval, 'confirmed')
+  const request = item.action.approveWithdrawal?.request
+  if (!request) throw new Error('Missing failed withdrawal request')
+  const outcome = PublicKey.findProgramAddressSync([Buffer.from('withdrawal-outcome'), approval.toBuffer()], s.program.programId)[0]
+  return s.program.methods.recordWithdrawalFailure(s.expected)
+    .accounts({ ...s.keys, cranker, approval, request, outcome })
+}
+
+// The committed pool still reports N. Both planning and member processing must
+// follow the staged head, links and retained predecessor, including admissions.
+export async function memberAccounts(s: State, chunkSize: number) {
+  const { program, progress: p, expected } = s
+  const coder = program.coder.accounts
+  const root = p?.stagedPool.length ? coder.decode<Pool>('pool', Buffer.from(p.stagedPool)) : s.current
+  const writing = expected.phase.members && p?.plannedOperations != null
+  const previous = writing ? root.rolloverPrevMember : null
+  let next = expected.phase.planning || expected.phase.closure ? p!.planNext
+    : (writing && root.rolloverCursor) || root.headMember
+  const accounts: AccountMeta[] = previous ? [meta(previous, true)] : []
+  const version = BigInt(expected.cycle.addn(1).toString())
+  for (let i = 0; i < chunkSize && next; i++) {
+    const key: PublicKey = next
+    if (accounts.some(a => a.pubkey.equals(key))) throw new Error('Cyclic rollover member list')
+    const info = await program.provider.connection.getAccountInfo(key, 'confirmed')
+    if (!info?.owner.equals(program.programId)) throw new Error('Invalid rollover member owner')
+    const image = selectMemberImage(info.data, version)
+    const member = coder.decode<{ pool: PublicKey, nextMember: PublicKey | null }>('member', Buffer.from(image))
+    if (!member.pool.equals(s.pool)) throw new Error('Wrong rollover member pool')
+    accounts.push(meta(key, Boolean(writing)))
+    next = member.nextMember
   }
   return accounts
 }
 
-// A batch never signs for a requester. Only the completing wallet can receive
-// the rebate. ATA creation and payment succeed or roll back together.
-export async function settlementBatch(
-  program: SettlementProgram, pool: PublicKey, progress: PublicKey, cranker: Keypair,
-  state: SettlementState | null, expectedCycle: BN, startPlan = false,
-) {
-  const current = await program.account.pool.fetch(pool, 'confirmed')
-  if (!current.currentCycle.eq(expectedCycle)) throw new Error('Stale rollover cycle')
-  const phase = state?.phase ?? {}
-  const before: TransactionInstruction[] = [ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 })]
-  let accounts: AccountMeta[]
-  if (startPlan) {
-    accounts = await linkedBatch(program, current.headMember)
-  } else if (!state?.active) {
-    throw new Error('Inactive rollover')
-  } else if (phase.actions || phase.terminal) {
-    accounts = await actionAccounts(program, pool, state, Boolean(phase.terminal))
-  } else if (phase.planning || phase.closure) {
-    accounts = await linkedBatch(program, state.planNext)
-  } else if (phase.completion && state.reservedRebate.gtn(0)) {
-    const vault = await program.provider.connection.getAccountInfo(current.vault, 'confirmed')
-    if (!vault?.owner.equals(TOKEN_PROGRAM_ID) || vault.data.length < 165) throw new Error('Invalid rollover vault')
-    const mint = new PublicKey(vault.data.subarray(0, 32))
-    const ata = getAssociatedTokenAddressSync(mint, cranker.publicKey)
-    before.push(createAssociatedTokenAccountIdempotentInstruction(cranker.publicKey, ata, cranker.publicKey, mint))
-    accounts = [meta(ata, true), meta(TOKEN_PROGRAM_ID)]
-  } else {
-    throw new Error('Invalid rollover settlement phase')
-  }
-  const cycleElectorate = PublicKey.findProgramAddressSync(
-    [Buffer.from('cycle-electorate'), pool.toBuffer(), expectedCycle.toArrayLike(Buffer, 'le', 8)], program.programId,
-  )[0]
-  const keys = { pool, vault: current.vault, progress, cycleElectorate, cranker: cranker.publicKey }
-  const unique = new Set([...Object.values(keys), ...accounts.map(a => a.pubkey)].map(k => k.toBase58()))
-  if (unique.size > 27) throw new Error('Rollover action exceeds the transaction account budget')
-  return program.methods.rollCycle().accounts(keys).remainingAccounts(accounts)
-    .preInstructions(before).signers([cranker]).rpc({ commitment: 'confirmed' })
+export function rollBatch(s: State, cranker: PublicKey, accounts: AccountMeta[], testing: boolean) {
+  const { program, expected } = s
+  const method = testing ? program.methods.testRollCycle(expected) : program.methods.rollCycle(expected)
+  const cycleElectorate = s.derive('cycle-electorate', expected.cycle)
+  return method.accounts({ ...s.keys, cranker, vault: s.current.vault, cycleElectorate }).remainingAccounts(accounts)
 }
 
-export type { SettlementProgram, SettlementState }
+export function publicationAccounts(s: State) {
+  return s.progress!.reservedRebate.gtn(0) ? [meta(s.derive('rebate', s.expected.transition), true)] : []
+}

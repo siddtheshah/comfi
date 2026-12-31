@@ -73,6 +73,9 @@ test('next rollover forecast deduplicates, honors funding priority, and stops du
   const approval = { ...decodeProposal(proposalAddress, proposalBytes(1, 2)), executableCycle: 9n }
   const snapshot = { pool, proposals: [approval, { ...approval, id: 1n }], members: [decodeVotingMember(memberAddress, memberBytes(), 9n)],
     withdrawals: [request], receipts: [], now: 1790000000n }
+  assert.equal(forecastRollover(snapshot)?.operations, 2n)
+  assert.equal(forecastRollover(snapshot)?.shortfall, true)
+  pool.vaultBalanceAtomic += pool.metrics.withdrawalReserve
   assert.equal(forecastRollover(snapshot)?.operations, 3n)
   assert.equal(forecastRollover(snapshot)?.rebate, 0n)
   pool.vaultBalanceAtomic += 750000n

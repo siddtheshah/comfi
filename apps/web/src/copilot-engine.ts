@@ -147,9 +147,9 @@ export function isRoutineProposal(actionType: string): boolean {
   return routineActions.includes(actionType)
 }
 
-function canRecommendExecution(proposal: { actionType: string; state: string; isExecutable: boolean }) {
-  return proposal.isExecutable && (proposal.state === 'Executable' || proposal.state === 'Open')
-    && !['ApproveWithdrawal', 'approve_withdrawal'].includes(proposal.actionType)
+function canRecommendExecution(proposal: { actionType: string; state: string; group?: string; isExecutable: boolean }) {
+  return proposal.isExecutable && proposal.state === 'Executable' && proposal.group !== 'Budget'
+    && !['ApproveWithdrawal', 'approve_withdrawal', 'SetSpenderLimit', 'set_spender_limit'].includes(proposal.actionType)
 }
 
 export function isHighImpactProposal(actionType: string): boolean {
@@ -180,7 +180,7 @@ export function evaluatePoolGovernance(
   const decisions: DecisionAuditEntry[] = []
 
   // 1. Quorum Health & Lock Status Evaluation
-  if (pool.isLocked) {
+  if (!pool.isClosing && pool.isLocked) {
     decisions.push({
       id: `audit-quorum-locked-${pool.id}-${nowSeconds}`,
       timestamp: nowSeconds * 1000,
@@ -197,7 +197,7 @@ export function evaluatePoolGovernance(
   }
 
   // 2. Cycle Expiration and Roll Evaluation
-  if (pool.cycleStartedAt != null && pool.cycleDurationSeconds != null && pool.cycleDurationSeconds > 0) {
+  if (!pool.isClosing && pool.cycleStartedAt != null && pool.cycleDurationSeconds != null && pool.cycleDurationSeconds > 0) {
     const deadline = pool.cycleStartedAt + pool.cycleDurationSeconds
     const isOverdue = nowSeconds >= deadline
     const overdueSeconds = isOverdue ? nowSeconds - deadline : 0
@@ -280,7 +280,7 @@ export function evaluatePoolGovernance(
   }
 
   // 3. Proposal Lifecycle & Execution Evaluation
-  if (pool.proposals && pool.proposals.length > 0) {
+  if (!pool.isClosing && !pool.isLocked && pool.proposals && pool.proposals.length > 0) {
     for (const prop of pool.proposals) {
       if (canRecommendExecution(prop)) {
         const isHighImpact = isHighImpactProposal(prop.actionType)
@@ -501,11 +501,15 @@ export function processCopilotQuery(
     }
   }
 
+  if (pool?.isClosing && /vote|execute|proposal|crank|roll|cycle|payment|withdraw|pending/.test(query)) {
+    return { id: `msg-${now}`, sender: 'assistant', timestamp: now,
+      text: 'Closure supersedes unresolved approvals. Only accepted unpaid liabilities can still settle. Review Treasury and the closure notice.' }
+  }
   const approvals = pool?.proposals?.filter(p => ['ApproveWithdrawal', 'approve_withdrawal'].includes(p.actionType) && p.state === 'Executable')
   if (approvals?.length && /withdraw|payment|crank|execute|proposal|pending/.test(query) && !pool?.proposals?.some(canRecommendExecution)) {
     return {
       id: `msg-${now}`, sender: 'assistant', timestamp: now,
-      text: `${approvals.length} approved withdrawal(s) await eligible rollover. Check Treasury for confirmed receipts, failures and fresh votes. The requester signs no second payment.`,
+      text: `${approvals.length} withdrawal approval(s) recorded. Check Treasury for eligible rollover, accepted liabilities or payments. The requester signs no second payment.`,
     }
   }
 
@@ -570,7 +574,7 @@ export function processCopilotQuery(
         sender: 'assistant',
         timestamp: now,
         confidenceScore: 95,
-        text: 'All proposals have either been executed or are still gathering quorum votes. No action required.',
+        text: 'No standalone execution is available. Check Governance for collective budget decisions and rollover status.',
       }
     }
 

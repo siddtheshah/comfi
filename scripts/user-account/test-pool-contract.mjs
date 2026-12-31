@@ -1,6 +1,8 @@
-import { prepareRollover } from '../../apps/shared/rollover-inventory.ts'
+import { runRollover } from '../../apps/shared/rollover-inventory.ts'
 // Exercise the ordinary ComFi binary on an isolated localnet, including the
-// ExecuteSpenderLimit account validator whose stack usage is checked at build.
+// collective budget and independent closure ballot paths.
+import { rolloverOperator } from '../../apps/shared/rollover-operator.ts'
+import { publishedMembers } from '../../apps/shared/member-images.ts'
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -99,10 +101,10 @@ if (enrollmentOnly) {
   process.exit(0);
 }
 const proposal = pda(text('proposal'), pool.toBuffer(), number(0));
-await program.methods.createProposal({ setSpenderLimit: { member, cap: new BN(5_000_000) } }).accounts({ proposerWallet: creator.publicKey, pool, proposer: member, proposal }).rpc();
+await program.methods.createProposal({ setSpenderLimit: { member, cap: new BN(5_000_000) } }).accounts({ proposerWallet: creator.publicKey, pool, proposer: member, proposal }).remainingAccounts([{ pubkey: member, isSigner: false, isWritable: false }]).rpc();
 const cycleAddress = cycle => pda(text('cycle'), pool.toBuffer(), member.toBuffer(), number(cycle));
 const execute = cycle => program.methods.executeSpenderLimit().accounts({ executor: creator.publicKey, pool, proposal, spenderMember: member, spenderCycle: cycleAddress(cycle) }).rpc();
-await assert.rejects(() => execute(0), /ProposalNotExecutable/);
+await assert.rejects(() => execute(0), /CollectiveBudgetRequired/);
 assert.equal(await connection.getAccountInfo(cycleAddress(0)), null, 'Rejected execution must not leave an initialized cycle');
 async function roll({ pool, member }) {
   const state = await program.account.pool.fetch(pool);
@@ -112,13 +114,13 @@ async function roll({ pool, member }) {
     const time = await connection.getBlockTime(await connection.getSlot('confirmed'));
     if (time !== null && time >= boundary) {
       const cycleElectorate = pda(text('cycle-electorate'), pool.toBuffer(), number(state.currentCycle));
-      await prepareRollover(program, pool, state, creator);
+
       const progress = pda(text('rollover'), pool.toBuffer());
       const vaultBalance = new BN((await connection.getTokenAccountBalance(state.vault)).value.amount);
       const available = BN.max(new BN(0), vaultBalance.sub(state.totalNonConferredCapital));
       const spendable = state.fundedMemberCount ? BN.min(available, state.totalConferredCapital) : new BN(0);
-      await program.methods.rollCycle().accounts({ pool, cranker: creator.publicKey, cycleElectorate, progress, vault: state.vault })
-        .remainingAccounts([member].map(pubkey => ({ pubkey, isSigner: false, isWritable: true }))).rpc();
+      const rolled = await runRollover(program, pool, state, creator);
+      assert(rolled.published && !rolled.errors.length);
       const recorded = await program.account.rolloverProgress.fetch(progress);
       assert(recorded.pool.equals(pool));
       assert(recorded.spendable.eq(spendable));
@@ -142,13 +144,15 @@ await roll({ pool, member });
 const receipt = pda(text('vote'), proposal.toBuffer(), member.toBuffer());
 await program.methods.vote(true).accounts({ voterWallet: creator.publicKey, pool, proposal, voter: member, receipt }).rpc();
 await program.methods.finalizeProposal().accounts({ pool, proposal }).rpc();
-await assert.rejects(() => execute(1), /ExecutionCycleNotReached/);
+await assert.rejects(() => execute(1), /CollectiveBudgetRequired/);
 await deposit({ pool, member, vault }, 10_000_000);
 await roll({ pool, member });
-await execute(2);
-const cycle = await program.account.spenderCycle.fetch(cycleAddress(2));
+await assert.rejects(() => execute(2), /CollectiveBudgetRequired/);
+await deposit({ pool, member, vault }, 10_000_000);
+await roll({ pool, member });
+const cycle = await program.account.spenderCycle.fetch(cycleAddress(3));
 assert(cycle.pool.equals(pool)); assert(cycle.member.equals(member));
-assert.equal(cycle.cap.toString(), '5000000'); assert.equal(cycle.cycle.toString(), '2'); assert.equal(cycle.spent.toString(), '0');
+assert.equal(cycle.cap.toString(), '5000000'); assert.equal(cycle.cycle.toString(), '3'); assert.equal(cycle.spent.toString(), '0');
 assert.deepEqual((await program.account.proposal.fetch(proposal)).state, { executed: {} });
 
 const spendAmount = 1_000_000n;
@@ -161,20 +165,20 @@ await program.methods.requestWithdrawal({
 }).accounts({ memberWallet: creator.publicKey, pool, member, request }).rpc();
 await program.methods.spend().accounts({
   executor: creator.publicKey, global, pool, request, executorMember: member, requesterMember: member,
-  spenderCycle: cycleAddress(2), vault, recipientUsdc: source.address, proposal: null,
+  spenderCycle: cycleAddress(3), vault, recipientUsdc: source.address, proposal: null,
 }).rpc();
 const memberAfterSpend = await program.account.member.fetch(member);
 assert.equal(memberAfterSpend.totalWithdrawn.toString(), spendAmount.toString());
 assert.equal(memberAfterSpend.cumulativeBenefitReceived.toString(), '0');
 assert.equal((await program.account.pool.fetch(pool)).cumulativeBenefitPerMember.toString(), beforeSpend.cumulativeBenefitPerMember.toString());
-assert.equal((await program.account.spenderCycle.fetch(cycleAddress(2))).spent.toString(), spendAmount.toString());
+assert.equal((await program.account.spenderCycle.fetch(cycleAddress(3))).spent.toString(), spendAmount.toString());
 assert.equal(BigInt((await connection.getTokenAccountBalance(source.address)).value.amount), recipientBeforeSpend + spendAmount);
 assert.equal(BigInt((await connection.getTokenAccountBalance(vault)).value.amount), vaultBeforeSpend - spendAmount);
 assert.deepEqual((await program.account.withdrawalRequest.fetch(request)).status, { spent: {} });
 console.log('ComFi ordinary-build localnet: capped token transfer tracks withdrawal and preserves the spender’s benefit balance.');
 
-await assert.rejects(() => execute(2), /ProposalNotExecutable/);
-console.log('ComFi ordinary-build localnet: pool, proposal, vote, two real cycle rolls, spender-limit execution, and 3 rejection/rollback checks passed.');
+await assert.rejects(() => execute(3), /CollectiveBudgetRequired/);
+console.log('ComFi ordinary-build localnet: pool, proposal, vote, three real cycle rolls, collective spender-limit acceptance, and 4 rejection/rollback checks passed.');
 
 const partial = await createPool(4_000_000, 10);
 assert.equal((await program.account.member.fetch(partial.member)).surplusAmount.toString(), '4000000');
@@ -184,7 +188,8 @@ await assert.rejects(() => deposit(partial, 1), /OverfundingCapExceeded/);
 assert.equal((await connection.getTokenAccountBalance(partial.vault)).value.amount, '10000000');
 
 await roll(partial);
-const funded = await program.account.member.fetch(partial.member);
+const [published] = await publishedMembers(program, partial.pool, new BN(1));
+const funded = published.account;
 assert.equal(funded.isFunded, true);
 assert.equal(funded.surplusAmount.toString(), '0');
 const firstRollover = await program.account.pool.fetch(partial.pool);
@@ -194,16 +199,19 @@ assert.equal(firstRollover.totalConferredCapital.toString(), '10000000');
 await deposit(partial, 10_000_000);
 await roll(partial);
 const closeProposal = pda(text('proposal'), partial.pool.toBuffer(), number(0));
-await program.methods.createProposal({ closePool: {} }).accounts({
+await assert.rejects(program.methods.createProposal({ closePool: {} }).accounts({
   proposerWallet: creator.publicKey, pool: partial.pool, proposer: partial.member, proposal: closeProposal,
-}).rpc();
-const manualProposal = pda(text('proposal'), partial.pool.toBuffer(), number(1));
+}).rpc(), /InvalidClosureBallot/);
+const closure = rolloverOperator(program, partial.pool, creator);
+await closure.ballotAction('open');
+await closure.ballotAction('approve');
+const manualProposal = closeProposal;
 await program.methods.createProposal({ setSpenderLimit: { member: partial.member, cap: new BN(5_000_000) } }).accounts({
   proposerWallet: creator.publicKey, pool: partial.pool, proposer: partial.member, proposal: manualProposal,
-}).rpc();
+}).remainingAccounts([{ pubkey: partial.member, isSigner: false, isWritable: false }]).rpc();
 await deposit(partial, 10_000_000);
 await roll(partial);
-for (const pendingProposal of [closeProposal, manualProposal]) {
+for (const pendingProposal of [manualProposal]) {
   const pendingReceipt = pda(text('vote'), pendingProposal.toBuffer(), partial.member.toBuffer());
   await program.methods.vote(true).accounts({
     voterWallet: creator.publicKey, pool: partial.pool, proposal: pendingProposal, voter: partial.member, receipt: pendingReceipt,
@@ -215,22 +223,14 @@ const finalizeManually = () => program.methods.finalizeProposal().accounts({ poo
 await assert.rejects(() => finalizeManually().rpc(), /ProposalNotOpen/);
 await assert.rejects(() => finalizeManually().remainingAccounts([{ pubkey: deadlineElectorate, isSigner: false, isWritable: false }]).rpc(), /ProposalNotOpen/);
 assert.deepEqual((await program.account.proposal.fetch(manualProposal)).state, { executable: {} });
-const closePartialPool = () => program.methods.executeClosePool().accounts({
-  caller: creator.publicKey, global, pool: partial.pool, proposal: closeProposal, vault: partial.vault,
-}).rpc();
-await closePartialPool();
-await assert.rejects(closePartialPool, /PoolIsClosing/);
-const closing = await program.account.pool.fetch(partial.pool);
-assert.equal(closing.closingNonConferredBasis.toString(), '0');
-assert.equal(closing.closingConferredPoolCapital.toString(), '40000000');
-
-const beforeClaim = BigInt((await connection.getTokenAccountBalance(source.address)).value.amount);
-await program.methods.tallyClosureClaims().accounts({ pool: partial.pool, vault: partial.vault })
-  .remainingAccounts([{ pubkey: partial.member, isSigner: false, isWritable: false }]).rpc();
-await program.methods.claimClosureRefund().accounts({
+// Real closure votes take at least one hour. Verify that cycle rolls have
+// not shortened the ballot. The expiry/refund cases use localnet snapshots.
+await assert.rejects(closure.ballotAction('finalize'), /ClosureBallotLive/);
+const pending = await closure.status();
+assert.equal(pending.ballot.yes, '1');
+assert.equal(pending.sealed, false);
+assert.equal((await connection.getTokenAccountBalance(partial.vault)).value.amount, '40000000');
+await assert.rejects(program.methods.claimClosureRefund().accounts({
   memberWallet: creator.publicKey, global, pool: partial.pool, member: partial.member, vault: partial.vault, memberUsdc: source.address,
-}).rpc();
-const afterClaim = BigInt((await connection.getTokenAccountBalance(source.address)).value.amount);
-assert.equal(afterClaim - beforeClaim, 40_000_000n);
-assert.equal((await connection.getTokenAccountBalance(partial.vault)).value.amount, '0');
-console.log('ComFi ordinary-build localnet: partial creator deposit, exact top-up, rollover and closure transfer passed.');
+}).rpc(), /PoolNotClosing/);
+console.log('ComFi ordinary-build localnet: exact top-up and independent ballot across publication passed.');

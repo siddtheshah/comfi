@@ -9,7 +9,7 @@ const base = {
   withdrawals: new Map([['member', { amount: 60n * usdc }], ['automation', { amount: 50n * usdc }]]),
 }
 
-test('ADR 0010 collective funding and rebate are independent of request order', () => {
+test('ADR 0011 collective funding and rebate are independent of request order', () => {
   for (const withdrawals of [base.withdrawals, new Map([...base.withdrawals].reverse())]) {
     for (const [balance, paid, operations, rebate] of [
       [100n, 0n, 6n, 1_500_000n], [110n, 110n, 8n, 0n],
@@ -18,24 +18,23 @@ test('ADR 0010 collective funding and rebate are independent of request order', 
       const vault = balance * usdc
       assert.deepEqual(estimate({ ...base, withdrawals, vault }), {
         spendable: vault, due: 110n * usdc, shortfall: paid === 0n,
-        withdrawalReserve: paid * usdc, withdrawalPaid: paid * usdc, operations,
+        withdrawalReserve: paid * usdc, operations,
         calculatedRebate: operations * base.rate, rebate, unallocated: vault - paid * usdc - rebate,
       })
     }
   }
 })
 
-test('release verified failures only after the collective check', () => {
+test('delivery failures never release accepted liabilities', () => {
   const withdrawals = new Map([
     ['member', { amount: 60n * usdc, verifiedFailure: true }],
     ['automation', { amount: 50n * usdc }],
   ])
   const plan = estimate({ ...base, withdrawals })
   assert.equal(plan.withdrawalReserve, 110n * usdc)
-  assert.equal(plan.withdrawalPaid, 50n * usdc)
-  assert.equal(plan.operations, 7n)
-  assert.equal(plan.rebate, 1_750_000n)
-  assert.equal(estimate({ ...base, withdrawals, vault: 100n * usdc }).withdrawalPaid, 0n)
+  assert.equal(plan.operations, 8n)
+  assert.equal(plan.rebate, 2_000_000n)
+  assert.equal(estimate({ ...base, withdrawals, vault: 100n * usdc }).withdrawalReserve, 0n)
 })
 
 test('protect capital and pay no expenses without ending beneficiaries', () => {
@@ -44,7 +43,7 @@ test('protect capital and pay no expenses without ending beneficiaries', () => {
   }
   for (const change of [{ fundedMembers: 0n }, { nonConferred: base.vault + 1n }, { otherReserves: base.vault }]) {
     const plan = estimate({ ...base, ...change })
-    assert.equal(plan.withdrawalPaid, 0n)
+    assert.equal(plan.withdrawalReserve, 0n)
     assert.equal(plan.rebate, 0n)
   }
 })
@@ -69,10 +68,7 @@ test('reject malformed amounts and invalid operation counts', () => {
   assert.throws(() => estimate({ ...base, otherOperations: max }), /Operation count must be an unsigned 64-bit bigint/)
 })
 
-test('reject malformed request keys and failure flags from JavaScript clients', () => {
+test('reject malformed request keys', () => {
   const blank = new Map([[' ', { amount: 1n }]])
   assert.throws(() => estimate({ ...base, withdrawals: blank }), /Missing withdrawal request key/)
-  const malformed = new Map([['member', { amount: 1n, verifiedFailure: 'false' }]])
-  // @ts-expect-error Exercise runtime validation for untyped callers.
-  assert.throws(() => estimate({ ...base, withdrawals: malformed }), /verifiedFailure must be a boolean/)
 })

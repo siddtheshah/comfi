@@ -42,19 +42,35 @@ For complete, step-by-step setup instructions—including toolchain prerequisite
 
 ## Withdrawal settlement and rollover
 
-An approved one-time withdrawal waits for the first eligible rollover after **both** the timelock and cycle delay. The initiator pays to submit the request and each voter pays to vote. The recipient receives the full approved amount without a second requester signature or a settlement fee. A capped spend remains a separate transaction submitted by a funded member.
+Open **Proposals** to review the effective voting rules, current rollover
+phase and proposed changes. The published cycle remains authoritative
+until all batches complete. A single budget decision covers all eligible
+financial changes, including one-time withdrawals and spender limits.
+A capped spend still requires a separate transaction from a funded member.
 
-Open **Proposals** for the current phase, operation estimate, USDC rate and cycle cap. The program reserves a rebate only if the entire amount fits after withdrawals. Any wallet may resume a batch. Each cranker pays SOL transaction fees and any account rent, and only the wallet completing rollover can receive the pool's USDC rebate. Check the last completed cycle for the confirmed amount, including zero.
+Open **Treasury** to distinguish an accepted withdrawal from a transfer.
+Acceptance reserves the full amount and charges the ending cycle once.
+Anyone can settle the recorded destination. A frozen destination can retry
+after thawing, including after closure. Only a paid receipt confirms a
+transfer. The publishing wallet earns the funded rebate and anyone can
+collect it for that wallet. Crankers pay SOL fees and applicable rent.
 
-Open **Treasury** for receipts and unpaid attempts. **Check SOL fees and receipts** looks up the latest 30 transactions involving the request and separates request rent and transaction fees from rollover costs. If due withdrawals collectively exceed spendable funds, none is paid. A verified failure opens a fresh vote with zero prior votes when the pool continues. Follow the replacement link for its current tally. An interrupted transaction can be retried against confirmed progress. A closing pool records failures without creating successor votes.
+A closure ballot uses independent chain time. A win queues behind the
+one active or already-due boundary at the voting deadline. If no boundary
+is owed, finalize to seal immediately. Otherwise any wallet can resume the
+rollover or recover the committed state four hours after the vote deadline
+if publication has stalled. Notice delays refunds, including eviction
+refunds. Accepted withdrawals and earned rebates remain protected.
 
-See [ADR 0010](programs/comfi/adrs/0010-pool-rebate-eligibility.md) and the [program account and phase guide](programs/comfi/README.md#rollover-funding-and-proposal-inventory). Use fresh development pools with the matching program, IDL and clients.
+See the [operator guide](programs/comfi/README.md#rollover-funding-and-proposal-inventory)
+and [ADR 0011](programs/comfi/adrs/0011-rollover-liveness.md). Use the
+matching program, IDL and clients on a fresh development ledger.
 
 ## Pool automations
 
-In **Automations**, select a registered deployer and configure a dedicated instance for the pool. **Propose installation** prepares the instance and its specification for governance. Once active, the instance can be selected under **Proposals → Create Proposal → SetSpenderLimit**. A standalone grant applies in the current cycle. A grant executed at rollover applies in the next cycle. A replacement grant preserves spending already recorded for its effective cycle.
+In **Automations**, select a registered deployer and configure a dedicated instance for the pool. **Propose installation** prepares the instance and its specification for governance. Once active, the instance can be selected under **Proposals → Create Proposal → SetSpenderLimit**. A grant accepted in the rollover budget applies in the next cycle. A replacement grant preserves spending already recorded for its effective cycle.
 
-A provider signs a withdrawal request. A funded member can execute a capped withdrawal to the automation’s own USDC account. A direct merchant payment requires an `ApproveWithdrawal` vote and settles at rollover. Providers handle scheduling, fulfillment, internal keeper selection and provider-funded rewards separately. The automation gains no membership or voting rights.
+A provider signs a withdrawal request. A funded member can execute a capped withdrawal to the automation’s own USDC account. A direct merchant payment requires an `ApproveWithdrawal` vote and a separate settlement after budget acceptance. Providers handle scheduling, fulfillment, internal keeper selection and provider-funded rewards separately. The automation gains no membership or voting rights.
 
 The app’s **Automations** (`Automation deployers`) page allows service providers to initialize an on-chain `AutomationDeployer` factory (`programs/reference-automations` for weekly tennis court rentals and charity receipt rewards, or any custom provider program) and register `RegisteredAutomationDeployer` in ComFi’s catalog without baking in pool-specific configuration. Download the [ComFi automation skill](skills/comfi-automation/SKILL.md) from that page for the provider wire specification and per-pool configuration reference.
 

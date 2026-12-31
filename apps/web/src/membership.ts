@@ -30,6 +30,7 @@ export function fundingPoolBlocker({ pool, now }: Pick<GovernanceSnapshot, 'pool
   if (!pool.metrics) return 'Membership funding requires the current pool account layout.'
   if (pool.metrics.scanningWithdrawals || pool.metrics.rolloverCursor) return 'Finish cycle rollover before funding the pool.'
   if (pool.metrics.isClosing) return 'This pool is closing.'
+  if (pool.metrics.ballot.winningDeadline > 0n && now >= pool.metrics.ballot.winningDeadline) return 'Closure has priority over membership funding.'
   if (!pool.testingEnabled && now >= pool.cycleStartedAt + pool.cycleDurationSeconds) {
     return 'Wait for the overdue cycle to roll before funding the pool.'
   }
