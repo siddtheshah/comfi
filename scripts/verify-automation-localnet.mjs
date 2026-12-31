@@ -1,4 +1,7 @@
-import { finishWithdrawalOutcomes, prepareRollover } from '../apps/shared/rollover-inventory.ts'
+import { runRollover, rolloverProgressAddress } from '../apps/shared/rollover-inventory.ts'
+import { rolloverOperator } from '../apps/shared/rollover-operator.ts'
+import { saveGenesis } from './release-genesis.mjs'
+import { addresses } from '../apps/shared/rollover-state.ts'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -36,7 +39,6 @@ import {
   automationSpenderId,
   buildGovernanceTransaction,
   deriveAta,
-  deriveCycleElectoratePda,
   encodeAction,
   fetchGovernance,
 } from '../apps/web/src/governance.ts'
@@ -51,12 +53,16 @@ import {
   runProviderKeeperPass,
 } from './automation-keeper.mjs'
 
-const rpc = new URL(process.env.COMFI_LOCALNET_RPC ?? 'http://127.0.0.1:8899')
+// Both scenarios resume on a synthetic genesis created by the isolated runner.
+const stage = Number(process.env.COMFI_RELEASE_STAGE)
+assert([0, 1].includes(stage) && process.env.COMFI_LOCALNET_STATE_DIR,
+  'Run bash scripts/adr11-localnet.sh automation [--provider-failure].')
+const rpc = new URL(process.env.COMFI_LOCALNET_RPC)
 assert.ok(['127.0.0.1', 'localhost'].includes(rpc.hostname), 'Automation verification requires localnet.')
-const fixture = resolve(process.env.COMFI_LOCALNET_STATE_DIR ?? '.localnet')
+const fixture = resolve(process.env.COMFI_LOCALNET_STATE_DIR)
 const readJson = async path => JSON.parse(await readFile(path, 'utf8'))
 const { pool: poolAddress, programId, mint: mintAddress } = await readJson(
-  process.env.COMFI_LOCALNET_STATE_DIR ? resolve(fixture, 'localnet.json') : 'localnet.json',
+  resolve(fixture, 'localnet.json'),
 )
 const creator = Keypair.fromSecretKey(Uint8Array.from(await readJson(resolve(fixture, 'creator.json'))))
 const connection = new Connection(rpc.toString(), 'confirmed')
@@ -97,7 +103,76 @@ const fundSol = async (recipient, lamports) => {
   })))
 }
 
+const operator = rolloverOperator(comfi, pool, creator)
+const progress = rolloverProgressAddress(comfiKey, pool)
 const initial = await snapshot()
+const creatorUsdc = deriveAta(creator.publicKey, mint)
+const rollCycle = async () => {
+  const poolSolBefore = await solBalance(pool)
+  const poolState = await comfi.account.pool.fetch(pool)
+  const result = await runRollover(comfi, pool, poolState, creator, { testing: true })
+  assert.deepEqual(result.errors, [])
+  assert(result.published)
+  assert.equal(await solBalance(pool), poolSolBefore, 'roll_cycle must never debit pool SOL')
+}
+const topUpCreator = amount =>
+  comfi.methods
+    .deposit(new BN(amount))
+    .accounts({
+      memberWallet: creator.publicKey,
+      global: globalPda,
+      pool,
+      member,
+      sourceUsdc: creatorUsdc,
+      vault: new PublicKey(initial.pool.vault),
+      tokenProgram: TOKEN_PROGRAM_ID,
+    })
+    .rpc()
+
+const derive = addresses(comfiKey, pool)
+const testProviderFailure = process.argv.includes('--provider-failure')
+const seedKeys = [creator.publicKey, mint, creatorUsdc, new PublicKey(initial.pool.vault)]
+
+if (stage && testProviderFailure) {
+  const original = derive('proposal', new BN(0))
+  await rollCycle()
+  const previous = await comfi.account.proposal.fetch(original)
+  assert.deepEqual(previous.state, { failed: {} })
+  assert.deepEqual(previous.terms.runtime.reason, { windowElapsed: {} })
+  for (const [id, operations] of [[0, 0], [1, 1]]) {
+    const receipt = derive('receipt', previous.terms.runtime.transition, new BN(id))
+    assert.equal((await comfi.account.executionReceipt.fetch(receipt)).operations.toNumber(), operations)
+  }
+  assert.equal(previous.terms.runtime.successorDue.toNumber(), 3)
+  const completed = await comfi.account.rolloverProgress.fetch(progress)
+  assert.equal(completed.lastCompletedOperations.toNumber(), 3) // Cycle, member and unrelated install.
+  assert.equal((await snapshot()).pool.currentCycle, 3n)
+  await operator.successor(original)
+  await assert.rejects(operator.successor(original), /Successor is not due/)
+  const next = derive('proposal', new BN(2))
+  const fresh = await comfi.account.proposal.fetch(next)
+  assert.equal(fresh.terms.runtime.predecessor.toNumber(), 0)
+  assert.deepEqual(fresh.action, previous.action)
+  assert.equal(fresh.yesVotes + fresh.noVotes, 0)
+  assert.equal(fresh.terms.runtime.firstEligible, null)
+  if (fresh.state.queued) {
+    await topUpCreator(10_000_000)
+    await rollCycle()
+  }
+  const voting = await snapshot()
+  await send(build(voting, { kind: 'vote', proposal: voting.proposals.find(p => p.address === next.toBase58()), approve: true }))
+  assert.equal((await comfi.account.proposal.fetch(next)).yesVotes, 1)
+  console.log('Verified isolated provider failures, independent install, expiry, publication and fresh successor vote.')
+  process.exit(0)
+}
+if (stage) {
+  await operator.ballotAction('finalize')
+  assert.equal((await snapshot()).pool.metrics.isClosing, true)
+  assert.equal((await comfi.account.rolloverProgress.fetch(progress)).active, false)
+  console.log('Verified automation funding, permissionless cranks, revocation and independent closure ballot.')
+  process.exit(0)
+}
+
 assert.ok(
   initial.pool.testingEnabled && initial.pool.currentCycle === 0n && initial.proposals.length === 0,
   'Bootstrap a fresh cycle-zero testing pool.',
@@ -122,9 +197,6 @@ const [bookingSpec, rewardSpec] = sampleDeployers.map(sample =>
 )
 const bookingConfig = automationDeployers.get(bookingSpec.typeId).defaultConfig()
 const rewardConfig = automationDeployers.get(rewardSpec.typeId).defaultConfig()
-// Run --provider-failure on a separate, fresh localnet fixture. A failed
-// provider CPI must abort the action batch and leave its exact cursor for retry.
-const testProviderFailure = process.argv.includes('--provider-failure')
 const bookingPoolConfigBytes = testProviderFailure
   ? Buffer.from('invalid-provider-config')
   : automationDeployers.encodeConfig(bookingSpec.typeId, bookingConfig)
@@ -205,6 +277,7 @@ await send(
     bookingInstallSpec.instruction,
     ...build(state, {
       kind: 'create',
+      policy: { blocking: false, deferCycles: null, reproposeAfter: 1 },
       action: { kind: 'InstallAutomation', installation: bookingPrep.installation.toBase58(), specHashHex: bookingInstallSpec.specHashHex },
     }).instructions,
   ),
@@ -252,38 +325,6 @@ await assert.rejects(
   /InvalidAutomationInstallation/,
 )
 
-const creatorUsdc = deriveAta(creator.publicKey, mint)
-const rollCycle = async () => {
-  const poolSolBefore = await solBalance(pool)
-  const poolState = await comfi.account.pool.fetch(pool)
-  await prepareRollover(comfi, pool, poolState, creator)
-  const cycleElectorate = deriveCycleElectoratePda(comfiKey, pool, BigInt(poolState.currentCycle.toString()))
-  const sig = await comfi.methods
-    .testRollCycle()
-    .accounts({
-      pool, cranker: creator.publicKey, cycleElectorate, vault: poolState.vault,
-      progress: PublicKey.findProgramAddressSync([Buffer.from('rollover'), pool.toBuffer()], comfiKey)[0],
-    })
-    .remainingAccounts([{ pubkey: member, isWritable: true, isSigner: false }])
-    .rpc()
-  await finishWithdrawalOutcomes(comfi, pool, creator)
-  assert.equal(await solBalance(pool), poolSolBefore, 'roll_cycle must never debit pool SOL')
-  return sig
-}
-const topUpCreator = amount =>
-  comfi.methods
-    .deposit(new BN(amount))
-    .accounts({
-      memberWallet: creator.publicKey,
-      global: globalPda,
-      pool,
-      member,
-      sourceUsdc: creatorUsdc,
-      vault: new PublicKey(initial.pool.vault),
-      tokenProgram: TOKEN_PROGRAM_ID,
-    })
-    .rpc()
-
 // 4. Finalize in cycle 1. The one-cycle delay makes both installs due at the end of cycle 2.
 await rollCycle()
 state = await snapshot()
@@ -298,19 +339,53 @@ state = await snapshot()
 assert(state.proposals.every(p => p.state === 'Executable'))
 await topUpCreator(10_000_000)
 if (testProviderFailure) {
-  const [progress] = PublicKey.findProgramAddressSync([Buffer.from('rollover'), pool.toBuffer()], comfiKey)
+  const current = await comfi.account.pool.fetch(pool)
+  const failed = derive('proposal', new BN(0))
+  let expiry
   for (let attempt = 0; attempt < 2; attempt++) {
-    await assert.rejects(rollCycle(), /InvalidConfiguration/)
+    const result = await runRollover(comfi, pool, current, creator, { testing: true })
+    assert.equal(result.errors.length, 1)
+    assert.match(result.errors[0], /InvalidConfiguration/)
+    assert(result.waiting && !result.published)
     const interrupted = await comfi.account.rolloverProgress.fetch(progress)
-    assert.deepEqual(interrupted.phase, { actions: {} })
+    assert.deepEqual(interrupted.phase, { effects: {} })
     assert(interrupted.workCursor.isZero() && interrupted.pendingOperations.isZero())
     assert(interrupted.failedRequests.isZero() && interrupted.nextFailure === null)
+    const pending = await comfi.account.proposal.fetch(failed)
+    assert.deepEqual(pending.state, { executable: {} })
+    const runtime = pending.terms.runtime
+    expiry ??= runtime.expiry
+    assert(runtime.expiry.eq(expiry))
+    assert.deepEqual(runtime.disposition, { pending: {} })
+    assert.equal(runtime.successorDue, null)
     const unchanged = await snapshot()
     assert.equal(unchanged.pool.currentCycle, 2n)
-    assert(unchanged.proposals.every(p => p.state === 'Executable'))
-    assert(unchanged.installations.every(link => link.status === 'Prepared'))
+    assert.equal(unchanged.installations.find(i => i.address === bookingPrep.installation.toBase58()).status, 'Prepared')
+    assert.equal(unchanged.installations.find(i => i.address === rewardPrep.installation.toBase58()).status, 'Active')
+    assert.equal((await refProvider.account.automationDeployer.fetch(rewardPub.deployerAddress)).activeInstallations.toNumber(), 1)
   }
-  console.log('Verified provider CPI rollback and unchanged rollover cursor across retries.')
+  // Advance the shared execution window consistently across both receipt copies.
+  const control = derive('control')
+  const { transition, boundary } = await comfi.account.control.fetch(control)
+  const elapsed = boundary.sub(new BN(Math.floor(Date.now() / 1000) - 5000))
+  const edits = [
+    [pool, 'pool', p => { p.cycleStartedAt = p.cycleStartedAt.sub(elapsed) }],
+    [control, 'control', c => {
+      c.boundary = c.boundary.sub(elapsed)
+      c.cutoff = c.cutoff.sub(elapsed)
+    }],
+    [progress, 'rolloverProgress', p => { p.cutoff = p.cutoff.sub(elapsed) }],
+  ]
+  for (const id of [new BN(0), new BN(1)]) {
+    edits.push([derive('proposal', id), 'proposal', p => {
+      p.executableAfter = p.executableAfter.sub(elapsed)
+      p.deadline = p.deadline.sub(elapsed)
+      p.terms.runtime.expiry = p.terms.runtime.expiry.sub(elapsed)
+    }])
+    edits.push([derive('receipt', transition, id), 'executionReceipt', r => { r.expiry = r.expiry.sub(elapsed) }])
+  }
+  const accounts = await connection.getProgramAccounts(providerKey)
+  await saveGenesis(comfi, [...seedKeys, ...accounts.map(a => a.pubkey)], edits)
   process.exit(0)
 }
 await rollCycle()
@@ -505,28 +580,6 @@ await refProvider.methods
   })
   .rpc()
 
-// Two independently approved configurations target the same revision. Only
-// the first can execute after the invocation, even across separate batches.
-const configure = await buildStageAutomationSpecInstruction(comfiKey, creator.publicKey, pool, {
-  kind: 'Configure',
-  installation: bookingPrep.installation.toBase58(),
-  expectedGeneration: 1n,
-  expectedConfigRevision: 1n,
-  approvedDeploymentSlot: deployment.deployedSlot,
-  expiresAt: 0n,
-  updateConfig: true,
-  configBytes: bookingPoolConfigBytes,
-  governance: null,
-  calls: [],
-})
-await send(new Transaction().add(configure.instruction))
-for (let i = 0; i < 2; i++) {
-  await send(build(await snapshot(), {
-    kind: 'create',
-    action: { kind: 'ConfigureAutomation', installation: bookingPrep.installation.toBase58(), specHashHex: configure.specHashHex },
-  }))
-}
-
 // Propose cycle USDC spender limits for booking (5.0 USDC), reward (3.0 USDC), member (2.0 USDC), and direct merchant approval
 for (const action of [
   { kind: 'SetSpenderLimit', member: bookingSpender, cap: 5_000_000n },
@@ -576,20 +629,22 @@ await assert.rejects(comfi.methods.spendAutomation().accounts({
 await topUpCreator(10_000_000)
 await rollCycle()
 state = await snapshot()
+assert.equal(state.pool.metrics.withdrawalReserve, 500_000n)
+assert.equal(await usdcBalance(venueUsdc), 0n)
+const merchant = state.withdrawals.find(r => r.address === directMerchantRequest)
+assert.equal(merchant.status, 'Outstanding')
+await operator.settle(new BN(merchant.liabilityIndex.toString()))
+state = await snapshot()
 assert.equal(state.pool.metrics.withdrawalReserve, 0n)
 assert.equal(state.proposals.find(p => p.address === merchantApproval.address).state, 'Executed')
 assert.equal(state.withdrawals.find(r => r.address === directMerchantRequest).status, 'Spent')
 assert.equal(state.proposals.find(p => p.action.kind === 'InvokeAutomation').state, 'Executed')
-const configurations = state.proposals.filter(p => p.action.kind === 'ConfigureAutomation')
-assert.deepEqual(configurations.map(p => p.state).sort(), ['Executed', 'Superseded'])
-const configured = await refProvider.account.automation.fetch(bookingDeployInst.instance)
-assert.equal(configured.configRevision.toNumber(), 2)
-assert.deepEqual(Buffer.from(configured.lastOperationTag), callTag)
-assert.equal(configured.executedCount.toNumber(), 1)
+const invoked = await refProvider.account.automation.fetch(bookingDeployInst.instance)
+assert.deepEqual(Buffer.from(invoked.lastOperationTag), callTag)
+assert.equal(invoked.executedCount.toNumber(), 1)
 assert.equal(state.proposals.filter(p => p.action.kind === 'SetSpenderLimit' && p.state === 'Executed').length, 3)
-const [progress] = PublicKey.findProgramAddressSync([Buffer.from('rollover'), pool.toBuffer()], comfiKey)
-// Cycle, creator, invoke, configure, three limits, one successful payment.
-assert.equal((await comfi.account.rolloverProgress.fetch(progress)).lastCompletedOperations.toNumber(), 8)
+// Cycle, creator, invoke, three limits and one accepted payment.
+assert.equal((await comfi.account.rolloverProgress.fetch(progress)).lastCompletedOperations.toNumber(), 7)
 assert.equal((await snapshot()).pool.metrics.withdrawalReserve, 0n)
 
 // Direct merchant payment settled cleanly to venueUsdc without funding bookingInstanceUsdc
@@ -598,6 +653,19 @@ assert.equal(await usdcBalance(bookingInstanceUsdc), 0n)
 
 // Wrong destination for capped spend (direct merchant without proposal) is rejected!
 const spendTx = async request => build(await snapshot(), { kind: 'spend', request })
+// Exercise on-chain errors even when the client rejects an insufficient cap.
+async function invalidBookingSpend(request) {
+  const cycle = (await comfi.account.pool.fetch(pool)).currentCycle
+  const [spenderCycle] = PublicKey.findProgramAddressSync([
+    Buffer.from('cycle'), pool.toBuffer(), new PublicKey(bookingSpender).toBuffer(), cycle.toArrayLike(Buffer, 'le', 8),
+  ], comfiKey)
+  return comfi.methods.spendAutomation().accounts({
+    executor: creator.publicKey, global: globalPda, pool, executorMember: member,
+    request: new PublicKey(request), installation: bookingPrep.installation,
+    implementationProgram: providerKey, implementationProgramData: deployment.programData,
+    spenderCycle, vault: new PublicKey(state.pool.vault), recipientUsdc: bookingInstanceUsdc, proposal: null,
+  }).rpc()
+}
 const wrongDestinationReq = await requestPoolUsdc({
   deployerAddress: bookingPub.deployerAddress,
   instance: bookingDeployInst.instance,
@@ -696,7 +764,8 @@ const overCapReq = await requestPoolUsdc({
   amount: 800_001,
   recipient: bookingInstanceUsdc,
 })
-await assert.rejects(send(await spendTx(overCapReq)), /SpendLimitExceeded/)
+await assert.rejects(spendTx(overCapReq), /Insufficient remaining limit/)
+await assert.rejects(invalidBookingSpend(overCapReq), /SpendLimitExceeded/)
 
 // Fund reward instance with 2.2 USDC (2 claims: 1 paid crank 1.1 + 1 unpaid crank 1.0 + 0.1 spare)
 const rewardFundReq = await requestPoolUsdc({
@@ -966,8 +1035,31 @@ const revokedRequest = await requestPoolUsdc({
   recipient: rewardInstanceUsdc,
   requiresProposal: true,
 })
-// Vote on revocation one cycle before voting on the payment. Payments
-// settle before lifecycle actions when both fall on the same boundary.
+// Reconfiguration changes the edit revision bound by the spending limits.
+// Schedule it after the budget so that the limits are still current at acceptance.
+// Two independently approved configurations target the same revision. Only
+// the first can execute after the invocation, even across separate batches.
+const configure = await buildStageAutomationSpecInstruction(comfiKey, creator.publicKey, pool, {
+  kind: 'Configure',
+  installation: bookingPrep.installation.toBase58(),
+  expectedGeneration: 1n,
+  expectedConfigRevision: 1n,
+  approvedDeploymentSlot: deployment.deployedSlot,
+  expiresAt: 0n,
+  updateConfig: true,
+  configBytes: bookingPoolConfigBytes,
+  governance: null,
+  calls: [],
+})
+await send(new Transaction().add(configure.instruction))
+for (let i = 0; i < 2; i++) {
+  await send(build(await snapshot(), {
+    kind: 'create',
+    action: { kind: 'ConfigureAutomation', installation: bookingPrep.installation.toBase58(), specHashHex: configure.specHashHex },
+  }))
+}
+
+// Vote on revocation one cycle before voting on the payment.
 await send(build(await snapshot(), {
   kind: 'create', action: { kind: 'UninstallAutomation', installation: rewardPrep.installation.toBase58() },
 }))
@@ -977,6 +1069,11 @@ const fundedRoll = async () => {
   state = await snapshot()
 }
 await fundedRoll()
+for (const proposal of state.proposals.filter(p => p.action.kind === 'ConfigureAutomation')) {
+  await send(build(state, { kind: 'vote', proposal, approve: true }))
+  const voted = await snapshot()
+  await send(build(voted, { kind: 'finalize', proposal: voted.proposals.find(p => p.address === proposal.address) }))
+}
 const uninstallProp = state.proposals.find(p => p.action.kind === 'UninstallAutomation')
 await send(build(state, { kind: 'vote', proposal: uninstallProp, approve: true }))
 await send(build(await snapshot(), { kind: 'create', action: { kind: 'ApproveWithdrawal', request: revokedRequest } }))
@@ -986,6 +1083,10 @@ await send(build(state, { kind: 'vote', proposal: revokedApproval, approve: true
 await comfi.methods.testFinalizeProposal().accounts({ pool, proposal: new PublicKey(revokedApproval.address) }).rpc()
 await fundedRoll()
 assert.equal(state.proposals.find(p => p.address === uninstallProp.address).state, 'Executed')
+const configurations = state.proposals.filter(p => p.action.kind === 'ConfigureAutomation')
+assert.deepEqual(configurations.map(p => p.state).sort(), ['Executed', 'Superseded'])
+const configured = await refProvider.account.automation.fetch(bookingDeployInst.instance)
+assert.equal(configured.configRevision.toNumber(), 2)
 const finalInsts = await fetchPoolInstallations(connection, comfiKey, pool)
 assert.equal(finalInsts.find(i => i.address === rewardPrep.installation.toBase58())?.status, 'Uninstalled')
 onChainRewardDeployer = await refProvider.account.automationDeployer.fetch(rewardPub.deployerAddress)
@@ -1018,7 +1119,8 @@ const staleReq = await requestPoolUsdc({
   amount: 100_000,
   recipient: bookingInstanceUsdc,
 })
-await assert.rejects(send(await spendTx(staleReq)), /AccountNotInitialized/)
+await assert.rejects(spendTx(staleReq), /Insufficient remaining limit/)
+await assert.rejects(invalidBookingSpend(staleReq), /AccountNotInitialized/)
 
 const rewardBefore = await usdcBalance(rewardInstanceUsdc)
 await topUpCreator(10_000_000)
@@ -1028,21 +1130,21 @@ const [outcome] = PublicKey.findProgramAddressSync(
   [Buffer.from('withdrawal-outcome'), new PublicKey(revokedApproval.address).toBuffer()], comfiKey,
 )
 const failure = await comfi.account.withdrawalOutcome.fetch(outcome)
-assert.deepEqual(failure.reason, { automationUnauthorized: {} })
-const retry = await comfi.account.proposal.fetch(failure.successor)
-assert.equal(retry.action.approveWithdrawal.request.toBase58(), revokedRequest)
-assert.equal(retry.yesVotes + retry.noVotes, 0)
+assert.deepEqual(failure.reason, { budgetRejected: {} })
+assert.equal(failure.successor, null)
+assert.equal((await snapshot()).pool.metrics.withdrawalReserve, 0n)
+await assert.rejects(operator.successor(new PublicKey(revokedApproval.address)), /StaleAutomationProposal/)
 
-// A separately approved close executes and tallies at its due boundary.
-await send(build(await snapshot(), { kind: 'create', action: { kind: 'ClosePool' } }))
-await fundedRoll()
-const closeProp = state.proposals.find(p => p.action.kind === 'ClosePool')
-await send(build(state, { kind: 'vote', proposal: closeProp, approve: true }))
-await comfi.methods.testFinalizeProposal().accounts({ pool, proposal: new PublicKey(closeProp.address) }).rpc()
-await fundedRoll()
-await fundedRoll()
-assert.equal(state.proposals.find(p => p.address === closeProp.address).state, 'Executed')
-assert.equal((await comfi.account.rolloverProgress.fetch(progress)).active, false)
-assert.equal((await snapshot()).pool.metrics.isClosing, true)
-
-console.log('Verified ADR 0007 + 0009 + 0010 end-to-end on localnet: zero pool/automation SOL vaults, USDC funding & cap enforcement, permissionless booking & receipt cranks, competing keepers, provider reconciliation/alerts, revocation, and pool closure.')
+// Closure is independent of the rollover inventory. Move the ballot's deadline
+// and its guard together, preserving its full duration and recorded votes.
+await operator.ballotAction('open')
+await operator.ballotAction('approve')
+const { ballot } = await comfi.account.pool.fetch(pool)
+const deadline = new BN(Math.floor(Date.now() / 1000) - 10)
+await saveGenesis(comfi, seedKeys, [
+  [pool, 'pool', p => { p.ballot.winningDeadline = deadline }],
+  [derive('ballot', ballot.sequence), 'closureBallot', b => {
+    b.openedAt = b.openedAt.sub(b.deadline.sub(deadline))
+    b.deadline = deadline
+  }],
+])

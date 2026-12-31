@@ -1,5 +1,6 @@
 // Both clients read the same on-chain bytes. Run after the MCP workspace builds.
 import test from 'node:test'
+import { spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { decodeMember, decodePoolSummary, decodeProposal as mcpProposal } from '../extensions/comfi-mcp/dist/src/comfi-client.js'
@@ -53,5 +54,24 @@ test('both clients reject pre-upgrade account sizes without guessing missing evi
   }
   for (const decode of [decodeProposal, mcpProposal]) {
     assert.throws(() => decode(...legacy('Proposal', 234)), /Proposal|governance/)
+  }
+})
+
+test('release genesis rejects remote RPCs and invalid stage numbers before writing fixtures', async () => {
+  const { saveGenesis } = await import('./release-genesis.mjs')
+  const fixture = rpcEndpoint => ({ provider: { connection: { rpcEndpoint } } })
+  await assert.rejects(saveGenesis(fixture('https://example.org'), [], [], 1), /loopback/)
+  for (const stage of [0, 17, 1.5, NaN]) {
+    await assert.rejects(saveGenesis(fixture('http://127.0.0.1:8899'), [], [], stage), /Invalid release stage/)
+  }
+})
+
+test('localnet runner rejects unsupported scenarios and flags before starting a validator', () => {
+  for (const args of [['unknown'], ['funding', '--invalid'], ['settlement', 'extra'], ['automation', '--invalid'], ['closure', 'a', 'b']]) {
+    const result = spawnSync('bash', ['scripts/adr11-localnet.sh', ...args], {
+      cwd: new URL('../', import.meta.url), encoding: 'utf8',
+    })
+    assert.equal(result.status, 2)
+    assert.match(result.stderr, /Expected funding|Unexpected scenario argument/)
   }
 })

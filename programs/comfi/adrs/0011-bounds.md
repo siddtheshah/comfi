@@ -1,7 +1,7 @@
 # ADR 0011 implementation specification · Timing and accounts
 
-Proposed for [ADR 0011](0011-rollover-liveness.md), task 11.01. These are
-design limits for new pools. The current program and IDL still use ADR 0010.
+Limits for fresh [ADR 0011](0011-rollover-liveness.md) pools, task 11.01.
+See [verification](0011-verification.md) for program and IDL checks.
 
 ## Chain clock and recovery
 

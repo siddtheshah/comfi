@@ -2,9 +2,11 @@
 
 ## Status
 
-Proposed — 2026-12-29. This document describes a protocol change. The current
-program still follows [ADR 0010](0010-pool-rebate-eligibility.md) and its
-[governance rules](0010-governance.md).
+Proposed on 2026-12-29. The implementation on `next-release` supersedes
+the [ADR 0010](0010-pool-rebate-eligibility.md) rollover and
+[governance rules](0010-governance.md) for fresh pools. See the
+[verification record](0011-verification.md) for the tested scope.
+This status does not authorize deployment or promotion to main.
 
 ## Context and Problem Statement
 
@@ -438,6 +440,6 @@ without granting an external program indefinite control over pool closure.
 
 ## Implementation References
 
-Current behavior to change in [proposal and cycle guards](../src/pool.rs),
+See [proposal and cycle guards](../src/pool.rs),
 [inventory and payments](../src/rollover.rs), [ordered settlement](../src/settlement.rs),
 [governance](../src/governance.rs) and [provider dispatch](../src/automation.rs).

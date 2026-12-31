@@ -53,11 +53,11 @@ node --input-type=module -e "import { automationDeployers } from './apps/web/src
 | `comfi/weekly-booking@1` | `H9vsDaGhtaWae7F1TvnQ8R8frNbeTdRUg3XYEvtqN1BK` | `venue` (1–80 UTF-8 bytes), `weekday` (UTC English weekday), `startUtc` (`HH:MM` UTC), `durationMinutes` (1–1440), `priceUsdcAtomic`, `callerRewardUsdcAtomic` |
 | `comfi/receipt-reward@1` | `H9vsDaGhtaWae7F1TvnQ8R8frNbeTdRUg3XYEvtqN1BK` | `category` (1–48 UTF-8 bytes), `reviewInstructions` (1–120 UTF-8 bytes), `rewardUsdcAtomic`, `minimumReceiptUsdcAtomic`, `callerRewardUsdcAtomic` |
 
-3. The wallet transaction deploys the per-pool `Automation` instance from its parent `AutomationDeployer` (if not yet created), prepares `AutomationInstallation`, stages `AutomationProposalSpec`, and submits the `InstallAutomation` governance proposal. For full localnet verification, run `node scripts/verify-automation-localnet.mjs`.
+3. The wallet transaction deploys the per-pool `Automation` instance from its parent `AutomationDeployer` (if not yet created), prepares `AutomationInstallation`, stages `AutomationProposalSpec`, and submits the `InstallAutomation` governance proposal. For full localnet verification, build both programs as described in [the verification guide](../../programs/comfi/adrs/0011-verification.md) and run `bash scripts/adr11-localnet.sh automation`.
 
 ## 5. Funding in USDC and running keepers
 
-Once active, use `automationSpenderId(programId, installation)` as the target of a standard `SetSpenderLimit` proposal. Supply the active installation account when creating the proposal. A standalone grant applies to the current cycle. A rollover grant applies to the following cycle.
+Once active, use `automationSpenderId(programId, installation)` as the target of a standard `SetSpenderLimit` proposal. Supply the active installation account when creating the proposal. An accepted rollover budget activates the grant in the following cycle.
 
 Call `request_pool_usdc` (which CPIs to `request_automation_withdrawal`) to request USDC into the instance-authority-owned USDC token account, and have a funded pool member settle a capped request with `spend_automation`. For a direct merchant payout, set `requires_proposal` and obtain an `ApproveWithdrawal` vote for that request.
 

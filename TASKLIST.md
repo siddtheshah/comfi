@@ -2,7 +2,7 @@
 
 ## ADR 0011 implementation scope
 
-[ADR 0011 — Rollover liveness and conditional proposals](programs/comfi/adrs/0011-rollover-liveness.md) is **proposed**. The tasks below describe intended changes. [ADR 0010 implementation history](#adr-0010-implementation-scope) records the current baseline. The latest settlement revision supersedes the earlier instruction to divert immediately on retry.
+[ADR 0011 — Rollover liveness and conditional proposals](programs/comfi/adrs/0011-rollover-liveness.md) is proposed and implemented on `next-release` for fresh pools. See the [release checks](programs/comfi/adrs/0011-verification.md). [ADR 0010 implementation history](#adr-0010-implementation-scope) records the prior baseline. The latest settlement revision supersedes the earlier instruction to divert immediately on retry.
 
 **Settlement rule.** A winning closure vote queues behind one active or already-due rollover. Give that boundary its full attempt. Hand the lock directly to closure on completion or recover at the last committed checkpoint after the bounded deadline. Accepted withdrawals remain payable in either case.
 
@@ -32,7 +32,7 @@
 
 - [x] [Completed: Codex-Rollout] **11.12 — Rollout and compatibility** (after 11.11). Regenerate the Anchor IDL, account decoders and fixtures. Identify existing deployments and document initialization or migration for each. Preserve legacy approvals, ballot evidence, committed receipts and balances. Test fresh and applicable legacy states before enabling the new paths.
 - [x] [Completed: Codex-Callers] **11.13 — Callers and operator visibility** (after 11.12). Update the [shared planner](apps/shared/rollover-inventory.ts), [keeper](scripts/crank-keeper.mjs), console, web, Copilot and MCP. Show effective vote terms, committed versus staged state, outstanding payments, closure queue and recovery deadline. Reconcile uncertain confirmations from chain state. Verify another wallet can resume without duplicate effects.
-- [ ] [Claimed: Codex-Release | Deadline: 2026-12-31T18:15:36Z] **11.14 — Release verification** (after 11.13). Run Rust tests and Anchor builds in production and testing configurations, workspace tests, type checks and browser tests. Extend [settlement](scripts/test-rollover-settlement.mjs), [closure](scripts/test-closure-claims.mjs) and [automation](scripts/verify-automation-localnet.mjs) localnet coverage. Interrupt every phase, exercise persistent provider failure and frozen transfers, and compare final balances, reserves, claims and operation counts across batch sizes and payment orders. Record evidence and outstanding failures before marking implementation complete.
+- [x] [Completed: Codex-Release] **11.14 — Release verification** (after 11.13). Run Rust tests and Anchor builds in production and testing configurations, workspace tests, type checks and browser tests. Extend [settlement](scripts/test-rollover-settlement.mjs), [closure](scripts/test-closure-claims.mjs) and [automation](scripts/verify-automation-localnet.mjs) localnet coverage. Interrupt every phase, exercise persistent provider failure and frozen transfers, and compare final balances, reserves, claims and operation counts across batch sizes and payment orders. Record evidence and outstanding failures before marking implementation complete.
 
 ### ADR 0011 design history
 
@@ -44,6 +44,8 @@
 - [x] [Completed: Codex-ADR11] Draft [ADR 0011](programs/comfi/adrs/0011-rollover-liveness.md) for rollover failure isolation, proposal conditions, deferral, re-proposal timing and independent voted closure.
 
 ## Execution and fees
+
+The following section records the ADR 0010 baseline. Under ADR 0011, rollover accepts and reserves one-time withdrawals as a group. Any wallet can then deliver each payment with `settle_withdrawal`, including after publication or closure. The completing cranker earns a single rebate at publication and can collect it later.
 
 Follow [ADR 0010](programs/comfi/adrs/0010-pool-rebate-eligibility.md) for eligibility and [ADR 0009](programs/comfi/adrs/0009-execution-and-fee-payers.md) for payment. Completed entries record earlier work, including designs since replaced.
 

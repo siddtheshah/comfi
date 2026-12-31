@@ -11,7 +11,7 @@ All transactions and governance actions are verifiably settled on-chain. ComFi p
 - **Pooled USDC Vaults**: PDA-governed native USDC vaults secured by Anchor smart contracts.
 - **Funding Cycles & Obligations**: Configurable cycle durations and member deposit obligations with transparent voting power.
 - **Granular Spend Limits & Justifications**: Authorized spenders can draw up to per-cycle caps or submit one-off withdrawal requests accompanied by publicly inspectable justifications.
-- **Democratic Governance**: Six distinct proposal types (`SetSpenderLimit`, `ApproveWithdrawal`, `ConfigurationModification`, `ClosePool`, `EvictMember`, `AdmitMember`) with quorum enforcement and execution timelocks.
+- **Democratic Governance** means members vote on spending, configuration, membership and automation changes. A separate closure ballot can proceed during rollover.
 - **Fair Settlement & Anti-Cartel Settlement**: Mathematical $O(1)$ cumulative spend-benefit tracking and anti-cartel closure waterfall to protect members upon pool wind-down.
 - **Subagent Protocol**: Automated development workflow powered by autonomous subagents coordinating via task claims in [`TASKLIST.md`](./TASKLIST.md).
 
@@ -76,7 +76,7 @@ The app’s **Automations** (`Automation deployers`) page allows service provide
 
 Each provider implements the on-chain `AutomationDeployerHeader` and `AutomationHeader` wire contract (`programs/comfi/src/automation.rs`) under its own Solana program and registers a client adapter in `AutomationDeployerFactory`. [Adapters and samples](apps/web/src/automation-deployers.ts) · [Reference provider program](programs/reference-automations/src/lib.rs) · [ADR 0007](programs/comfi/adrs/0007-pool-service-automations.md)
 
-To verify the full cross-program lifecycle on localnet—including deployer creation, per-pool instance deployment, deployment checks, USDC settlement, automation-originated `InvokeAutomation` proposals, and `UninstallAutomation`—run `npm run localnet:setup`, create a fresh cycle-zero pool with `npm run localnet:create-test-pool` (or `node scripts/create-test-pool.mjs --operation=next`), and run `node scripts/verify-automation-localnet.mjs`.
+Run `bash scripts/adr11-localnet.sh automation` for the full cross-program lifecycle or add `--provider-failure` to exercise a reverting provider. Both use fresh local validators. See the [ADR 0011 verification guide](programs/comfi/adrs/0011-verification.md) for builds and the other scenarios.
 
 ## Development tools
 

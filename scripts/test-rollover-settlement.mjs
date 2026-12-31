@@ -5,10 +5,13 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import anchor from '@coral-xyz/anchor'
 import BN from 'bn.js'
-import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
-import { getAssociatedTokenAddressSync, createAssociatedTokenAccountInstruction, createMintToInstruction, TOKEN_PROGRAM_ID } from '@solana/spl-token'
+import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
+import { getAssociatedTokenAddressSync, createAssociatedTokenAccountInstruction, createMintToInstruction, freezeAccount, thawAccount } from '@solana/spl-token'
 import { requireLocalnet } from './user-account/client.mjs'
-import { prepareRollover, finishWithdrawalOutcomes } from '../apps/shared/rollover-inventory.ts'
+import { runRollover } from '../apps/shared/rollover-inventory.ts'
+import { memberAccounts, rollBatch } from '../apps/shared/rollover-settlement.ts'
+import { readState } from '../apps/shared/rollover-state.ts'
+import { rolloverOperator } from '../apps/shared/rollover-operator.ts'
 
 const rpc = new Connection(requireLocalnet(process.argv[2]), 'confirmed')
 const fixtures = process.env.COMFI_LOCALNET_STATE_DIR
@@ -40,31 +43,25 @@ const settings = {
   configModificationExecutionMode: { onDeadline: {} },
 }
 
-const wallets = Array.from({ length: 6 }, () => Keypair.generate())
-const [founder, voter, requester, recipient, first, last] = wallets
-const begin = client(first)
-const complete = client(last)
 const ata = signer => getAssociatedTokenAddressSync(mint, signer.publicKey)
-await program.provider.sendAndConfirm(new Transaction().add(...wallets.map(({ publicKey }) =>
-  SystemProgram.transfer({ fromPubkey: admin.publicKey, toPubkey: publicKey, lamports: 300_000_000 }))))
-const funding = new Transaction()
-for (const signer of wallets) {
-  funding.add(createAssociatedTokenAccountInstruction(admin.publicKey, ata(signer), signer.publicKey, mint))
-  if ([founder, requester, voter].includes(signer)) {
-    funding.add(createMintToInstruction(mint, ata(signer), admin.publicKey, 500_000_000n))
+async function setup() {
+  const wallets = Array.from({ length: 7 }, () => Keypair.generate())
+  const [founder, voter, requester] = wallets
+  await program.provider.sendAndConfirm(new Transaction().add(...wallets.map(({ publicKey }) =>
+    SystemProgram.transfer({ fromPubkey: admin.publicKey, toPubkey: publicKey, lamports: 150_000_000 }))))
+  const funding = new Transaction()
+  for (const signer of wallets) {
+    funding.add(createAssociatedTokenAccountInstruction(admin.publicKey, ata(signer), signer.publicKey, mint))
+    if ([founder, requester, voter].includes(signer)) {
+      funding.add(createMintToInstruction(mint, ata(signer), admin.publicKey, 500_000_000n))
+    }
   }
-}
-await program.provider.sendAndConfirm(funding)
+  await program.provider.sendAndConfirm(funding)
 
-async function run(split, affordable) {
   const { nextPoolId } = await program.account.globalConfig.fetch(global)
   const pool = pda('pool', nextPoolId)
   const vault = getAssociatedTokenAddressSync(mint, pool, true)
   const member = signer => pda('member', pool, signer.publicKey)
-  const progress = pda('rollover', pool)
-  const state = () => program.account.pool.fetch(pool)
-  const read = () => program.account.rolloverProgress.fetch(progress)
-  const allowance = cycle => pda('cycle', pool, member(requester), new BN(cycle))
   await program.methods.createPool({
     ...settings, memberCap: 3, minimumDeposit: new BN(1_000_000), initialDeposit: amount(obligation),
     enrollmentFee: new BN(1_000_000), votingPeriodSeconds: new BN(60), timelockSeconds: new BN(0),
@@ -73,13 +70,28 @@ async function run(split, affordable) {
     global, pool, vault, usdcMint: mint, creator: founder.publicKey, creatorMember: member(founder),
     creatorUsdc: ata(founder), treasuryUsdc,
   }).signers([founder]).rpc()
-  assert.equal((await state()).testingEnabled, true, 'Use the local testing build')
+  assert.equal((await program.account.pool.fetch(pool)).testingEnabled, true, 'Use the local testing build')
+  return { wallets, pool }
+}
+
+async function run({ wallets, pool }, split, affordable) {
+  const [founder, voter, requester, recipient, first, last, other] = wallets
+  const begin = client(first)
+  const complete = client(last)
+  const vault = getAssociatedTokenAddressSync(mint, pool, true)
+  const member = signer => pda('member', pool, signer.publicKey)
+  const progress = pda('rollover', pool)
+  const state = () => program.account.pool.fetch(pool)
+  const read = () => program.account.rolloverProgress.fetch(progress)
+  const allowance = cycle => pda('cycle', pool, member(requester), new BN(cycle))
   const poolSol = await rpc.getBalance(pool)
   const propose = async action => {
     const proposal = pda('proposal', pool, (await state()).nextProposalId)
+    const target = action.admitMember ? pda('member', pool, action.admitMember.candidateWallet)
+      : action.approveWithdrawal?.request ?? action.setSpenderLimit?.member
     await program.methods.createProposal(action).accounts({
       pool, proposal, proposer: member(founder), proposerWallet: founder.publicKey,
-    }).signers([founder]).rpc()
+    }).remainingAccounts(target ? [meta(target, false)] : []).signers([founder]).rpc()
     return proposal
   }
   const vote = async (proposal, signer) => {
@@ -88,10 +100,10 @@ async function run(split, affordable) {
       pool, proposal, voter, voterWallet: signer.publicKey, receipt: pda('vote', proposal, voter),
     }).signers([signer]).rpc()
   }
-  const request = async (value, requiresProposal) => {
+  const request = async (value, requiresProposal, payee = recipient) => {
     const request = pda('request', pool, (await state()).nextRequestId)
     await program.methods.requestWithdrawal({
-      recipient: ata(requiresProposal ? recipient : requester), amount: amount(value), justificationHash: zeros, requiresProposal,
+      recipient: ata(requiresProposal ? payee : requester), amount: amount(value), justificationHash: zeros, requiresProposal,
     }).accounts({ request, pool, member: member(requester), memberWallet: requester.publicKey }).signers([requester]).rpc()
     return request
   }
@@ -103,60 +115,149 @@ async function run(split, affordable) {
     await program.provider.sendAndConfirm(tx, members)
   }
   const roster = [requester, voter, founder]
+  const control = pda('control', pool)
+  const guard = () => program.account.control.fetch(control)
+  const operator = rolloverOperator(begin, pool, first)
+  const budget = pda('budget', pool, new BN(7))
+  const liability = i => pda('liability', pool, new BN(i))
+  const balances = () => Promise.all([vault, ata(recipient), ata(other), ata(first), ata(last)].map(balance))
+  const initial = await balances()
+  const operations = []
+  const phases = new Set()
+  const raw = async keys => (await rpc.getMultipleAccountsInfo(keys)).map(a => a?.data)
+  const journal = () => raw([pool, vault, control, progress, budget, liability(0), liability(1),
+    ...requests, ...approvals, ata(recipient), ata(other), ata(first), ata(last)])
+  const settle = (i, who = first) => client(who).methods.settleWithdrawal().accounts({
+    pool, control, progress, budget, liability: liability(i), request: requests[i], mint, vault,
+    destination: ata(i ? other : recipient), cranker: who.publicKey,
+  })
+  let paid = 0n
+  const reserves = async reward => {
+    const [p, c, b] = await Promise.all([state(), guard(), program.account.budget.fetch(budget)])
+    assert(b.decision.accepted)
+    assert(b.paid.eq(amount(paid)) && b.reserved.eq(amount(payment - paid)))
+    assert(c.outstanding.eq(b.reserved) && c.rebateReserve.eq(amount(reward)))
+    assert(p.withdrawalReserve.eq(b.reserved.add(c.rebateReserve)))
+    for (const i of [0, 1]) {
+      const entry = await program.account.liability.fetch(liability(i))
+      const r = await program.account.withdrawalRequest.fetch(requests[i])
+      assert.deepEqual(r.status, entry.paid ? { spent: {} } : { outstanding: {} })
+      assert.equal(await balance(ata(i ? other : recipient)) - initial[i + 1],
+        entry.paid ? BigInt(r.amount.toString()) : 0n)
+    }
+  }
+  const pay = async (i, signatures) => {
+    signatures.push((await operator.settle(new BN(i))).tx)
+    paid += i ? payment - obligation : obligation
+    await reserves(0n)
+    await assert.rejects(settle(i, last).rpc(), /InvalidWithdrawalAccount/)
+  }
+  const frozen = /AccountFrozen|Account is frozen|0x11/
   const roll = async (cycle, expectedOperations, rebate, payment = 0n) => {
     await deposit(cycle < 3 ? [founder] : roster)
     const before = await state()
     assert(before.currentCycle.eqn(cycle))
-    const snapshots = () => Promise.all([ata(first), ata(last), ata(recipient), vault].map(balance))
-    const [firstBefore, lastBefore, recipientBefore, vaultBefore] = await snapshots()
-    const starterSol = await rpc.getBalance(first.publicKey)
-    const signatures = await prepareRollover(begin, pool, before, first)
-    const prepared = await read()
-    assert.equal(await balance(ata(recipient)) - recipientBefore, payment)
-    assert.equal(await balance(ata(first)), firstBefore)
-    if (cycle >= 3) {
-      assert(prepared.plannedOperations.eqn(expectedOperations))
-      assert(prepared.reservedRebate.eq(amount(rebate)))
-    }
-    const batch = (wallet, members, retry = false) => client(wallet).methods.rollCycle().accounts({
-      pool, vault, progress, cranker: wallet.publicKey, cycleElectorate: pda('cycle-electorate', pool, before.currentCycle),
-    }).remainingAccounts(members.map(signer => meta(member(signer))))
-      .preInstructions(retry ? [ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 })] : []).rpc()
-    const members = cycle < 2 ? [founder] : roster
-    if (split && cycle === 6) {
-      signatures.push(await batch(first, members.slice(0, 1)))
-      const partial = await read()
-      assert(partial.active && partial.pendingOperations.eqn(expectedOperations - 3))
-      await assert.rejects(batch(last, members.slice(1)), /IncompleteMemberList/)
-      assert((await read()).pendingOperations.eq(partial.pendingOperations))
-      signatures.push(await batch(last, members)) // includes retained predecessor
-    } else {
-      signatures.push(await batch(first, members))
-    }
-    assert((await rpc.getBalance(first.publicKey)) < starterSol)
-    assert.equal(await balance(ata(last)), lastBefore)
-    if (rebate > 0n) {
-      const pending = await read()
-      assert.deepEqual(pending.phase, { completion: {} })
-      assert(pending.pendingOperations.eqn(expectedOperations))
-      if (cycle === 6) {
-        const wrong = complete.methods.rollCycle().accounts({
-          pool, vault, progress, cranker: last.publicKey, cycleElectorate: pda('cycle-electorate', pool, new BN(cycle + 1)),
-        }).remainingAccounts([meta(ata(first)), meta(TOKEN_PROGRAM_ID, false)])
-        await assert.rejects(wrong.rpc(), /InvalidWithdrawalAccount/)
-        assert((await read()).reservedRebate.eq(amount(rebate)))
+    const [vaultBefore, recipientBefore, otherBefore, firstBefore, lastBefore] = await balances()
+    const signatures = []
+    let publisher
+    for (let step = 0; step < 100; step++) {
+      publisher = step % 2 ? last : first
+      const signer = publisher === first ? begin : complete
+      const bank = await readState(signer, pool)
+      const { expected, progress: checkpoint } = bank
+      const { phase, owner, transition } = expected
+      phases.add(Object.keys(phase)[0])
+      const replay = () => {
+        const previous = publisher === first ? last : first
+        return rollBatch({ ...bank, program: client(previous) }, previous.publicKey, [], false).rpc()
       }
+      if (owner.rollover) {
+        const committed = await state()
+        assert(committed.currentCycle.eqn(cycle))
+        assert.equal(committed.memberCount, before.memberCount)
+        assert(committed.rebateRate.eq(before.rebateRate))
+        if (cycle === 6 && split && phase.members && checkpoint.plannedOperations != null) {
+          const links = await memberAccounts(bank, 1)
+          if (links.length === 2) {
+            await assert.rejects(rollBatch(bank, publisher.publicKey, links.slice(1), false).rpc(), /IncompleteMemberList/)
+          }
+        }
+        if (cycle === 6 && phase.budget) {
+          assert(committed.withdrawalReserve.isZero() && (await guard()).outstanding.isZero())
+        }
+        if (cycle === 6 && !paid && phase.budgetResults && checkpoint.workCursor.isZero()) {
+          await reserves(0n)
+          // The second instruction fails after the first SPL transfer. Both
+          // the transfer and all writes to the payment journal must revert.
+          await freezeAccount(rpc, admin, ata(other), mint, admin)
+          const snapshot = await journal()
+          await assert.rejects(settle(1).rpc(), frozen)
+          assert.deepEqual(await journal(), snapshot)
+          const tx = new Transaction().add(await settle(0).instruction(), await settle(1).instruction())
+          const signature = await rpc.sendTransaction(tx, [first], { skipPreflight: true })
+          const failure = await rpc.confirmTransaction(signature, 'confirmed')
+          assert.deepEqual(failure.value.err, { InstructionError: [1, { Custom: 17 }] }) // SPL AccountFrozen
+          const failed = await rpc.getTransaction(signature, { commitment: 'confirmed' })
+          assert(failed.meta.logMessages.includes(`Program ${program.programId} success`))
+          assert.deepEqual(await journal(), snapshot)
+          if (split) {
+            await pay(0, signatures)
+            await assert.rejects(replay(), /InvalidRolloverProgress/)
+            continue
+          }
+        }
+        if (phase.completion) {
+          assert(checkpoint.pendingOperations.eqn(expectedOperations))
+          assert(checkpoint.reservedRebate.eq(amount(rebate)))
+          await assert.rejects(deposit([founder]), /CycleRollRequired/)
+          if (rebate) {
+            const snapshot = await raw([pool, control, progress, vault, pda('rebate', pool, transition)])
+            await assert.rejects(replay(), /InvalidWithdrawalAccount/)
+            assert.deepEqual(await raw([pool, control, progress, vault, pda('rebate', pool, transition)]), snapshot)
+            await freezeAccount(rpc, admin, ata(publisher), mint, admin)
+          }
+        }
+      }
+      const result = await runRollover(signer, pool, before, publisher, { maxBatches: 1, chunkSize: split ? 1 : 20 })
+      assert.deepEqual(result.errors, [])
+      assert.equal(result.txs.length + result.inventoryTxs.length, 1)
+      signatures.push(...result.txs, ...result.inventoryTxs)
+      if (result.published) {
+        assert(phase.completion)
+        await assert.rejects(replay(), /ConstraintSeeds/)
+        break
+      }
+      if (owner.rollover && !phase.proposals) await assert.rejects(replay(), /InvalidRolloverProgress/)
     }
-    const completion = await finishWithdrawalOutcomes(complete, pool, last)
-    assert.equal(completion.length, rebate === 0n ? 0 : 1)
-    signatures.push(...completion)
-    assert.deepEqual(await finishWithdrawalOutcomes(begin, pool, first), [])
     const recorded = await read()
     assert(!recorded.active && recorded.lastCompletedCycle.eqn(cycle))
-    assert(recorded.lastCompletedOperations.eqn(expectedOperations))
-    assert(recorded.lastRebatePaid.eq(amount(rebate)))
+    operations.push(recorded.lastCompletedOperations.toNumber())
+    assert.equal(operations.at(-1), expectedOperations)
+    assert((await state()).currentCycle.eqn(cycle + 1))
     assert.equal(await rpc.getBalance(pool), poolSol)
-    assert.deepEqual(await snapshots(), [firstBefore, lastBefore + rebate, recipientBefore + payment, vaultBefore - payment - rebate])
+    assert.equal(await balance(ata(first)), firstBefore)
+    assert.equal(await balance(ata(last)), lastBefore)
+    if (payment) await reserves(rebate)
+    if (rebate) {
+      const transition = new BN(cycle + 1)
+      const destination = ata(publisher)
+      await assert.rejects(operator.collect(transition, ata(publisher === first ? last : first)), /RecipientMismatch/)
+      await assert.rejects(operator.collect(transition, destination), frozen)
+      assert((await guard()).rebateReserve.eq(amount(rebate)))
+      await thawAccount(rpc, admin, destination, mint, admin)
+      signatures.push((await operator.collect(transition, destination)).tx)
+      await assert.rejects(operator.collect(transition, destination), /No unpaid rebate/)
+    }
+    assert((await read()).lastRebatePaid.eq(amount(rebate)))
+    if (payment) {
+      await reserves(0n)
+      await thawAccount(rpc, admin, ata(other), mint, admin)
+      await pay(1, signatures)
+      if (!split) await pay(0, signatures)
+    }
+    assert.deepEqual(await balances(), [vaultBefore - payment - rebate, recipientBefore + (payment ? obligation : 0n),
+      otherBefore + (payment ? payment - obligation : 0n), firstBefore + (publisher === first ? rebate : 0n),
+      lastBefore + (publisher === last ? rebate : 0n)])
     if (cycle === 6) {
       // Every transaction in the boundary, including both transfers, has
       // precisely one signer, a wallet without a member account.
@@ -169,8 +270,6 @@ async function run(split, affordable) {
         assert(payer.equals(first.publicKey) || payer.equals(last.publicKey))
         assert(tx.meta.preBalances[0] - tx.meta.postBalances[0] >= tx.meta.fee)
       }
-      await assert.rejects(batch(last, members, true), /ConstraintSeeds/)
-      assert.equal(await balance(ata(last)), lastBefore + rebate)
       for (const wallet of [first, last]) assert.equal(await rpc.getAccountInfo(member(wallet)), null)
     }
   }
@@ -199,7 +298,7 @@ async function run(split, affordable) {
   const available = BigInt((await state()).totalConferredCapital.toString()) + 6n * obligation - rate * 4n - cap
   const payment = affordable ? 25_000_000n : available - (cap - 1n)
   const recipientStart = await balance(ata(recipient))
-  const requests = [await request(10_000_000n, true), await request(payment - 10_000_000n, true)]
+  const requests = [await request(10_000_000n, true), await request(payment - 10_000_000n, true, other)]
   const approvals = []
   for (const key of requests) approvals.push(await propose({ approveWithdrawal: { request: key } }))
   const limit = await propose({ setSpenderLimit: { member: member(requester), cap: amount(2_000_000n) } })
@@ -221,7 +320,7 @@ async function run(split, affordable) {
   await roll(6, 8, reward, payment)
   assert.deepEqual((await program.account.proposal.fetch(unrelated)).state, { rejected: {} })
   for (const proposal of [...approvals, limit]) assert.deepEqual((await program.account.proposal.fetch(proposal)).state, { executed: {} })
-  assert.equal(await balance(ata(recipient)) - recipientStart, payment)
+  assert.equal(await balance(ata(recipient)) - recipientStart, obligation)
   const confirmed = await read()
   assert.equal(BigInt(confirmed.spendable.toString()), available)
   const cycle = allowance(7)
@@ -237,11 +336,23 @@ async function run(split, affordable) {
   assert.equal((await read()).lastRebatePaid.toString(), String(reward))
   assert.equal(await rpc.getBalance(pool), poolSol)
   console.log({ pool: pool.toBase58(), split, operations: confirmed.lastCompletedOperations.toNumber(), payment, reward })
-  return [confirmed.lastCompletedOperations.toNumber(), payment, reward, (await state()).cumulativeBenefitPerMember.toString()]
+  const [cash, one, two, a, b] = await balances()
+  const final = await state()
+  for (const phase of ['proposals', 'actions', 'budget', 'budgetResults', 'members', 'completion']) {
+    assert(phases.has(phase), `Did not interrupt ${phase}`)
+  }
+  if (split) assert(phases.has('planning'))
+  return { operations, cash, one: one - initial[1], two: two - initial[2], rewards: a + b - initial[3] - initial[4],
+    reserve: final.withdrawalReserve.toString(), benefit: final.cumulativeBenefitPerMember.toString(),
+    capital: final.totalConferredCapital.toString() }
 }
 
-const single = await run(false, true)
-const split = await run(true, true)
+// Allocate the global pool IDs serially, then run isolated wallets in parallel.
+const cases = [await setup(), await setup(), await setup(), await setup()]
+const [single, split, short, shortSplit] = await Promise.all([
+  run(cases[0], false, true), run(cases[1], true, true),
+  run(cases[2], false, false), run(cases[3], true, false),
+])
 assert.deepEqual(single, split)
-await run(true, false)
+assert.deepEqual(short, shortSplit)
 console.log('Localnet production rollover passed with a capped rebate and a one-unit shortfall.')
