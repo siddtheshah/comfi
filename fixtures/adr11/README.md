@@ -49,6 +49,10 @@ migration instructions out of the deployed program.
 
 ## Retained state
 
+The [ADR 0012 gate](../adr12/README.md#gate-for-retained-deployments)
+also applies. Keep the creator exit and verify every reward vault before
+considering an upgrade.
+
 The 665-byte Pool and 317-byte Member layouts cannot be used with these
 clients. Never pad records or infer missing approvals from balances.
 The closure-only migration instruction cannot perform a general upgrade.

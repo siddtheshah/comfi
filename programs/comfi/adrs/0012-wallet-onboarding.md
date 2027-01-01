@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted on 2027-01-01. Implementation pending. This decision supersedes the
+Accepted on 2027-01-01. Implemented and [verified on isolated localnet](0012-verification.md)
+on `next-release`. Profile creation and linking remain testing-only.
+Upgrades to retained deployments are blocked. This decision supersedes the
 USDC enrollment incentive in [ADR 0008](0008-wallet-funding-and-onboarding.md)
 and [ADR 0009](0009-execution-and-fee-payers.md). It preserves the member fee
 model and [ADR 0011 settlement rules](0011-rollover-liveness.md).
@@ -71,7 +73,7 @@ Rollover rebates and automation rewards remain governed separately.
 ### Retirement and existing funds
 
 1. Inventory retained deployments, program versions, budgets, vault balances
-   and outstanding creator claims. Use the [deployment inventory](../../../fixtures/adr11/README.md)
+   and outstanding creator claims. Use the [deployment inventory](../../../fixtures/adr12/README.md)
    as a starting point. Record unknowns separately from verified zero balances.
 2. Stop new budget funding and sponsored joins together. Fresh deployments
    omit the reward path. On retained deployments preserve creator cancellation
@@ -121,7 +123,11 @@ imports, route callers and scripts found no independent consumer. Ordinary
 count and cap directly. [Deposit history](../../../apps/web/src/deposit-history.ts)
 still reads prior sponsored joins and counts only the member’s initial deposit.
 
-Current [browser wallet](../../../apps/web/src/in-browser-wallet.ts) and
-[localnet profile setup](../../../apps/web/src/UserAccountPanel.tsx) are
-separate. Only [creator recovery](../src/enrollment.rs) remains from the reward
-path. See the [inventory and deployment gate](../../../fixtures/adr12/README.md). Track implementation and verification in the [backlog](../../../TASKLIST.md#adr-0012-implementation-scope).
+[Localnet onboarding](../../../apps/web/src/UserAccountPanel.tsx) uses
+[resumable wallet setup](../../../apps/web/src/app-setup.ts) and the
+[profile client](../../../apps/web/src/user-account.ts). The
+[testing program](../../user-account/README.md) uses a software authenticator.
+Pool actions remain independent. The reward path retains only
+[creator recovery](../src/enrollment.rs). See the
+[inventory and deployment gate](../../../fixtures/adr12/README.md) and
+[work plan](../../../TASKLIST.md#adr-0012-implementation-scope).

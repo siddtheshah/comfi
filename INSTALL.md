@@ -156,6 +156,10 @@ npm run localnet:start
 
 ### Rehearse program upgrades
 
+**Do not upgrade or reset a retained ledger.** The [deployment gate](fixtures/adr12/README.md#gate-for-retained-deployments)
+requires separate evidence for every retained deployment. These rehearsals use
+synthetic accounts and cannot clear that gate.
+
 With workspace dependencies installed, run:
 
 ```bash

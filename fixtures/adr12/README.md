@@ -4,7 +4,7 @@
 covers the [recorded deployments](../adr11/README.md). No retained reward
 budget was identified. **Keep cancellation available on any unverified
 ledger.** This inventory authorizes neither an upgrade nor removal of a
-creator exit. F1 remains open.
+creator exit. [F1](../../ISSUES.md) remains open for unresolved deployments.
 
 ## Archived devnet
 
@@ -61,7 +61,15 @@ any change in version, count, account type or balance before replacing evidence.
 
 ## Gate for retained deployments
 
-Before removing an exit, repeat the inventory against a finalized snapshot
+**Blocked for every retained ledger.** Keep the current binary, ledger and
+keys available. Do not reset a retained validator or promote an upgrade
+from the [localnet verification](../../programs/comfi/adrs/0012-verification.md).
+The release checks compare a freshly generated IDL to the fixture
+(`npm run check:idl`) and require the creator exit in the
+[fixture tests](../../scripts/adr12-inventory.test.mjs) (`npm test`).
+These checks cannot enforce the gate on an operator using a separate CLI.
+
+Before any retained upgrade, repeat the inventory against a finalized snapshot
 of that deployment and identify the source layout. For each budget lifetime
 verify pool creator, PDA and bump, recorded vault, SPL owner program, token
 authority, mint and actual amount. Check closed and reopened addresses against
@@ -70,7 +78,12 @@ credits (including unsolicited transfers) to successful rewards plus returns
 to creator-owned accounts plus closing amount. Count each transfer once by
 signature and instruction index. Track SOL rent separately. Missing history,
 an orphan vault, an inaccessible ledger or any difference blocks retirement
-there. Preserve evidence and creator recovery under task 12.02.
+there. Rehearse the actual deployed layout, migration and rollback on an
+isolated copy. Verify creator recovery with that deployment's accounts,
+including under closure, and reconcile pool liabilities, refunds and vault
+balances before and after migration. Preserve a usable exit until all claims
+are paid and all reward vaults and budgets are closed. Require a separate
+deployment decision with the reviewed evidence and exact binary identity.
 
 ## Creator recovery check (12.02)
 

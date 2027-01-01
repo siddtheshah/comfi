@@ -30,9 +30,9 @@ This monorepo is organized into the following packages and services:
 
 ---
 
-**Pre-mainnet development.** No ComFi pools have been deployed on mainnet. Use fresh deployments and regenerate localnet or devnet fixtures when pool account layouts change. See the [ADR 0011 deployment inventory and compatibility checks](fixtures/adr11/README.md) before upgrading any program.
+**Pre-mainnet development.** The repository records no mainnet pools. Use fresh, disposable local ledgers for development. **Retained upgrades are blocked.** See the [ADR 0012 release checks](programs/comfi/adrs/0012-verification.md) and [deployment gate](fixtures/adr12/README.md#gate-for-retained-deployments) before considering a migration.
 
-The [existing devnet contracts](fixtures/devnet/README.md) are obsolete. Use a fresh localnet deployment for ADR 0011.
+The [existing devnet contracts](fixtures/devnet/README.md) are obsolete. Use a fresh localnet deployment for ADRs 0011 and 0012.
 
 ## Installation & Setup
 

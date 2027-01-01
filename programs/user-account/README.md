@@ -24,7 +24,7 @@ npm run user-account:test-workflow
 npm run user-account:test-production
 ```
 
-Deployment tests use loopback RPC port **18899**, faucet 18900, and validator ports 19000–19030. `USER_ACCOUNT_RPC_PORT` may override the RPC port. They refuse to replace an existing validator, create a temporary ledger/payer, and stop their own validator on exit. Successful tests remove the temporary files; failures retain a validator log and print its path. They do not initialize USDC, pools, or global ComFi configuration. `anchor build --program-name user_account` selects this program explicitly. The existing pool localnet setup selects `comfi` explicitly so adding a second workspace program does not change what that script deploys.
+Deployment tests use loopback RPC port **18899**, WebSocket 18900, faucet 18901, and validator ports 19000–19030. `USER_ACCOUNT_RPC_PORT` may override the RPC port. They refuse to replace an existing validator, create a temporary ledger/payer, and stop their own validator on exit. Successful tests remove the temporary files; failures retain a validator log and print its path. They do not initialize USDC, pools, or global ComFi configuration. `anchor build --program-name user_account` selects this program explicitly. The existing pool localnet setup selects `comfi` explicitly so adding a second workspace program does not change what that script deploys.
 
 For a separately running local validator with this **testing** binary already deployed:
 
@@ -53,9 +53,9 @@ npm run user-account:localnet
 # In a second terminal, run the web app command printed by the setup script.
 ```
 
-Open **User account** in the sidebar. Select **Use ComFi base wallet**, or connect Phantom/Backpack through **ComFi Wallet**. Fund the base wallet with local SOL (the ComFi wallet's **Request 1 SOL** button is available); it signs and pays transaction fees and account rent. The mock identity cannot create or update a UserAccount.
+Open **User account** in the sidebar. Select **Create ComFi wallet** and **Download wallet key** before funding, select **Use ComFi base wallet** for an existing key, or connect Phantom/Backpack through **ComFi Wallet**. Keep the downloaded wallet key private and offline. It is unencrypted and separate from the encrypted profile backup. Fund the base wallet with local SOL for transaction fees and account rent. The mock identity cannot create or update a UserAccount.
 
-Choose and confirm a browser passcode of 8–128 characters, then select **Create UserAccount**. The UI verifies the resulting account and both active links from confirmed chain state. Enter a profile label and your passcode, then select **Send test update**. This writes `SHA-256(UTF-8(label))` to the existing `profile_reference` field and increments `next_sequence`. The UI displays the account address, reference, sequence, and confirmed transaction signature. After reloading, choose the same base wallet and **Load account** with your passcode.
+Choose and confirm a browser passcode of 8–128 characters, then select **Create UserAccount**. Verify the network, profile, wallet and payer before selecting **Approve profile link**. The UI verifies the resulting account and both active links from confirmed chain state. Enter a profile label and your passcode, then select **Send test update**. This writes `SHA-256(UTF-8(label))` to the existing `profile_reference` field and increments `next_sequence`. The UI displays the account address, reference, sequence, and confirmed transaction signature. After reloading, choose the same base wallet and **Load account** with your passcode.
 
 The browser generates a random P-256 signing key and encrypts its private JWK, credential ID, creation nonce, and stable user ID with AES-256-GCM. A random 16-byte salt, random 12-byte IV, and PBKDF2-SHA-256 with 600,000 iterations protect the encrypted record. Authenticated associated data binds it to the program, localnet genesis hash, and exact base-wallet address. Only the encrypted record is saved to localStorage. The passcode is cleared after each action, and decrypted keys are scoped to the action.
 
@@ -74,8 +74,12 @@ values and the payer before approval. Connecting, switching and restoring
 wallets must never invoke this action. Require `link-external` consent for a
 specific external wallet. For a new app wallet, `create-app-wallet` approval
 includes attaching it to the chosen profile. Keep the same backed-up wallet
-and encrypted authenticator through retries. UI integration is tracked in
-[12.06](../../TASKLIST.md).
+and encrypted authenticator through retries.
+
+For an existing profile, load it with the original base wallet, select
+the wallet to add and choose **Review wallet link**. If interrupted, use
+**Resume ComFi wallet** with that same profile. See the
+[localnet checks](../comfi/adrs/0012-verification.md).
 
 Creation uses the initial wallet as fee payer and creates the first link
 atomically. To add a wallet, the client uses an existing linked wallet as
