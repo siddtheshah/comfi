@@ -2,7 +2,7 @@ use anchor_lang::prelude::*;
 
 pub mod automation;
 pub mod deployer;
-pub mod enrollment;
+mod enrollment;
 pub mod pool;
 pub mod rollover;
 mod ballot;
@@ -100,20 +100,8 @@ pub mod comfi {
         pool::pool_handlers::join_pool(ctx, args)
     }
 
-    pub fn fund_enrollment(
-        ctx: Context<FundEnrollment>,
-        slots: u32,
-        reward_usdc: u64,
-    ) -> Result<()> {
-        enrollment::fund(ctx, slots, reward_usdc)
-    }
-
     pub fn cancel_enrollment(ctx: Context<CancelEnrollment>) -> Result<()> {
         enrollment::cancel(ctx)
-    }
-
-    pub fn sponsored_join_pool(ctx: Context<SponsoredJoinPool>, args: JoinPoolArgs) -> Result<()> {
-        enrollment::join(ctx, args)
     }
 
     pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
@@ -473,12 +461,8 @@ pub enum ComfiError {
     ClosureClaimsAlreadyInitialized,
     #[msg("Finish tallying positive closure claims before claiming a refund.")]
     ClosureClaimsNotTallied,
-    #[msg("Invalid enrollment budget or slot count.")]
-    InvalidEnrollmentBudget,
-    #[msg("No sponsored enrollment slots remain.")]
-    EnrollmentExhausted,
     #[msg("Rollover proposal account does not match its program, pool or proposal ID.")]
-    InvalidRolloverProposal,
+    InvalidRolloverProposal = 66, // Keep retired error codes 6064 and 6065 unused.
     #[msg("Rollover progress or inventory page does not match the expected pool and cursor.")]
     InvalidRolloverProgress,
     #[msg("Index all new proposals before starting member rollover.")]

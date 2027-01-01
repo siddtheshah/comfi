@@ -116,5 +116,5 @@ wallet recovery and resumable profile linking.
 
 Current [browser wallet](../../../apps/web/src/in-browser-wallet.ts) and
 [localnet profile setup](../../../apps/web/src/UserAccountPanel.tsx) are
-separate. The [legacy reward path](../src/enrollment.rs) remains in the
-program. Track implementation and verification in the [backlog](../../../TASKLIST.md#adr-0012-implementation-scope).
+separate. Only [creator recovery](../src/enrollment.rs) remains from the reward
+path. See the [inventory and deployment gate](../../../fixtures/adr12/README.md). Track implementation and verification in the [backlog](../../../TASKLIST.md#adr-0012-implementation-scope).

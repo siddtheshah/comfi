@@ -1,4 +1,4 @@
-use anchor_lang::prelude::*;
+use anchor_lang::{prelude::*, system_program};
 use anchor_spl::token::{self, Token, TokenAccount, Transfer};
 use crate::deployer::GlobalConfig;
 use crate::{AutomationInstallation, ComfiError, RolloverProgress};
@@ -1776,7 +1776,7 @@ pub struct WithdrawalArgs {
     pub requires_proposal: bool,
 }
 
-pub(crate) fn validate_invitation(
+fn validate_invitation(
     pool: &Account<Pool>,
     proposal: &Proposal,
     inviter: &Member,
@@ -1820,7 +1820,7 @@ pub(crate) fn validate_inviter(
     Ok(candidate_wallet)
 }
 
-pub(crate) fn complete_invitation(
+fn complete_invitation(
     proposal: &mut Proposal,
     inviter: &mut Member,
     candidate: &mut Member,
@@ -1839,7 +1839,7 @@ pub(crate) fn complete_invitation(
     Ok(())
 }
 
-pub(crate) fn validate_join(pool: &Pool, args: &JoinPoolArgs) -> Result<()> {
+fn validate_join(pool: &Pool, args: &JoinPoolArgs) -> Result<()> {
     pool.ensure_not_closing()?;
     pool.ensure_not_locked()?;
     pool.ensure_cycle_current()?;
@@ -1864,7 +1864,7 @@ pub(crate) fn validate_join(pool: &Pool, args: &JoinPoolArgs) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn record_join(
+fn record_join(
     pool: &mut Account<Pool>,
     member_key: Pubkey,
     wallet: Pubkey,
@@ -3468,6 +3468,52 @@ pub fn execute_admit_member(ctx: Context<ExecuteAdmitMember>) -> Result<()> {
     )
 }
 
+fn create_member_account<'info>(
+    payer: AccountInfo<'info>,
+    member: AccountInfo<'info>,
+    pool: Pubkey,
+    user: Pubkey,
+    bump: u8,
+) -> Result<()> {
+    let seeds: &[&[u8]] = &[b"member", pool.as_ref(), user.as_ref(), &[bump]];
+    let rent = Rent::get()?
+        .minimum_balance(Member::SPACE)
+        .saturating_sub(member.lamports());
+    if rent > 0 {
+        system_program::transfer(
+            CpiContext::new(
+                system_program::ID,
+                system_program::Transfer {
+                    from: payer.clone(),
+                    to: member.clone(),
+                },
+            ),
+            rent,
+        )?;
+    }
+    system_program::allocate(
+        CpiContext::new_with_signer(
+            system_program::ID,
+            system_program::Allocate {
+                account_to_allocate: member.clone(),
+            },
+            &[seeds],
+        ),
+        Member::SPACE as u64,
+    )?;
+    system_program::assign(
+        CpiContext::new_with_signer(
+            system_program::ID,
+            system_program::Assign {
+                account_to_assign: member.clone(),
+            },
+            &[seeds],
+        ),
+        &crate::ID,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn admit_candidate<'info>(
     pool: &mut Account<'info, Pool>,
     proposal: &mut Proposal,
@@ -3495,7 +3541,7 @@ pub(crate) fn admit_candidate<'info>(
         ComfiError::Unauthorized
     );
 
-    crate::enrollment::create_member_account(
+    create_member_account(
         payer,
         candidate_info.clone(),
         pool.key(),

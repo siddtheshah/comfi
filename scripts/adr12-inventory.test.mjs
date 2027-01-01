@@ -87,3 +87,14 @@ test('ADR 11 local capture contains no enrollment accounts, including under othe
     assert.notEqual(tag, discriminator('SponsoredEnrollment'))
   }
 })
+
+test('release IDL retains the creator exit and ordinary admissions without reward commitments', () => {
+  const idl = fixture('adr11/comfi.json')
+  const instructions = new Set(idl.instructions.map(i => i.name))
+  for (const name of ['cancel_enrollment', 'join_pool', 'execute_admit_member']) assert(instructions.has(name), name)
+  for (const name of ['fund_enrollment', 'sponsored_join_pool']) assert(!instructions.has(name), name)
+  assert(idl.accounts.some(a => a.name === 'EnrollmentBudget'))
+  assert(![...idl.accounts, ...idl.types].some(a => a.name === 'SponsoredEnrollment'))
+  assert(!idl.errors.some(e => e.code === 6064 || e.code === 6065))
+  assert.equal(idl.errors.find(e => e.name === 'InvalidRolloverProposal').code, 6066)
+})

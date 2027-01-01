@@ -8,7 +8,7 @@ import anchor from '@coral-xyz/anchor'
 import BN from 'bn.js'
 import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
 import {
-  createAssociatedTokenAccountInstruction, createMintToInstruction,
+  ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_PROGRAM_ID, createAssociatedTokenAccountInstruction, createMintToInstruction,
   getAssociatedTokenAddressSync, freezeAccount, thawAccount, createMint, createAssociatedTokenAccount,
 } from '@solana/spl-token'
 import { selectMemberImage } from '../extensions/comfi-mcp/src/rollover.ts'
@@ -309,8 +309,8 @@ async function seedPartial(f) {
   await f.elect()
 }
 
-async function seedRoster(f, eviction) {
-  const { pool, vault, member } = f
+async function admitRoster(f) {
+  const { member } = f
   const admits = []
   for (const w of [peer, small]) admits.push(await f.propose({
     admitMember: { candidateWallet: w.publicKey, vouchedBy: creator.publicKey },
@@ -321,6 +321,12 @@ async function seedRoster(f, eviction) {
     await f.roll()
   }
   assert.equal((await f.state()).memberCount, 3)
+  for (const w of [peer, small]) assert((await publishedMember(f, w)).vouchedBy.equals(creator.publicKey))
+}
+
+async function seedRoster(f, eviction) {
+  const { pool, vault, member } = f
+  await admitRoster(f)
   await f.deposit()
   await f.deposit(peer)
   await f.roll()
@@ -517,6 +523,54 @@ async function verifyRoster(f, eviction, reverse) {
   console.log(eviction ? 'Eviction escrow' : 'Exited member and senior surplus', reverse ? 'senior first' : 'junior first')
 }
 
+// Replay the pre-retirement wire format. Require dispatch failure even when
+// the legacy accounts exist and the candidate could otherwise join.
+async function rejectReward(f, { budget, budgetVault }, funding) {
+  const receipt = pda('sponsored_enrollment', peer.publicKey)
+  const signer = funding ? creator : peer
+  const accounts = funding
+    ? [meta(f.pool, false), meta(ata(creator))]
+    : [meta(f.pool), meta(ata(peer)), meta(f.vault), meta(f.member(peer)), meta(receipt)]
+  const keys = [
+    { ...meta(signer.publicKey), isSigner: true }, meta(global, false), ...accounts,
+    meta(budget), meta(budgetVault), meta(mint, false), meta(TOKEN_PROGRAM_ID, false),
+    meta(ASSOCIATED_TOKEN_PROGRAM_ID, false), meta(SystemProgram.programId, false),
+  ]
+  // Anchor represents absent optional proposal and inviter by the program ID.
+  if (!funding) keys.push(meta(program.programId, false), meta(program.programId, false))
+  const amount = units(1).toArrayLike(Buffer, 'le', 8)
+  const data = funding
+    ? Buffer.from([201, 174, 26, 31, 216, 128, 90, 207, 1, 0, 0, 0, ...amount])
+    : Buffer.from([175, 77, 215, 6, 158, 231, 122, 100, ...amount, ...zeros, ...zeros])
+  const snapshot = () => rpc.getMultipleAccountsInfo(keys.filter(k => k.isWritable).map(k => k.pubkey))
+  const before = await snapshot()
+  const tx = new Transaction().add({ programId: program.programId, keys, data })
+  await assert.rejects(provider.sendAndConfirm(tx, [signer]), /InstructionFallbackNotFound|custom program error: 0x65\b/)
+  assert.deepEqual(await snapshot(), before)
+}
+
+const joinPool = (f, initialDeposit) => program.methods.joinPool({
+  initialDeposit, aliasHash: zeros, encryptionPublicKey: zeros,
+}).accounts({
+  user: peer.publicKey, global, pool: f.pool, userUsdc: ata(peer), vault: f.vault, member: f.member(peer),
+}).signers([peer]).rpc()
+
+async function verifyOpenAdmission(f, addresses) {
+  await rejectReward(f, addresses, false)
+  await assert.rejects(joinPool(f, new BN(1)), /DepositBelowMinimum/)
+  const before = await balance(ata(peer))
+  const capital = await balance(f.vault)
+  const reward = await balance(addresses.budgetVault)
+  await joinPool(f, units(1))
+  assert.equal(await balance(ata(peer)), before - 1_000_000n)
+  assert.equal(await balance(f.vault), capital + 1_000_000n)
+  assert.equal(await balance(addresses.budgetVault), reward)
+  assert.equal(await rpc.getAccountInfo(pda('sponsored_enrollment', peer.publicKey)), null)
+  assert.equal((await f.state()).memberCount, 2)
+  assert.equal((await publishedMember(f, peer)).vouchedBy, null)
+  console.log('Verified retired instructions and member-funded open admission')
+}
+
 // Seed historical accounts directly in the next isolated genesis so recovery
 // remains testable when fresh deployments can no longer fund a budget.
 async function enrollmentRecovery() {
@@ -532,6 +586,10 @@ async function enrollmentRecovery() {
     for (const name of scenarios) {
       const f = await create()
       const { budget, bump, budgetVault } = addresses(f.pool)
+      if (name === 'ordinary') {
+        await rejectReward(f, { budget, budgetVault }, true)
+        edits.push([f.pool, 'pool', p => { p.admissionMode = { open: {} } }])
+      }
       const slots = name === 'empty' ? 0 : 1
       const tx = new Transaction().add(createAssociatedTokenAccountInstruction(admin.publicKey, budgetVault, budget, mint))
       // Include an extra credit above the face value of the remaining slot.
@@ -564,6 +622,7 @@ async function enrollmentRecovery() {
     const amount = name === 'empty' ? 0n : 1_000_007n
     const before = await balance(ata(creator))
     if (name === 'ordinary') {
+      await verifyOpenAdmission(f, { budget, budgetVault })
       const otherMint = await createMint(rpc, admin, admin.publicKey, null, 6)
       const wrongMint = await createAssociatedTokenAccount(rpc, admin, otherMint, creator.publicKey)
       await assert.rejects(cancel(peer), /ConstraintHasOne/)
@@ -605,6 +664,10 @@ async function enrollmentRecovery() {
     assert.deepEqual(await protectedState(), guard)
     console.log('Verified creator recovery', name, amount)
   }
+  const vouched = await create()
+  await assert.rejects(joinPool(vouched, units(1)), /AdmissionGated/)
+  await admitRoster(vouched)
+  console.log('Verified governance-approved vouched admission')
 }
 
 if (process.env.COMFI_TEST_RECOVERY === '1') {
