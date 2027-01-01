@@ -71,3 +71,18 @@ to creator-owned accounts plus closing amount. Count each transfer once by
 signature and instruction index. Track SOL rent separately. Missing history,
 an orphan vault, an inaccessible ledger or any difference blocks retirement
 there. Preserve evidence and creator recovery under task 12.02.
+
+## Creator recovery check (12.02)
+
+With the pinned tools, build reference_automations and a testing ComFi
+binary as in [the localnet runner](../../scripts/adr11-localnet.sh), then
+run `bash scripts/adr11-localnet.sh recovery`. The 2027-01-01 run on
+Solana 3.1.10 used synthetic legacy budgets on an isolated ledger. Each
+nonempty vault returned 1,000,007 atomic units (including seven above the
+slot value) to the creator. Both accounts closed and all rent returned for
+ordinary cancellation, an empty budget, immediate seal, publication handoff
+and expired recovery. A frozen destination left both accounts intact until
+thaw and retry. The checks compare pool, control, pool vault and member
+accounts byte for byte and reject premature or repeated cancellation.
+These results cover the tested program layout only. The deployment gate
+above still applies.

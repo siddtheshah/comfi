@@ -138,6 +138,7 @@ pub struct CancelEnrollment<'info> {
     #[account(
         mut,
         address = budget.vault @ ComfiError::InvalidVault,
+        constraint = budget_vault.owner == budget.key() @ ComfiError::InvalidVault,
         constraint = budget_vault.mint == global.usdc_mint @ ComfiError::WrongMint
     )]
     pub budget_vault: Box<Account<'info, TokenAccount>>,
@@ -145,7 +146,14 @@ pub struct CancelEnrollment<'info> {
 }
 
 pub fn cancel(ctx: Context<CancelEnrollment>) -> Result<()> {
-    ctx.accounts.pool.ensure_idle()?;
+    // The winning deadline stays pinned after handoff. Once the pool mirrors
+    // closure ownership, the separate creator vault owes no member notice.
+    let pool = &ctx.accounts.pool;
+    if pool.is_closing {
+        pool.ensure_unlocked()?;
+    } else {
+        pool.ensure_idle()?;
+    }
     let pool_key = ctx.accounts.pool.key();
     let seeds: &[&[u8]] = &[
         ENROLLMENT_BUDGET_SEED,

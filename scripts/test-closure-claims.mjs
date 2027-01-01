@@ -9,7 +9,7 @@ import BN from 'bn.js'
 import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
 import {
   createAssociatedTokenAccountInstruction, createMintToInstruction,
-  getAssociatedTokenAddressSync, freezeAccount, thawAccount,
+  getAssociatedTokenAddressSync, freezeAccount, thawAccount, createMint, createAssociatedTokenAccount,
 } from '@solana/spl-token'
 import { selectMemberImage } from '../extensions/comfi-mcp/src/rollover.ts'
 import { prepareClosureClaims } from '../apps/shared/closure-claims.ts'
@@ -458,7 +458,99 @@ async function verifyRoster(f, eviction, reverse) {
   console.log(eviction ? 'Eviction escrow' : 'Exited member and senior surplus', reverse ? 'senior first' : 'junior first')
 }
 
-if (stage === 0) {
+// Seed historical accounts directly in the next isolated genesis so recovery
+// remains testable when fresh deployments can no longer fund a budget.
+async function enrollmentRecovery() {
+  const scenarios = ['ordinary', 'empty', 'immediate', 'handoff', 'expired']
+  const addresses = pool => {
+    const [budget, bump] = PublicKey.findProgramAddressSync([Buffer.from('enrollment'), pool.toBuffer()], program.programId)
+    return { budget, bump, budgetVault: getAssociatedTokenAddressSync(mint, budget, true) }
+  }
+  if (!stage) {
+    const keys = [...external]
+    const edits = []
+    const budgets = []
+    for (const name of scenarios) {
+      const f = await create()
+      const { budget, bump, budgetVault } = addresses(f.pool)
+      const slots = name === 'empty' ? 0 : 1
+      const tx = new Transaction().add(createAssociatedTokenAccountInstruction(admin.publicKey, budgetVault, budget, mint))
+      // Include an extra credit above the face value of the remaining slot.
+      if (slots) tx.add(createMintToInstruction(mint, budgetVault, admin.publicKey, 1_000_007n))
+      await provider.sendAndConfirm(tx)
+      const data = await program.coder.accounts.encode('enrollmentBudget', {
+        pool: f.pool, vault: budgetVault, slots, rewardUsdc: units(1), bump,
+      })
+      budgets.push({ pubkey: budget.toBase58(), account: {
+        owner: program.programId.toBase58(), lamports: await rpc.getMinimumBalanceForRentExemption(data.length),
+        data: [data.toString('base64'), 'base64'], executable: false, rentEpoch: 0,
+      } })
+      keys.push(f.vault, budgetVault)
+      if (name === 'ordinary' || name === 'empty') continue
+      await f.elect()
+      edits.push(...await retime(f, { owed: name !== 'immediate', expired: name === 'expired', notice: 86400 }))
+    }
+    await saveGenesis(program, keys, edits)
+    for (const row of budgets) await writeFile(join(dir, 'seed-1', row.pubkey + '.json'), JSON.stringify(row), { flag: 'wx' })
+    return
+  }
+
+  for (const [id, name] of scenarios.entries()) {
+    const f = fixture(pda('pool', id))
+    const { budget, budgetVault } = addresses(f.pool)
+    const cancel = (signer = creator, overrides = {}, retry = false) => program.methods.cancelEnrollment().accounts({
+      global, pool: f.pool, creator: signer.publicKey, creatorUsdc: ata(signer), budget, budgetVault, ...overrides,
+    }).preInstructions(replayInstructions(retry)).signers([signer]).rpc()
+    const protectedState = () => rpc.getMultipleAccountsInfo([f.pool, f.control, f.vault, f.member(creator)])
+    const amount = name === 'empty' ? 0n : 1_000_007n
+    const before = await balance(ata(creator))
+    if (name === 'ordinary') {
+      const otherMint = await createMint(rpc, admin, admin.publicKey, null, 6)
+      const wrongMint = await createAssociatedTokenAccount(rpc, admin, otherMint, creator.publicKey)
+      await assert.rejects(cancel(peer), /ConstraintHasOne/)
+      await assert.rejects(cancel(creator, { creatorUsdc: ata(peer) }), /Unauthorized/)
+      await assert.rejects(cancel(creator, { creatorUsdc: wrongMint }), /WrongMint/)
+      await assert.rejects(cancel(creator, { budgetVault: f.vault }), /InvalidVault/)
+    } else if (name !== 'empty') {
+      await assert.rejects(cancel(), /ClosurePending/)
+      await f.finalize()
+      if (name !== 'immediate') {
+        assert((await f.guard()).queuedBoundary.eqn(1))
+        await assert.rejects(cancel(), /ClosurePending/)
+        if (name === 'expired') await f.recover(await f.checkpoint())
+        else {
+          await f.step(await f.checkpoint(), [f.member(creator)])
+          await assert.rejects(cancel(), /CycleRollRequired/)
+          await f.step(await f.checkpoint(), [f.member(creator)], peer)
+          await f.roll()
+        }
+      }
+      assert((await f.guard()).owner.closure && (await f.state()).isClosing)
+    }
+    const guard = await protectedState()
+    const accounts = [budget, budgetVault]
+    const funded = await rpc.getMultipleAccountsInfo(accounts)
+    assert.equal(await balance(budgetVault), amount)
+    if (name === 'immediate') {
+      await freezeAccount(rpc, admin, ata(creator), mint, admin)
+      await assert.rejects(cancel(), /0x11|AccountFrozen/)
+      assert.deepEqual(await rpc.getMultipleAccountsInfo(accounts), funded)
+      await thawAccount(rpc, admin, ata(creator), mint, admin)
+    }
+    const sol = await rpc.getBalance(creator.publicKey)
+    await cancel()
+    assert.equal(await rpc.getBalance(creator.publicKey) - sol, funded[0].lamports + funded[1].lamports)
+    assert.deepEqual(await rpc.getMultipleAccountsInfo(accounts), [null, null])
+    await assert.rejects(cancel(creator, {}, true), /AccountNotInitialized/)
+    assert.equal(await balance(ata(creator)) - before, amount)
+    assert.deepEqual(await protectedState(), guard)
+    console.log('Verified creator recovery', name, amount)
+  }
+}
+
+if (process.env.COMFI_TEST_RECOVERY === '1') {
+  await enrollmentRecovery()
+} else if (stage === 0) {
   await seedCases()
 } else {
   const pools = await load(join(dir, 'pools.json'))
