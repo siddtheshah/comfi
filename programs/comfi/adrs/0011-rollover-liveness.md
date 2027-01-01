@@ -343,6 +343,13 @@ proposal count. Closure settlement waits until closure owns the lock.
    approval. For legacy approvals honor the later of the original timelock
    and the remaining cycle delay converted at the frozen cycle duration,
    crediting time already served. No cycle advance is required.
+
+   If an automatic trigger coincides with a ballot, decide at publication.
+   An automatic seal before the winning deadline carries no ballot notice.
+   At or after that deadline the queued win governs, even if the automatic
+   trigger was staged earlier. A later vote or finalization can record the
+   ballot result but cannot change the sealed notice for either member
+   refunds or eviction escrow.
 4. Reconcile in permissionless batches from committed receipts and saved
    member state. Use a closure cursor over the committed roster and liability
    journal. Invalidate uncommitted spending authority and suppress successor

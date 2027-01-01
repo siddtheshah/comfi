@@ -330,7 +330,7 @@ impl ClosureBallot {
         approve: bool,
         now: i64,
         eligible: bool,
-        guard: &mut BallotGuard,
+        pool: &mut Pool,
     ) -> Result<()> {
         require!(
             self.result == BallotResult::Voting && now >= self.opened_at && now < self.deadline,
@@ -347,8 +347,10 @@ impl ClosureBallot {
         );
         let count = if approve { &mut self.yes } else { &mut self.no };
         *count = count.checked_add(1).ok_or(ComfiError::MathOverflow)?;
-        if self.passed() {
-            guard.winning_deadline = self.deadline;
+        // An outstanding ballot may finish voting after an automatic seal.
+        // Its historical result cannot change the governing closure notice.
+        if !pool.is_closing && self.passed() {
+            pool.ballot.winning_deadline = self.deadline;
         }
         *receipt = ClosureVote {
             schema: 1,
@@ -482,7 +484,7 @@ pub(crate) fn vote(ctx: Context<VoteClosure>, approve: bool) -> Result<()> {
         approve,
         Clock::get()?.unix_timestamp,
         eligible,
-        &mut a.pool.ballot,
+        &mut a.pool,
     )
 }
 
@@ -597,7 +599,7 @@ mod tests {
             true,
             w - 1,
             true,
-            &mut pool.ballot,
+            &mut pool,
         )?;
         assert!(!a.passed());
         pool.vote_threshold = 9000;
@@ -614,6 +616,24 @@ mod tests {
         b.validate(&pool, &c)?;
         assert_eq!((b.sequence, b.threshold_bps, b.opened_at), (2, 9000, w));
         assert_eq!(c.notice_end, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn threshold_crossing_after_an_automatic_seal_only_updates_the_ballot() -> Result<()> {
+        let (mut pool, mut c, opener) = fixture(1, 1);
+        let mut ballot = open_at(&mut pool, &mut c, None, opener, 1, 2, 0)?;
+        pool.enter_closure();
+        let mut receipt = ClosureVote::default();
+        let wallet = Pubkey::new_unique();
+        ballot.cast(&mut receipt, wallet, 3, true, 1, true, &mut pool)?;
+        assert_eq!(
+            ballot.cast(&mut receipt, wallet, 3, true, 2, true, &mut pool).unwrap_err(),
+            ComfiError::DuplicateClosureVote.into()
+        );
+        ballot.finalize(ballot.deadline + 1)?;
+        assert_eq!(ballot.result, BallotResult::Won);
+        assert_eq!(pool.ballot.winning_deadline, 0);
         Ok(())
     }
 
@@ -635,13 +655,13 @@ mod tests {
         let wallet = Pubkey::new_unique();
         let mut receipt = ClosureVote::default();
         assert_eq!(
-            a.cast(&mut receipt, wallet, 3, true, 0, false, &mut pool.ballot)
+            a.cast(&mut receipt, wallet, 3, true, 0, false, &mut pool)
                 .unwrap_err(),
             ComfiError::Unauthorized.into()
         );
-        a.cast(&mut receipt, wallet, 3, true, 0, true, &mut pool.ballot)?;
+        a.cast(&mut receipt, wallet, 3, true, 0, true, &mut pool)?;
         assert_eq!(
-            a.cast(&mut receipt, wallet, 3, false, 1, true, &mut pool.ballot)
+            a.cast(&mut receipt, wallet, 3, false, 1, true, &mut pool)
                 .unwrap_err(),
             ComfiError::DuplicateClosureVote.into()
         );
@@ -659,7 +679,7 @@ mod tests {
             true,
             w - 1,
             true,
-            &mut pool.ballot,
+            &mut pool,
         )?;
         assert_eq!(
             (a.yes, a.no, a.denominator, a.notice_seconds),
@@ -673,7 +693,7 @@ mod tests {
                 false,
                 w,
                 true,
-                &mut pool.ballot
+                &mut pool
             )
             .unwrap_err(),
             ComfiError::VotingClosed.into()

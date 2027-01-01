@@ -129,14 +129,18 @@ async function create(initial = 10) {
 
 // Move the ballot and cycle clock together for an active rollover. For an
 // unstarted one, place its due date just before or after the winning deadline.
-async function retime(f, { expired = false, notice = 0, active = false, owed = false } = {}) {
+async function retime(f, { expired = false, notice = 0, active = false, owed = false, auto = false, age = 300 } = {}) {
   const now = await rpc.getBlockTime(await rpc.getSlot())
   assert(Number.isSafeInteger(now))
-  const win = new BN(now - (expired ? 20000 : 300))
+  const win = new BN(now - (expired ? 20000 : age))
   const shift = win.sub((await f.state()).ballot.winningDeadline)
   const edits = [
     [f.pool, 'pool', p => {
       p.cycleStartedAt = active ? p.cycleStartedAt.add(shift) : win.addn(owed ? -60 : 60).sub(p.cycleDurationSeconds)
+      if (auto) {
+        p.autoCloseCyclesThreshold = new BN(1)
+        p.cycleStartedAt = win.subn(3600).sub(p.cycleDurationSeconds)
+      }
       p.ballot.winningDeadline = win
       p.ballot.noticeSeconds = p.closureTiming.notice = new BN(notice)
     }],
@@ -369,13 +373,18 @@ async function seedCases() {
   for (const [name, f] of Object.entries(pools)) {
     names[name] = f.pool
     keys.push(f.vault)
-    if (name !== 'active') edits.push(...await retime(f, { owed: name === 'owed' || name === 'expired', expired: name === 'expired' }))
+    if (name !== 'active' && name !== 'escrow') edits.push(...await retime(f, { owed: name === 'owed' || name === 'expired', expired: name === 'expired' }))
   }
   await writeFile(join(dir, 'pools.json'), JSON.stringify(names))
   // Wait for every pool to settle before copying any program accounts.
   for (const [i, { publish, notice }] of orders.entries()) {
     const active = await retime(pools.active, { active: true, expired: !publish, notice })
-    await saveGenesis(program, keys, [...edits, ...active], i + 1)
+    // Reuse the same funded roster with a 2 USDC eviction escrow. Trigger
+    // automatic closure before W, during notice and after notice respectively.
+    const escrow = await retime(pools.escrow, i < 2 ? {} : {
+      auto: true, notice: 3600, age: [-1800, 300, 7200][i - 2],
+    })
+    await saveGenesis(program, keys, [...edits, ...active, ...escrow], i + 1)
   }
   console.log('Saved unstarted boundaries, partial deposit, eviction escrow and exit')
 }
@@ -412,6 +421,56 @@ async function verifyUnstarted({ none, owed, expired, partial }) {
   assert.equal(await balance(ata(creator)) - start, 40_000_000n)
   assert.equal(await balance(partial.vault), 0n)
   console.log('Verified unstarted, owed, expired and exact 40 USDC partial creator refund')
+}
+
+async function verifyAutomaticNotice(f) {
+  const { pool, vault, member, ballot } = f
+  const release = () => program.methods.claimEvictionRefund().accounts({
+    global, pool, vault, member: member(small), memberWallet: small.publicKey, userUsdc: ata(small),
+  }).signers([small]).rpc()
+  if (stage !== 6) await f.roll()
+  const state = await f.state()
+  const control = await f.guard()
+  assert(state.isClosing && control.owner.closure && state.lockedConsecutiveCycles.eqn(1))
+  const vote = await program.account.closureBallot.fetch(ballot)
+  assert(vote.result.voting && vote.noticeSeconds.eqn(3600))
+  if (stage === 3 || stage === 6) {
+    assert(control.noticeEnd.isZero() && state.ballot.winningDeadline.isZero())
+  } else {
+    assert(control.noticeEnd.eq(vote.deadline.add(vote.noticeSeconds)))
+    assert(state.ballot.winningDeadline.eq(vote.deadline))
+  }
+  if (stage === 3) {
+    await assert.rejects(rolloverOperator(program, pool, creator).ballotAction('reject'), /DuplicateClosureVote/)
+    await assert.rejects(f.finalize(), /ClosureBallotLive/)
+    // Advance the unfinalized ballot clock on a copy of this exact seal.
+    const now = await rpc.getBlockTime(await rpc.getSlot())
+    assert(Number.isSafeInteger(now))
+    await saveGenesis(program, [...external, vault], [[ballot, 'closureBallot', b => {
+      b.deadline = new BN(now - 300)
+      b.openedAt = b.deadline.subn(3600)
+    }]], 6)
+  } else {
+    await f.finalize()
+    assert((await program.account.closureBallot.fetch(ballot)).result.won)
+    assert.deepEqual((await f.state()).ballot, state.ballot)
+    assert((await f.guard()).noticeEnd.eq(control.noticeEnd))
+  }
+  const before = await balance(vault)
+  if (stage === 4) {
+    await assert.rejects(f.claim(), /ClosureNoticePending/)
+    await assert.rejects(release(), /ClosureNoticePending/)
+    assert.equal(await balance(vault), before)
+  } else {
+    const creatorStart = await balance(ata(creator))
+    const smallStart = await balance(ata(small))
+    await f.claim()
+    await release()
+    assert.equal(await balance(ata(creator)) - creatorStart, 57_500_000n)
+    assert.equal(await balance(ata(small)) - smallStart, 2_000_000n)
+    assert.equal(before - await balance(vault), 59_500_000n)
+  }
+  console.log('Automatic closure, member and eviction refunds', { stage, noticeEnd: control.noticeEnd.toString() })
 }
 
 async function verifyRoster(f, eviction, reverse) {
@@ -555,7 +614,8 @@ if (process.env.COMFI_TEST_RECOVERY === '1') {
 } else {
   const pools = await load(join(dir, 'pools.json'))
   for (const name in pools) pools[name] = fixture(new PublicKey(pools[name]))
-  await verifyActive(pools.active, orders[stage - 1])
+  if (stage <= orders.length) await verifyActive(pools.active, orders[stage - 1])
+  if (stage >= 3) await verifyAutomaticNotice(pools.escrow)
   if (stage === 1) await verifyUnstarted(pools)
   if (stage <= 2) {
     await verifyRoster(pools.escrow, true, stage === 2)

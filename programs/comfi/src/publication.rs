@@ -184,6 +184,13 @@ impl Published {
                 && c.ending_cycle.checked_add(1) == Some(pool.current_cycle),
                 ComfiError::InvalidRolloverProgress);
             pool.enter_closure();
+        } else if pool.is_closing {
+            // Automatic closure published before any winning deadline.
+            // Clear only the prospective notice in the pool mirror. Preserve
+            // ballot identity so late finalization can record the tally.
+            require!(c.notice_end == 0, ComfiError::InvalidRolloverProgress);
+            pool.ballot.winning_deadline = 0;
+            pool.ballot.notice_seconds = 0;
         }
         let snapshot = snapshot.ok_or(ComfiError::InvalidRolloverProgress)?;
         require!(

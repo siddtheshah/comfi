@@ -11129,6 +11129,70 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn automatic_publication_pins_notice_at_the_winning_deadline() -> Result<()> {
+        use crate::{publication::Published, BallotGuard, Checkpoint, Control, RolloverPhase, TransitionOwner};
+        for published_at in [2999, 3000, 3001] {
+            let key = Pubkey::new_unique();
+            let mut root = create_test_pool();
+            root.head_member = Some(Pubkey::new_unique());
+            root.min_quorum_members = 1;
+            root.auto_close_cycles_threshold = 1;
+            root.ballot = BallotGuard { sequence: 1, roster_version: 1,
+                winning_deadline: 3000, notice_seconds: 60 };
+            let mut data = vec![0; Pool::SPACE];
+            root.try_serialize(&mut &mut data[..])?;
+            let mut lamports = 0;
+            let info = AccountInfo::new(&key, false, true, &mut lamports, &mut data, &crate::ID, false);
+            let mut pool = Account::<Pool>::try_from(&info)?;
+            let mut c = Control::default();
+            c.initialize(key, 1);
+            c.ballot_sequence = 1;
+            let mut p = RolloverProgress::default();
+            let start = Checkpoint { owner: c.owner, phase: c.phase, transition: 0, cycle: 0, batch: 0 };
+            c.enter(key, &mut pool, &mut p, start, 0, 2000)?;
+            let view = Published::begin(&mut pool, &mut p, &mut c)?;
+            pool.current_cycle = 1;
+            pool.funded_member_count = 0;
+            pool.evaluate_lock_and_auto_close(key);
+            assert!(pool.is_closing);
+            p.planned_close = true;
+            p.plan_active = 1;
+            p.planned_operations = Some(3);
+            p.pending_operations = 3;
+            p.phase = RolloverPhase::Completion;
+            view.finish(&mut pool, &mut p, &mut c, None)?;
+            c.checkpoint(&pool, &p)?;
+            assert!(!pool.is_closing);
+            assert_eq!(pool.ballot.winning_deadline, 3000);
+
+            let end = Checkpoint { owner: c.owner, phase: c.phase, transition: c.transition, batch: c.batch, cycle: 0 };
+            c.enter(key, &mut pool, &mut p, end, 0, published_at)?;
+            let view = Published::begin(&mut pool, &mut p, &mut c)?;
+            p.finish_without_rebate(&mut pool)?;
+            view.finish(&mut pool, &mut p, &mut c, Some(&mut CycleElectorate { electorate: None }))?;
+            c.checkpoint(&pool, &p)?;
+            assert!(pool.is_closing && c.owner == TransitionOwner::Closure);
+            let ready = || ClosureClaims::Ready { positive_claims: 0, junior_balance: 0 };
+            let voted = published_at >= 3000;
+            if !voted {
+                pool.refund_basis(ready(), 0, published_at)?;
+            }
+            // Recording a late ballot result cannot start or restart notice.
+            c.request_closure(&mut pool, 3059)?;
+            assert_eq!(pool.ballot.sequence, 1);
+            if voted {
+                assert_eq!((c.notice_end, pool.ballot.winning_deadline), (3060, 3000));
+                assert_eq!(pool.refund_basis(ready(), 0, 3059).unwrap_err(), ComfiError::ClosureNoticePending.into());
+            } else {
+                assert_eq!((c.notice_end, pool.ballot.winning_deadline, pool.ballot.notice_seconds), (0, 0, 0));
+                pool.refund_basis(ready(), 0, 3059)?;
+            }
+            pool.refund_basis(ready(), 0, 3060)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_closure_preserves_tally_timelock_and_elapsed_notice() -> Result<()> {
         use crate::pool::pool_handlers::execute_close_proposal;
         let key = Pubkey::new_unique();
@@ -11157,6 +11221,10 @@ pub(crate) mod tests {
         execute_close_proposal(&mut legacy, &mut vote, &mut other, 2000, &[])?;
         assert!(legacy.is_closing);
         assert_eq!(other.notice_end, vote.executable_after);
+        let ready = || ClosureClaims::Ready { positive_claims: 0, junior_balance: 0 };
+        assert_eq!(legacy.refund_basis(ready(), 0, other.notice_end - 1).unwrap_err(),
+            ComfiError::ClosureNoticePending.into());
+        legacy.refund_basis(ready(), 0, other.notice_end)?;
 
         // Two whole cycles since W plus 300 seconds into the third.
         // The two remaining cycles run from the last committed start.
