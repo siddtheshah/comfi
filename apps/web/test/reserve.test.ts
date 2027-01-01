@@ -472,3 +472,18 @@ test('reviewAction escalates on invalid parameters, invalid RPC blockhash, and u
     /Invalid wallet review action/,
   )
 })
+
+test('profile linking budgets rent for one wallet link and rejects a missing account', async () => {
+  const { rpc } = mockRpc()
+  const tx = new Transaction({ feePayer: wallet, recentBlockhash: blockhash1 })
+  tx.add(new TransactionInstruction({
+    programId: program,
+    keys: Array.from({ length: 7 }, (_, i) => ({ pubkey: i === 0 ? wallet : Keypair.generate().publicKey, isSigner: i < 3, isWritable: true })),
+    data: Buffer.from((await sha256(Buffer.from('global:link_wallet'))).slice(0, 8)),
+  }))
+  const estimate = await estimateAction(rpc, tx)
+  assert.equal(estimate.rent, BigInt((128 + 74) * 6960))
+  assert.equal(estimate.contribution, 0n)
+  tx.instructions[0].keys.pop()
+  await assert.rejects(() => estimateAction(rpc, tx), { message: 'Malformed transaction instruction accounts.' })
+})

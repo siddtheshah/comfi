@@ -4,7 +4,7 @@ import { createPublicKey, verify } from 'node:crypto'
 import { Keypair, PublicKey } from '@solana/web3.js'
 import { confirmWalletTransaction } from '../src/transaction-confirmation.ts'
 import {
-  accountAddresses, accountChainContext, approvalExpiry, authenticator, bindCreationCredential, bytes, creationTransaction, credentialStorageKey, fetchUserAccount,
+  accountAddresses, accountChainContext, approvalExpiry, authorizeProfileWallet, authenticator, bindCreationCredential, bytes, creationTransaction, credentialStorageKey, fetchUserAccount,
   hex, lookupUserAccount, newCredential, openCredential, parseCredentialBackup, parseCredentialRecord, profileTransaction, requireAccountWallet,
   sealCredential, sha256, unhex, USER_ACCOUNT_PROGRAM,
 } from '../src/user-account.ts'
@@ -119,6 +119,8 @@ test('on-chain readback rejects missing, unrelated, or inactive account links', 
   await assert.rejects(() => fetchUserAccount(connection, auth, wallet), /active account links/)
   response = [{ data: account, owner: SystemProgramId() }, null, null]
   await assert.rejects(() => lookupUserAccount(connection, auth, wallet), /invalid owner/)
+  response = [null, null]
+  await assert.rejects(() => lookupUserAccount(connection, auth, wallet), { message: 'Incomplete UserAccount readback.' })
   response = [null, null, null]
   assert.equal(await fetchUserAccount(connection, auth, wallet), null)
   response = Array.from({ length: 3 }, () => ({ data: Buffer.alloc(0), owner: SystemProgramId(), executable: false }))
@@ -150,4 +152,43 @@ test('account setup requires an executable program and a known chain time', asyn
   assert.equal(await accountChainContext(connection, wallet), credentialStorageKey('test-genesis', wallet))
   await assert.rejects(() => approvalExpiry({ getSlot: async () => 1, getBlockTime: async () => null } as any), /block time is unavailable/)
   assert.equal(await approvalExpiry({ getSlot: async () => 1, getBlockTime: async () => 1800000000 } as any), 1800000240n)
+})
+
+test('profile setup requires explicit authorization and never trusts a submission without readback', async () => {
+  const wallet = Keypair.generate().publicKey
+  const auth = await authenticator(await newCredential(wallet))
+  const { user } = await accountAddresses(auth, wallet)
+  const setup = {
+    operation: 'create', network: 'localnet', profile: user.toBase58(), wallet: wallet.toBase58(),
+    walletMode: 'phantom', consent: 'link-external',
+  } as const
+  const rpc = {
+    rpcEndpoint: 'http://localhost:8899',
+    getMultipleAccountsInfo: async () => [null, null, null],
+    getSlot: async () => 1, getBlockTime: async () => 1800000000,
+  } as any
+  const neverSubmit = async () => assert.fail('Attempted an unauthorized submission')
+  for (const consent of [undefined, 'create-app-wallet', false]) {
+    await assert.rejects(() => authorizeProfileWallet(rpc, auth, { ...setup, consent } as any, neverSubmit),
+      { message: 'Approve this wallet and profile before linking.' })
+  }
+  await assert.rejects(() => authorizeProfileWallet(rpc, auth, { ...setup, network: 'devnet' }, neverSubmit),
+    { message: 'User accounts currently require a localnet RPC.' })
+  await assert.rejects(() => authorizeProfileWallet(rpc, auth, { ...setup, profile: wallet.toBase58() }, neverSubmit),
+    { message: 'Profile does not match the unlocked credential.' })
+  await assert.rejects(() => authorizeProfileWallet(rpc, auth, { ...setup, wallet: user.toBase58() }, neverSubmit),
+    { message: 'Initial wallet does not match the saved creation credential.' })
+  const link = { ...setup, operation: 'link', linkedWallet: wallet.toBase58() } as const
+  await assert.rejects(() => authorizeProfileWallet(rpc, auth, link, neverSubmit),
+    { message: 'Choose a different wallet to link.' })
+  await assert.rejects(() => authorizeProfileWallet(rpc, auth, { ...link, wallet: Keypair.generate().publicKey.toBase58() }, neverSubmit),
+    { message: 'Existing profile was not found.' })
+  await assert.rejects(() => authorizeProfileWallet(rpc, auth, setup, async () => ''),
+    { message: 'Missing transaction signature.' })
+  await assert.rejects(() => authorizeProfileWallet(rpc, auth, setup, async tx => {
+    assert(tx.feePayer!.equals(wallet))
+    assert(tx.instructions[1].keys[1].pubkey.equals(wallet))
+    assert(tx.instructions[1].keys[1].isSigner)
+    return 'signature'
+  }), { message: 'Wallet association is not confirmed. Retry with the same wallet and credential.' })
 })

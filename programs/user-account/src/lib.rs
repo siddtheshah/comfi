@@ -121,22 +121,12 @@ pub mod user_account {
             args.sequence,
             args.expires_at,
         );
-        require!(
-            args.client_data_json == client_data("webauthn.get", &hash(&payload).to_bytes()),
-            AccountError::InvalidClientData
-        );
-        let auth = &args.assertion_authenticator_data;
-        require!(
-            auth[..32] == hash(RP_ID.as_bytes()).to_bytes(),
-            AccountError::InvalidRpId
-        );
-        require!(auth[32] == 0x05, AccountError::InvalidFlags);
-        let mut message = auth.to_vec();
-        message.extend_from_slice(&hash(&args.client_data_json).to_bytes());
-        verify_precompile(
+        verify_approval(
             &ctx.accounts.instructions.to_account_info(),
             &ctx.accounts.passkey.public_key,
-            &message,
+            &payload,
+            &args.assertion_authenticator_data,
+            &args.client_data_json,
         )?;
         let user = &mut ctx.accounts.user;
         user.next_sequence = user
@@ -151,6 +141,109 @@ pub mod user_account {
         });
         Ok(())
     }
+
+    pub fn link_wallet(ctx: Context<LinkWallet>, args: LinkWalletArgs) -> Result<()> {
+        require!(cfg!(feature = "testing"), AccountError::LocalnetOnly);
+        let now = Clock::get()?.unix_timestamp;
+        require!(
+            args.expires_at > now && args.expires_at <= now + MAX_APPROVAL_SECONDS,
+            AccountError::InvalidExpiry
+        );
+        let user = &mut ctx.accounts.user;
+        require!(
+            args.sequence == user.next_sequence,
+            AccountError::InvalidSequence
+        );
+        require!(user.wallet_count < MAX_WALLETS, AccountError::WalletLimit);
+
+        // All link addresses are canonical PDAs of the signed identities.
+        let mut payload = b"comfi:user-account:link-wallet:v1\0".to_vec();
+        payload.extend_from_slice(ID.as_ref());
+        payload.extend_from_slice(&hash(CLUSTER_DOMAIN).to_bytes());
+        payload.extend_from_slice(user.key().as_ref());
+        payload.extend_from_slice(ctx.accounts.wallet.key().as_ref());
+        payload.extend_from_slice(ctx.accounts.new_wallet.key().as_ref());
+        payload.extend_from_slice(ctx.accounts.payer.key().as_ref());
+        payload.extend_from_slice(&ctx.accounts.passkey.credential_hash);
+        payload.extend_from_slice(&user.authority_revision.to_le_bytes());
+        payload.extend_from_slice(&args.sequence.to_le_bytes());
+        payload.extend_from_slice(&args.expires_at.to_le_bytes());
+        verify_approval(
+            &ctx.accounts.instructions.to_account_info(),
+            &ctx.accounts.passkey.public_key,
+            &payload,
+            &args.assertion_authenticator_data,
+            &args.client_data_json,
+        )?;
+
+        let next = |n: u64| n.checked_add(1).ok_or(AccountError::SequenceOverflow);
+        user.authority_revision = next(user.authority_revision)?;
+        user.wallet_link_revision = next(user.wallet_link_revision)?;
+        user.next_sequence = next(user.next_sequence)?;
+        user.wallet_count += 1;
+        ctx.accounts.new_link.set_inner(WalletLink {
+            user: user.key(),
+            wallet: ctx.accounts.new_wallet.key(),
+            active: true,
+            bump: ctx.bumps.new_link,
+        });
+        Ok(())
+    }
+}
+
+fn verify_approval(
+    instructions: &AccountInfo,
+    public_key: &[u8; 33],
+    payload: &[u8],
+    auth: &[u8; 37],
+    client_data_json: &[u8],
+) -> Result<()> {
+    require!(
+        client_data_json == client_data("webauthn.get", &hash(payload).to_bytes()),
+        AccountError::InvalidClientData
+    );
+
+    require!(
+        auth[..32] == hash(RP_ID.as_bytes()).to_bytes(),
+        AccountError::InvalidRpId
+    );
+    require!(auth[32] == 0x05, AccountError::InvalidFlags);
+    let mut message = auth.to_vec();
+    message.extend_from_slice(&hash(client_data_json).to_bytes());
+    verify_precompile(instructions, public_key, &message)
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct LinkWalletArgs {
+    pub sequence: u64,
+    pub expires_at: i64,
+    pub assertion_authenticator_data: [u8; 37],
+    pub client_data_json: Vec<u8>,
+}
+
+#[derive(Accounts)]
+pub struct LinkWallet<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    pub new_wallet: Signer<'info>,
+    pub wallet: Signer<'info>,
+    #[account(mut, seeds = [b"user", user.user_id.as_ref()], bump = user.bump)]
+    pub user: Account<'info, UserAccount>,
+    #[account(seeds = [b"wallet", user.key().as_ref(), wallet.key().as_ref()],
+        bump = wallet_link.bump, has_one = user, has_one = wallet,
+        constraint = wallet_link.active @ AccountError::InactiveLink)]
+    pub wallet_link: Account<'info, WalletLink>,
+    #[account(seeds = [b"passkey", user.key().as_ref(), passkey.credential_hash.as_ref()],
+        bump = passkey.bump, has_one = user,
+        constraint = passkey.active @ AccountError::InactiveLink)]
+    pub passkey: Account<'info, PasskeyLink>,
+    #[account(init, payer = payer, space = 8 + WalletLink::INIT_SPACE,
+        seeds = [b"wallet", user.key().as_ref(), new_wallet.key().as_ref()], bump)]
+    pub new_link: Account<'info, WalletLink>,
+    /// CHECK: canonical instructions sysvar, read with checked Solana helpers.
+    #[account(address = solana_instructions_sysvar::ID)]
+    pub instructions: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
@@ -452,6 +545,8 @@ pub enum AccountError {
     InvalidSequence,
     #[msg("Account sequence overflow.")]
     SequenceOverflow,
+    #[msg("Maximum number of linked wallets reached.")]
+    WalletLimit,
 }
 
 #[cfg(test)]

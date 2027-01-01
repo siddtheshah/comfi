@@ -42,7 +42,7 @@ The payer must already hold local SOL. The workflow generates a disposable unfun
 | `WalletLink` | `wallet`, UserAccount, wallet public key | Active initial wallet, no primary role |
 | `PasskeyLink` | `passkey`, UserAccount, SHA-256(credential ID) | Active compressed P-256 public key |
 
-Links are separate fixed-size accounts with reserved limits of eight wallets and eight passkeys. This version creates one of each. The program computes the creation ID as SHA-256 over `comfi:user-account:id:v2`, a zero byte, the signing wallet public key, a 32-byte nonce, and the canonical 164-byte registration authenticator data. Two creations that share a nonce but use different wallets or authenticator registrations derive separate addresses. The stored ID remains the PDA seed for later operations, including after future changes to wallet or passkey links. Previously created accounts still use their original stored IDs.
+Links are separate fixed-size accounts with reserved limits of eight wallets and eight passkeys. Creation initializes one of each. The testing program can add up to seven more wallets. The program computes the creation ID as SHA-256 over `comfi:user-account:id:v2`, a zero byte, the signing wallet public key, a 32-byte nonce, and the canonical 164-byte registration authenticator data. Two creations that share a nonce but use different wallets or authenticator registrations derive separate addresses. The stored ID remains the PDA seed for later operations, including after future changes to wallet or passkey links. Previously created accounts still use their original stored IDs.
 
 ## Create and update from the browser
 
@@ -64,6 +64,44 @@ The encrypted credential is saved **before** submission. A rejected transaction 
 For a saved credential in the old format, **Load account** first checks the original address and its links. If the old account is absent or belongs to a different credential, **Recover with saved key** derives a bound address using the saved authenticator and original ID as the nonce. The browser retains the original encrypted record inside the updated backup and saves the bound credential before requesting a wallet signature. Restoring a pre-recovery backup derives the same bound address and can load an account already recovered there.
 
 This authenticator uses the localnet fixture's exact P-256 proof format. Its WebAuthn-shaped data is software-generated: it does **not** establish a real WebAuthn ceremony, browser-origin verification, hardware possession, or device-level UV. It remains gated by the contract's `testing` feature and the UI's loopback/localnet restriction.
+
+### Wallet setup and linking
+
+The [browser client](../../apps/web/src/user-account.ts) exposes
+`authorizeProfileWallet` for the onboarding UI. Supply the intended profile
+address, network, wallet address, operation and wallet choice. Show those
+values and the payer before approval. Connecting, switching and restoring
+wallets must never invoke this action. Require `link-external` consent for a
+specific external wallet. For a new app wallet, `create-app-wallet` approval
+includes attaching it to the chosen profile. Keep the same backed-up wallet
+and encrypted authenticator through retries. UI integration is tracked in
+[12.06](../../TASKLIST.md).
+
+Creation uses the initial wallet as fee payer and creates the first link
+atomically. To add a wallet, the client uses an existing linked wallet as
+payer and requires both wallet signatures on the same transaction. The
+submission callback must review the transaction, collect all signatures
+and confirm it. Only confirmed account and active link readback establishes
+success. A retry checks for the exact target association before requesting
+another signature. A missing existing profile never triggers creation.
+No wallet private key is included in a profile, link or instruction.
+
+The localnet testing instruction `link_wallet` verifies a registered passkey
+with the same RP, flags and native verifier as profile updates. Its challenge
+is SHA-256 of the following concatenated fields, in order.
+
+1. ASCII `comfi:user-account:link-wallet:v1` and one zero byte.
+2. Program ID and SHA-256 of `comfi:standalone:localnet:v1`.
+3. UserAccount, linked signer, new signer and rent payer public keys, then
+   the credential ID hash. Each field is 32 bytes.
+4. Current authority revision and next sequence as little-endian u64, then
+   expiry as little-endian i64 Unix seconds.
+
+The program increments both revisions, wallet count and sequence once,
+without changing profile contents or pool authority. The isolated
+`npm run user-account:test-workflow` covers wallet signatures, wrong
+accounts, substituted wallets, expiry, replay, recovery after lost
+confirmation, app-wallet links and the eight-wallet limit.
 
 ### Profile update authorization
 
@@ -129,7 +167,7 @@ It also runs the account bootstrap/profile negative cases. The runner uses a
 temporary fixture directory and stops its own validator afterward. Where needed,
 set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to your Chromium executable.
 
-Wallet/passkey enrollment/removal, revision increments on authority changes,
+Wallet removal, additional passkey enrollment and passkey removal,
 SIWS/SAS service consent, real WebAuthn browser enrollment, withdrawal tickets,
 and UserAccount-based contract pool authorization remain follow-up work. This
 integration does not claim ADR 0006 protection for pool payment paths. The full

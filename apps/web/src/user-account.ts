@@ -140,7 +140,7 @@ export async function assertion(auth: Authenticator, challenge: Bytes) {
   ;[16, 65535, 80, 65535, 113, message.length, 65535].forEach((value, index) => view.setUint16(2 + index * 2, value, true))
   return { json, data, proof: new TransactionInstruction({ programId: R1_PROGRAM, keys: [], data: Buffer.from(concat(header, signature, auth.publicKey, message)) }) }
 }
-async function domain(action: 'create:v2' | 'update-profile:v1'): Promise<Bytes> {
+async function domain(action: 'create:v2' | 'update-profile:v1' | 'link-wallet:v1'): Promise<Bytes> {
   return concat(encoder.encode(`comfi:user-account:${action}\0`), USER_ACCOUNT_PROGRAM.toBytes(), await sha256(encoder.encode('comfi:standalone:localnet:v1')))
 }
 const vector = (value: Bytes): Bytes => {
@@ -191,6 +191,7 @@ export async function fetchUserAccount(connection: Connection, auth: Authenticat
 export async function lookupUserAccount(connection: Connection, auth: Authenticator, wallet: PublicKey): Promise<AccountState | 'link-mismatch' | null> {
   const { user, walletLink, passkey, credentialHash } = await accountAddresses(auth, wallet)
   const accounts = await connection.getMultipleAccountsInfo([user, walletLink, passkey], 'confirmed')
+  if (accounts.length !== 3 || accounts.some(value => value === undefined)) throw new Error('Incomplete UserAccount readback.')
   // Anchor init can allocate a prefunded, empty system account.
   const [account, link, key] = accounts.map(value => value?.owner.equals(SystemProgram.programId) && !value.executable && value.data.length === 0 ? null : value)
   if (!account && !link && !key) return null
@@ -219,4 +220,94 @@ export async function approvalExpiry(connection: Connection): Promise<bigint> {
   const time = await connection.getBlockTime(slot)
   if (time === null) throw new Error('Localnet block time is unavailable. Retry when the validator is ready.')
   return BigInt(time + 240)
+}
+
+/** The UI collects consent for these exact public addresses before unlocking the authenticator. */
+export type ProfileSetup = {
+  profile: string
+  wallet: string
+  network: string
+} & (
+  | { walletMode: 'phantom' | 'backpack'; consent: 'link-external' }
+  | { walletMode: 'in-browser'; consent: 'create-app-wallet' }
+) & (
+  | { operation: 'create' }
+  | { operation: 'link'; linkedWallet: string }
+)
+
+async function linkTransaction(auth: Authenticator, linked: PublicKey, target: PublicKey, state: AccountState, expiresAt: bigint) {
+  const { user, walletLink, passkey, credentialHash } = await accountAddresses(auth, linked)
+  const { walletLink: newLink } = await accountAddresses(auth, target)
+  // The existing signer also pays for this wallet link. Its address occurs in both roles.
+  const payload = concat(await domain('link-wallet:v1'), user.toBytes(), linked.toBytes(), target.toBytes(),
+    linked.toBytes(), credentialHash, u64(state.authorityRevision), u64(state.nextSequence), u64(expiresAt))
+  const signed = await assertion(auth, await sha256(payload))
+  return new Transaction().add(signed.proof, new TransactionInstruction({
+    programId: USER_ACCOUNT_PROGRAM,
+    keys: [
+      { pubkey: linked, isSigner: true, isWritable: true },
+      { pubkey: target, isSigner: true, isWritable: false },
+      { pubkey: linked, isSigner: true, isWritable: false },
+      { pubkey: user, isSigner: false, isWritable: true },
+      { pubkey: walletLink, isSigner: false, isWritable: false },
+      { pubkey: passkey, isSigner: false, isWritable: false },
+      { pubkey: newLink, isSigner: false, isWritable: true },
+      { pubkey: SYSVAR_INSTRUCTIONS_PUBKEY, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    ],
+    data: Buffer.from(concat(await discriminator('link_wallet'), u64(state.nextSequence), u64(expiresAt), signed.data, vector(signed.json))),
+  }))
+}
+
+/**
+ * Call only from authorized setup, with the same saved authenticator and wallet on retry.
+ * submit must collect every required signature and wait for confirmation. A timeout
+ * propagates so the next attempt can resolve the association before another signature.
+ */
+export async function authorizeProfileWallet(
+  connection: Connection, auth: Authenticator, request: ProfileSetup, submit: (tx: Transaction) => Promise<string>,
+): Promise<{ account: AccountState; signature?: string }> {
+  const setup = { ...request }
+  const target = requireAccountWallet(setup.network, connection.rpcEndpoint, setup.walletMode, setup.wallet)
+  if (setup.walletMode === 'in-browser' ? setup.consent !== 'create-app-wallet' : setup.consent !== 'link-external') {
+    throw new Error('Approve this wallet and profile before linking.')
+  }
+  const { user } = await accountAddresses(auth, target)
+  if (setup.profile !== user.toBase58()) throw new Error('Profile does not match the unlocked credential.')
+  let transaction: Transaction
+  let prior: AccountState | null = null
+  if (setup.operation === 'create') {
+    if (!auth.creationNonce || !equal(auth.userId, await bootstrapUserId(target, auth.creationNonce, auth.registration))) {
+      throw new Error('Initial wallet does not match the saved creation credential.')
+    }
+    const account = await fetchUserAccount(connection, auth, target)
+    if (account) return { account }
+    transaction = await creationTransaction(auth, target, await approvalExpiry(connection))
+    transaction.feePayer = target
+  } else if (setup.operation === 'link') {
+    const linked = new PublicKey(setup.linkedWallet)
+    if (linked.equals(target)) throw new Error('Choose a different wallet to link.')
+    prior = await fetchUserAccount(connection, auth, linked)
+    if (!prior) throw new Error('Existing profile was not found.')
+    const { walletLink } = await accountAddresses(auth, target)
+    const entry = await connection.getAccountInfo(walletLink, 'confirmed')
+    if (entry === undefined) throw new Error('Incomplete UserAccount readback.')
+    if (entry && !(entry.owner.equals(SystemProgram.programId) && !entry.executable && entry.data.length === 0)) {
+      const account = await fetchUserAccount(connection, auth, target)
+      if (!account) throw new Error('Cannot verify the existing wallet link.')
+      return { account }
+    }
+    transaction = await linkTransaction(auth, linked, target, prior, await approvalExpiry(connection))
+    transaction.feePayer = linked
+  } else {
+    throw new Error('Invalid profile setup operation.')
+  }
+  const signature = await submit(transaction)
+  if (!signature) throw new Error('Missing transaction signature.')
+  const account = await fetchUserAccount(connection, auth, target)
+  if (!account || account.address !== setup.profile || account.nextSequence < (prior?.nextSequence ?? 0n) + 1n ||
+      (prior && account.authorityRevision <= prior.authorityRevision)) {
+    throw new Error('Wallet association is not confirmed. Retry with the same wallet and credential.')
+  }
+  return { account, signature }
 }

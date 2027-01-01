@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { Connection, Keypair, SystemProgram, Transaction } from '@solana/web3.js';
 import { requireTestRpc } from './client.mjs';
 import {
-  authenticator, approvalExpiry, creationTransaction, fetchUserAccount, hex,
+  accountAddresses, authorizeProfileWallet, authenticator, approvalExpiry, creationTransaction, fetchUserAccount, hex,
   newCredential, openCredential, profileTransaction, sealCredential, sha256,
 } from '../../apps/web/src/user-account.ts';
 
@@ -62,7 +62,18 @@ const credential = await newCredential(wallet.publicKey);
 const encrypted = await sealCredential(credential, 'test browser passcode', 'profile-workflow');
 await assert.rejects(() => openCredential(encrypted, 'incorrect passcode', 'profile-workflow'), /Incorrect passcode/);
 const auth = await authenticator(await openCredential(encrypted, 'test browser passcode', 'profile-workflow'));
-const created = await send(await creationTransaction(auth, wallet.publicKey, await approvalExpiry(connection)));
+const { user } = await accountAddresses(auth, wallet.publicKey);
+const setup = {
+  operation: 'create', profile: user.toBase58(), wallet: wallet.publicKey.toBase58(),
+  network: 'localnet', walletMode: 'in-browser', consent: 'create-app-wallet',
+};
+const created = allowDevnet
+  ? await send(await creationTransaction(auth, wallet.publicKey, await approvalExpiry(connection)))
+  : (await authorizeProfileWallet(connection, auth, setup, send)).signature;
+if (!allowDevnet) {
+  const recovered = await authorizeProfileWallet(connection, auth, setup, () => assert.fail('Duplicate creation'));
+  assert.equal(recovered.account.address, setup.profile);
+}
 const before = await fetchUserAccount(connection, auth, wallet.publicKey);
 assert(before && before.nextSequence === 1n);
 const reference = await sha256(new TextEncoder().encode('Profile update from the browser client'));
@@ -99,3 +110,72 @@ await assert.rejects(() => send(replay), /InvalidSequence/);
 assert.deepEqual(await fetchUserAccount(connection, auth, wallet.publicKey), after);
 rejected.push('approval replay');
 console.log(JSON.stringify({ user: after.address, created, updatedSignature, nextSequence: after.nextSequence.toString(), negativeChecks: rejected }, null, 2));
+
+// Keep this test-only authorization path off public clusters.
+if (!allowDevnet) {
+  const target = Keypair.generate();
+  const linkSetup = {
+    operation: 'link', profile: setup.profile, wallet: target.publicKey.toBase58(),
+    network: 'localnet', linkedWallet: setup.wallet, walletMode: 'phantom', consent: 'link-external',
+  };
+  const signers = [wallet, target];
+  const replacement = Keypair.generate();
+  const { walletLink: replacementLink } = await accountAddresses(auth, replacement.publicKey);
+  const { walletLink } = await accountAddresses(auth, target.publicKey);
+  async function rejectLink(name, mutate, pattern, required = signers) {
+    await assert.rejects(() => authorizeProfileWallet(connection, auth, linkSetup, tx => {
+      mutate(tx, tx.instructions[1]);
+      return send(tx, required);
+    }), pattern);
+    assert.deepEqual(await fetchUserAccount(connection, auth, wallet.publicKey), after);
+    assert.equal(await connection.getAccountInfo(walletLink, 'confirmed'), null);
+    console.log('Rejected link as expected:', name);
+  }
+  await rejectLink('missing new wallet signature', () => {}, /Missing signature/, [wallet]);
+  await rejectLink('missing linked wallet signature', () => {}, /Missing signature/, [target]);
+  await rejectLink('unsigned new wallet meta', (_, ix) => { ix.keys[1].isSigner = false; }, /AccountNotSigner/, [wallet]);
+  await rejectLink('missing passkey', tx => tx.instructions.shift(), /MissingPasskeyProof/);
+  await rejectLink('expired', (_, ix) => ix.data.writeBigInt64LE(1n, 16), /InvalidExpiry/);
+  await rejectLink('stale sequence', (_, ix) => ix.data.writeBigUInt64LE(1n, 8), /InvalidSequence/);
+  await rejectLink('wrong account', (_, ix) => { ix.keys[3].pubkey = replacement.publicKey; }, /AccountNotInitialized/);
+  await rejectLink('substituted wallet with valid signature', (_, ix) => {
+    ix.keys[1].pubkey = replacement.publicKey;
+    ix.keys[6].pubkey = replacementLink;
+  }, /InvalidClientData/, [wallet, replacement]);
+  assert.equal(await connection.getAccountInfo(replacementLink, 'confirmed'), null);
+
+  // Exercise a successful submission with a lost response, then reopen the encrypted backup.
+  let replayTx;
+  await assert.rejects(() => authorizeProfileWallet(connection, auth, linkSetup, async tx => {
+    await send(tx, signers);
+    replayTx = tx;
+    throw new Error('Lost confirmation');
+  }), { message: 'Lost confirmation' });
+  const restored = await authenticator(await openCredential(encrypted, 'test browser passcode', 'profile-workflow'));
+  const verified = await authorizeProfileWallet(connection, restored, linkSetup, () => assert.fail('Duplicate submission'));
+  assert.deepEqual(verified.account, { ...after, nextSequence: 3n, authorityRevision: 1n });
+  assert.deepEqual(await fetchUserAccount(connection, auth, wallet.publicKey), verified.account);
+  const header = (await connection.getAccountInfo(user, 'confirmed')).data;
+  assert.equal(header.readUInt16LE(41), 2);
+  assert.equal(header.readBigUInt64LE(53), 1n);
+  // Force a different signature even if the blockhash has not changed.
+  replayTx.instructions[1].keys[1].isWritable = true;
+  await assert.rejects(() => send(replayTx, signers), /already in use|AccountDiscriminatorAlreadySet|InvalidSequence/);
+  assert.deepEqual(await fetchUserAccount(connection, auth, target.publicKey), verified.account);
+  // New app wallets use the same setup action, including when the user already has a profile.
+  for (let count = 3; count <= 9; count++) {
+    const app = Keypair.generate();
+    const attach = () => authorizeProfileWallet(connection, restored, {
+      ...linkSetup, walletMode: 'in-browser', consent: 'create-app-wallet', wallet: app.publicKey.toBase58(),
+    }, tx => send(tx, [wallet, app]));
+    if (count === 9) {
+      await assert.rejects(attach, /WalletLimit/);
+      assert.equal(await connection.getAccountInfo((await accountAddresses(auth, app.publicKey)).walletLink, 'confirmed'), null);
+    } else {
+      const linked = await attach();
+      assert.equal(linked.account.authorityRevision, BigInt(count - 1));
+      assert.equal(linked.account.profileReference, after.profileReference);
+    }
+  }
+  console.log('Verified both signatures, passkey approval, encrypted recovery, confirmed link, retry and replay rejection.');
+}
