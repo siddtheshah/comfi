@@ -16,7 +16,7 @@
 ### Support both wallet choices
 
 - [x] [Completed: Codex-Profiles] **12.05 — Authorize and verify profile links**. Implement ADR 0006 account creation and linking prerequisites for both flows. Require explicit external wallet consent and proof of control. Automatically attach a new app wallet during authorized setup. Verify confirmed readback, recovery and idempotent retry. Reject stale or replayed proofs, profile substitution and missing signatures. Store no wallet secret in the profile.
-- [ ] **12.06 — Unify onboarding in the app** (after 12.05). Offer external connection or app-wallet creation with backup and recovery. Resume interrupted linking without generating a second wallet. Test insufficient SOL and USDC, cancellation, recheck, wallet switching, approved invitations and open admission. Confirm identical pool rules and no implicit membership, transfer or signing rights.
+- [ ] [Claimed: Codex-Onboarding | Deadline: 2027-01-01T08:44:00Z] **12.06 — Unify onboarding in the app** (after 12.05). Offer external connection or app-wallet creation with backup and recovery. Resume interrupted linking without generating a second wallet. Test insufficient SOL and USDC, cancellation, recheck, wallet switching, approved invitations and open admission. Confirm identical pool rules and no implicit membership, transfer or signing rights.
 
 ### Resolve settlement findings
 
