@@ -10,6 +10,10 @@ async function setup(page: Page, signing = false, operator?: ReturnType<typeof o
   const walletAddress = signing ? keypair.publicKey.toBase58() : creator
   const walletMember = PublicKey.findProgramAddressSync([Buffer.from('member'),new PublicKey(poolAddress).toBuffer(),new PublicKey(walletAddress).toBuffer()],new PublicKey(programId))[0].toBase58()
   const member = memberBytes();new PublicKey(walletAddress).toBuffer().copy(member,40)
+  const global = PublicKey.findProgramAddressSync([Buffer.from('global')], new PublicKey(programId))[0].toBase58()
+  const config = writer('GlobalConfig')
+  config.key(creator); config.key(memberAddress); config.key(poolAddress); config.zeros(10)
+  const globalBytes = config.result()
   let broadcasts=0
   const pool = operator?.pool ?? poolBytes({locked:false})
   pool.writeUInt32LE(5001,136)
@@ -27,7 +31,7 @@ async function setup(page: Page, signing = false, operator?: ReturnType<typeof o
       case 'getMultipleAccounts':result={context:{slot:1},value:params[0].map((address:string)=>address===walletMember?account(member):outcomes.has(address)?account(outcomes.get(address)!):null)};break
       case 'getHealth':result='ok';break
       case 'sendTransaction':broadcasts++;return route.fulfill({json:{jsonrpc:'2.0',id,error:{code:-32000,message:'Unexpected transaction broadcast'}}})
-      case 'getAccountInfo':result={context:{slot:1},value:account(pool)};break
+      case 'getAccountInfo':result={context:{slot:1},value:account(params[0] === global ? globalBytes : pool)};break
       case 'getTokenAccountBalance':result={context:{slot:1},value:{amount:'100000000',decimals:6,uiAmount:100}};break
       case 'getSlot':result=1;break
       case 'getBlockTime':result=1790000000;break
@@ -58,7 +62,7 @@ async function setup(page: Page, signing = false, operator?: ReturnType<typeof o
   await page.getByTestId('pool-pool-0').click()
   await page.getByTestId('tab-proposals').click()
   await expect(page.getByRole('heading',{name:'Governance & proposals'})).toBeVisible()
-  return { outcomes, getBroadcasts:()=>broadcasts, setProposals: (next:Buffer[])=>{proposals=next} }
+  return { globalBytes, outcomes, getBroadcasts:()=>broadcasts, setProposals: (next:Buffer[])=>{proposals=next} }
 }
 async function connect(page:Page){
  await page.getByRole('button',{name:'⚡ ComFi Wallet',exact:true}).click()
@@ -87,6 +91,40 @@ test('governance displays chain lifecycle, voting breakdown and rejected signatu
  await page.getByRole('dialog').getByRole('button',{name:'Submit proposal',exact:true}).click()
  await expect(page.getByRole('dialog').getByRole('alert')).toContainText('Vote threshold must be 5001')
 })
+test('withdrawal vote discloses the exact destination and rejects a mint change before signing', async ({ page }) => {
+  const fixture = await setup(page)
+  fixture.setProposals([proposalBytes(1)])
+  await connect(page)
+  await page.getByRole('button', { name: 'Vote', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  for (const text of ['$5.00', creator, memberAddress, 'A third party may control', 'account is recreated', 'cannot be redirected']) {
+    await expect(dialog).toContainText(text)
+  }
+  const yes = dialog.getByRole('button', { name: 'Vote YES', exact: true })
+  await expect(yes).toBeEnabled()
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 960 })
+    expect(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth)).toBe(true)
+    await page.screenshot({ path: '/tmp/comfi-governance-verification/payment-' + width + '.png' })
+  }
+  new PublicKey(poolAddress).toBuffer().copy(fixture.globalBytes, 40)
+  await yes.click()
+  await expect(dialog.getByRole('alert')).toContainText('Payment details changed')
+  expect(fixture.getBroadcasts()).toBe(0)
+})
+
+test('an unreadable mint blocks YES and still allows NO', async ({ page }) => {
+  const fixture = await setup(page)
+  fixture.globalBytes[0] ^= 1
+  fixture.setProposals([proposalBytes(1)])
+  await connect(page)
+  await page.getByRole('button', { name: 'Vote', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('Cannot verify withdrawal amount, token account and mint')
+  await expect(dialog.getByRole('button', { name: 'Vote YES', exact: true })).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: 'Vote NO', exact: true })).toBeEnabled()
+})
+
 test('all six actions and terminal states display; governance fits mobile',async({page})=>{
  const fixture=await setup(page)
  fixture.setProposals([proposalBytes(0,0),proposalBytes(1,2),proposalBytes(2,3),proposalBytes(3,4),proposalBytes(4,0),proposalBytes(5,0)])

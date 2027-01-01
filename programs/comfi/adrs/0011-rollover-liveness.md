@@ -120,6 +120,31 @@ to block. A blocking action has a finite on-chain deadline and cannot defer
 to a future cycle while holding the current one open. Closure has fixed
 rules below and cannot be made conditional, deferrable or subject to a veto.
 
+#### Withdrawal payment intent
+
+A YES vote on `ApproveWithdrawal` authorizes the immutable request amount
+to its exact SPL token account address for the pool vault's USDC mint.
+The account can belong to a third party. The authority at payment can
+differ from the authority at voting or acceptance, even after account
+closure and recreation. The liability's `beneficiary` records the requester
+for benefit accounting. It grants no right to choose another destination.
+This decision preserves vendor payments and all existing liabilities.
+They carry no snapshot of a wallet owner, so requiring one retroactively
+could strand accepted payments.
+
+Show the amount, full destination, mint and authority risk before approval.
+Voters who require a particular controller should decline if they cannot
+accept a change in control. During the budget scan, check the request and
+recipient address, exclude the vault and require an initialized SPL account
+with the vault mint. Treat an absent or frozen account as unavailable and
+a wrong mint as invalid. The budget decision activates the recorded terms.
+
+Every settlement, including a retry after pool closure, checks the stored
+request, amount, destination and mint. A closed, frozen or wrong-mint
+account leaves the full unpaid reserve intact. Only the same address with
+the original mint can receive payment, once. Permanent loss of that
+destination can therefore leave funds reserved indefinitely.
+
 ### Which changes must merge together?
 
 The program derives the group. Voters see the affected state and base

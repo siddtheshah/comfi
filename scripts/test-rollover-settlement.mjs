@@ -6,10 +6,11 @@ import { resolve } from 'node:path'
 import anchor from '@coral-xyz/anchor'
 import BN from 'bn.js'
 import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
-import { getAssociatedTokenAddressSync, createAssociatedTokenAccountInstruction, createMintToInstruction, freezeAccount, thawAccount } from '@solana/spl-token'
+import { AuthorityType, closeAccount, createAccount, createMint, getAccount, setAuthority,
+  getAssociatedTokenAddressSync, createAssociatedTokenAccountInstruction, createMintToInstruction, freezeAccount, thawAccount } from '@solana/spl-token'
 import { requireLocalnet } from './user-account/client.mjs'
 import { runRollover } from '../apps/shared/rollover-inventory.ts'
-import { memberAccounts, rollBatch } from '../apps/shared/rollover-settlement.ts'
+import { actionAccounts, memberAccounts, rollBatch } from '../apps/shared/rollover-settlement.ts'
 import { readState } from '../apps/shared/rollover-state.ts'
 import { rolloverOperator } from '../apps/shared/rollover-operator.ts'
 
@@ -76,6 +77,11 @@ async function setup() {
 
 async function run({ wallets, pool }, split, affordable) {
   const [founder, voter, requester, recipient, first, last, other] = wallets
+  // The second third-party account can be recreated at the same address
+  // with a different mint, unlike an ATA.
+  const accountKey = Keypair.generate()
+  const second = await createAccount(rpc, admin, mint, other.publicKey, accountKey)
+  const destinations = [ata(recipient), second]
   const begin = client(first)
   const complete = client(last)
   const vault = getAssociatedTokenAddressSync(mint, pool, true)
@@ -100,10 +106,10 @@ async function run({ wallets, pool }, split, affordable) {
       pool, proposal, voter, voterWallet: signer.publicKey, receipt: pda('vote', proposal, voter),
     }).signers([signer]).rpc()
   }
-  const request = async (value, requiresProposal, payee = recipient) => {
+  const request = async (value, requiresProposal, payee = ata(recipient)) => {
     const request = pda('request', pool, (await state()).nextRequestId)
     await program.methods.requestWithdrawal({
-      recipient: ata(requiresProposal ? payee : requester), amount: amount(value), justificationHash: zeros, requiresProposal,
+      recipient: requiresProposal ? payee : ata(requester), amount: amount(value), justificationHash: zeros, requiresProposal,
     }).accounts({ request, pool, member: member(requester), memberWallet: requester.publicKey }).signers([requester]).rpc()
     return request
   }
@@ -120,18 +126,19 @@ async function run({ wallets, pool }, split, affordable) {
   const operator = rolloverOperator(begin, pool, first)
   const budget = pda('budget', pool, new BN(7))
   const liability = i => pda('liability', pool, new BN(i))
-  const balances = () => Promise.all([vault, ata(recipient), ata(other), ata(first), ata(last)].map(balance))
+  const balances = () => Promise.all([vault, ata(recipient), second, ata(first), ata(last)].map(balance))
   const initial = await balances()
   const operations = []
   const phases = new Set()
   const raw = async keys => (await rpc.getMultipleAccountsInfo(keys)).map(a => a?.data)
   const journal = () => raw([pool, vault, control, progress, budget, liability(0), liability(1),
-    ...requests, ...approvals, ata(recipient), ata(other), ata(first), ata(last)])
-  const settle = (i, who = first) => client(who).methods.settleWithdrawal().accounts({
-    pool, control, progress, budget, liability: liability(i), request: requests[i], mint, vault,
-    destination: ata(i ? other : recipient), cranker: who.publicKey,
+    ...requests, ...approvals, ata(recipient), second, ata(first), ata(last)])
+  const settle = (i, who = first, destination = destinations[i], tokenMint = mint) => client(who).methods.settleWithdrawal().accounts({
+    pool, control, progress, budget, liability: liability(i), request: requests[i], mint: tokenMint, vault,
+    destination, cranker: who.publicKey,
   })
   let paid = 0n
+  let substitutionChecks = 0
   const reserves = async reward => {
     const [p, c, b] = await Promise.all([state(), guard(), program.account.budget.fetch(budget)])
     assert(b.decision.accepted)
@@ -141,8 +148,10 @@ async function run({ wallets, pool }, split, affordable) {
     for (const i of [0, 1]) {
       const entry = await program.account.liability.fetch(liability(i))
       const r = await program.account.withdrawalRequest.fetch(requests[i])
+      assert(entry.destination.equals(destinations[i]) && entry.mint.equals(mint))
+      assert(entry.beneficiary.equals(member(requester)) && r.requester.equals(entry.beneficiary))
       assert.deepEqual(r.status, entry.paid ? { spent: {} } : { outstanding: {} })
-      assert.equal(await balance(ata(i ? other : recipient)) - initial[i + 1],
+      assert.equal(await balance(destinations[i]) - initial[i + 1],
         entry.paid ? BigInt(r.amount.toString()) : 0n)
     }
   }
@@ -184,12 +193,48 @@ async function run({ wallets, pool }, split, affordable) {
         }
         if (cycle === 6 && phase.budget) {
           assert(committed.withdrawalReserve.isZero() && (await guard()).outstanding.isZero())
+          if (split && affordable) {
+            const { accounts, proposal } = await actionAccounts(bank)
+            if (proposal.action.approveWithdrawal) {
+              const destination = accounts.find(a => destinations.some(d => d.equals(a.pubkey)))
+              assert(destination)
+              destination.pubkey = ata(requester)
+              const before = await journal()
+              await assert.rejects(rollBatch(bank, publisher.publicKey, accounts, false).rpc(), /RecipientMismatch/)
+              assert.deepEqual(await journal(), before)
+              substitutionChecks++
+            }
+          }
         }
         if (cycle === 6 && !paid && phase.budgetResults && checkpoint.workCursor.isZero()) {
           await reserves(0n)
+          if (split && affordable) {
+            // After acceptance even the requester's own USDC account is not
+            // a substitute. The token authority can change independently.
+            const alternate = await createMint(rpc, admin, admin.publicKey, null, 6)
+            const before = await journal()
+            await assert.rejects(settle(0, last, ata(requester)).rpc(), /RecipientMismatch/)
+            await assert.rejects(settle(0, last, destinations[0], alternate).rpc(), /InvalidWithdrawalAccount/)
+            assert.deepEqual(await journal(), before)
+            await setAuthority(rpc, admin, destinations[0], other, AuthorityType.AccountOwner, last.publicKey)
+            assert((await getAccount(rpc, destinations[0])).owner.equals(last.publicKey))
+
+            await closeAccount(rpc, admin, second, admin.publicKey, other)
+            const closed = await journal()
+            await assert.rejects(settle(1, last).rpc(), /AccountNotInitialized/)
+            assert.deepEqual(await journal(), closed)
+            await createAccount(rpc, admin, alternate, other.publicKey, accountKey)
+            const wrongMint = await journal()
+            await assert.rejects(settle(1, last).rpc(), /ConstraintTokenMint/)
+            assert.deepEqual(await journal(), wrongMint)
+            await closeAccount(rpc, admin, second, other.publicKey, other)
+            await createAccount(rpc, admin, mint, voter.publicKey, accountKey)
+            assert((await getAccount(rpc, second)).owner.equals(voter.publicKey))
+            await reserves(0n)
+          }
           // The second instruction fails after the first SPL transfer. Both
           // the transfer and all writes to the payment journal must revert.
-          await freezeAccount(rpc, admin, ata(other), mint, admin)
+          await freezeAccount(rpc, admin, second, mint, admin)
           const snapshot = await journal()
           await assert.rejects(settle(1).rpc(), frozen)
           assert.deepEqual(await journal(), snapshot)
@@ -251,7 +296,7 @@ async function run({ wallets, pool }, split, affordable) {
     assert((await read()).lastRebatePaid.eq(amount(rebate)))
     if (payment) {
       await reserves(0n)
-      await thawAccount(rpc, admin, ata(other), mint, admin)
+      await thawAccount(rpc, admin, second, mint, admin)
       await pay(1, signatures)
       if (!split) await pay(0, signatures)
     }
@@ -298,7 +343,7 @@ async function run({ wallets, pool }, split, affordable) {
   const available = BigInt((await state()).totalConferredCapital.toString()) + 6n * obligation - rate * 4n - cap
   const payment = affordable ? 25_000_000n : available - (cap - 1n)
   const recipientStart = await balance(ata(recipient))
-  const requests = [await request(10_000_000n, true), await request(payment - 10_000_000n, true, other)]
+  const requests = [await request(10_000_000n, true), await request(payment - 10_000_000n, true, second)]
   const approvals = []
   for (const key of requests) approvals.push(await propose({ approveWithdrawal: { request: key } }))
   const limit = await propose({ setSpenderLimit: { member: member(requester), cap: amount(2_000_000n) } })
@@ -316,8 +361,12 @@ async function run({ wallets, pool }, split, affordable) {
     requesterMember: member(requester), recipientUsdc: ata(proposal ? recipient : requester), proposal, spenderCycle,
   }).signers([executor]).rpc()
   await assert.rejects(spend(requests[0], approvals[0], null), /RolloverPaymentRequired/)
+  // Approval survives a transfer of authority before acceptance.
+  await setAuthority(rpc, admin, destinations[0], recipient, AuthorityType.AccountOwner, other.publicKey)
+  assert((await getAccount(rpc, destinations[0])).owner.equals(other.publicKey))
   const reward = affordable ? cap : 0n
   await roll(6, 8, reward, payment)
+  if (split && affordable) assert.equal(substitutionChecks, 2)
   assert.deepEqual((await program.account.proposal.fetch(unrelated)).state, { rejected: {} })
   for (const proposal of [...approvals, limit]) assert.deepEqual((await program.account.proposal.fetch(proposal)).state, { executed: {} })
   assert.equal(await balance(ata(recipient)) - recipientStart, obligation)

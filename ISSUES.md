@@ -24,8 +24,13 @@ which can differ from the destination owner. If ownership changes before
 payment, the approved address can credit a different controller. The longer
 settlement window extends exposure. The review did not establish that this
 ownership assumption originated in ADR 0011 or that a caller can substitute
-a different address. Resolve what voters authorize before changing payout
-rules. Preserve accepted claims and prohibit silent redirection.
+a different address.
+
+[Decision for 12.07](programs/comfi/adrs/0011-rollover-liveness.md#withdrawal-payment-intent).
+Voters authorize the exact SPL account and pool mint. Changes in token
+authority remain a disclosed risk. The [settlement tests](scripts/test-rollover-settlement.mjs)
+and [closure retries](scripts/test-closure-claims.mjs) verify that the
+destination cannot be substituted or paid twice.
 
 ## F3 — Closure lacks a full liability journal check
 

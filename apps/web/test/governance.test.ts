@@ -251,6 +251,25 @@ test('action encoding validates configuration and account fields',()=>{
  assert.throws(()=>encodeAction({kind:'SetSpenderLimit',member:memberAddress,cap:-1n}),/64-bit/)
  assert.throws(()=>encodeAction({kind:'unknown'} as unknown as ProposalAction),/Unsupported/)
 })
+test('YES requires matching payment terms while NO remains available', () => {
+  const s = snapshot()
+  const proposal = decodeProposal(proposalAddress, proposalBytes(1))
+  const vote = (approve = true) => buildGovernanceTransaction(programId, creator, s, { kind: 'vote', proposal, approve })
+  const unavailable = { message: 'Cannot verify withdrawal amount, token account and mint. Refresh before approving.' }
+  assert.throws(() => vote(), unavailable)
+  assert.equal(vote(false).instructions[0].data[8], 0)
+  const request = decodeWithdrawal(proposalAddress, withdrawalBytes())
+  s.withdrawals = [request]
+  assert.throws(() => vote(), unavailable)
+  s.usdcMint = programId
+  assert.equal(vote().instructions[0].data[8], 1)
+  for (const change of [{ id: 1n }, { pool: creator }, { address: creator }, { recipient: s.pool.vault },
+    { amount: 0n }, { requiresProposal: false }]) {
+    s.withdrawals = [{ ...request, ...change }]
+    assert.throws(() => vote(), unavailable)
+  }
+})
+
 test('transaction create and vote use correct PDAs, instructions and privileges',()=>{
  const s=snapshot(), p=s.proposals[0]
  assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'create',action:{kind:'ClosePool'}}),/independent closure ballot/)

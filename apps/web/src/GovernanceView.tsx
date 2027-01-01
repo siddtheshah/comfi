@@ -7,14 +7,15 @@ import { Connection } from '@solana/web3.js'
 import { AutomationProposalContextDetails, AutomationProposalDetails, useAutomationProposalContext } from './AutomationPanel'
 import { useWallet } from './wallet'
 import { formatExactUsdc as formatUsdc } from './solana'
-import { isBudgetProposal, spendRestriction, standaloneProof, automationSpenderId, buildGovernanceTransaction, fetchGovernance, genericProposalKinds, isAutomationProposalKind, parseUsdc, proposalEligibility, votingPower, type GovernanceSnapshot, type Proposal, type ProposalAction, type ProposalOrigin } from './governance'
+import { withdrawalIntent, isBudgetProposal, spendRestriction, standaloneProof, automationSpenderId, buildGovernanceTransaction, fetchGovernance, genericProposalKinds, isAutomationProposalKind, parseUsdc, proposalEligibility, votingPower, type GovernanceSnapshot, type Proposal, type ProposalAction, type ProposalOrigin } from './governance'
 
 const short = (value: string) => `${value.slice(0, 6)}…${value.slice(-6)}`
 const proposalSections: { origin: ProposalOrigin; heading: string; empty: string }[] = [
   { origin: 'member', heading: 'Member proposals', empty: 'No proposals from members yet.' },
   { origin: 'automation', heading: 'Automation proposals', empty: 'No proposals from automations yet.' },
 ]
-function actionDetails(a: ProposalAction, snapshot: GovernanceSnapshot, programId: string) {
+function actionDetails(proposal: Proposal, snapshot: GovernanceSnapshot, programId: string) {
+  const a = proposal.action
   switch (a.kind) {
     case 'InstallAutomation': return <>Activate automation installation <CopyAddress address={a.installation} label="installation address" short={6} /> and dispatch its on-chain install hook.</>
     case 'ConfigureAutomation': return <>Update configuration, governance rules, or approved deployment for installation <CopyAddress address={a.installation} label="installation address" short={6} />.</>
@@ -26,9 +27,15 @@ function actionDetails(a: ProposalAction, snapshot: GovernanceSnapshot, programI
         <CopyAddress address={a.member} label="spender account address" short={6} /> · {formatUsdc(a.cap)} for the next cycle after budget acceptance</>
     }
     case 'ApproveWithdrawal': {
-      const request = snapshot.withdrawals.find(r => r.address === a.request)
+      const intent = withdrawalIntent(snapshot, proposal)
       return <>Withdrawal request <CopyAddress address={a.request} label="withdrawal request address" short={6} />
-        {request && <> · {formatUsdc(request.amount)} to <CopyAddress address={request.recipient} label="recipient address" /></>}</>
+        {intent ? <>
+          <br />Pay <strong>{formatUsdc(intent.request.amount)}</strong> to SPL token account <CopyAddress address={intent.request.recipient} label="recipient address" />
+          <br />USDC mint <CopyAddress address={intent.mint} label="USDC mint" />
+          <br /><strong>Approval follows this address and mint.</strong> A third party may control the account.
+          Whoever controls it at payment receives the funds, even if control changes or the account is recreated.
+          Once accepted, payment cannot be redirected.
+        </> : <strong> Cannot verify withdrawal amount, token account and mint. Refresh before approving.</strong>}</>
     }
     case 'EvictMember': return <>Remove member <CopyAddress address={a.member} label="member account address" short={6} />. Refundable capital is preserved.</>
     case 'AdmitMember': return <>Admit <CopyAddress address={a.candidateWallet} label="candidate wallet address" short={6} /> · vouched by <CopyAddress address={a.vouchedBy} label="voucher address" short={6} /></>
@@ -107,6 +114,14 @@ export function GovernanceView({ address }: { address: string }) {
       if (fresh.pool.currentCycle !== snapshot.pool.currentCycle) throw new Error('Cycle changed. Refresh and review the action again.')
       const op = 'proposal' in operation ? { ...operation, proposal: fresh.proposals.find(p => p.address === operation.proposal.address)! } : operation
       if ('proposal' in op && !op.proposal) throw new Error('Proposal no longer exists; refresh.')
+      if (operation.kind === 'vote' && operation.approve && operation.proposal.action.kind === 'ApproveWithdrawal') {
+        const reviewed = withdrawalIntent(snapshot, operation.proposal)
+        const current = op.kind === 'vote' && withdrawalIntent(fresh, op.proposal)
+        if (!reviewed || !current || reviewed.mint !== current.mint || reviewed.request.address !== current.request.address
+          || reviewed.request.amount !== current.request.amount || reviewed.request.recipient !== current.request.recipient) {
+          throw new Error('Payment details changed. Refresh and review the withdrawal again.')
+        }
+      }
       if (op.kind === 'create' && fresh.pool.nextProposalId !== snapshot.pool.nextProposalId) throw new Error('Proposal list changed. Refresh and review again.')
       const tx = isOperatorAction(op) ? buildOperatorTransaction(wallet.programId, wallet.publicKey, fresh, op)
         : buildGovernanceTransaction(wallet.programId, wallet.publicKey, fresh, op)
@@ -132,7 +147,8 @@ export function GovernanceView({ address }: { address: string }) {
       }
     } finally { if (sourceRef.current === source) setBusy(false) }
   }
-  const voteYesBlockedByAutomation = Boolean(
+  const voteYesBlocked = Boolean(
+    (snapshot && vote?.action.kind === 'ApproveWithdrawal' && !withdrawalIntent(snapshot, vote)) ||
     vote && isAutomationProposalKind(vote.action.kind) && (voteAutomationContext?.loading || voteAutomationContext?.error),
   )
   return <section className="governance-view" aria-label="Governance and proposals">
@@ -165,7 +181,7 @@ export function GovernanceView({ address }: { address: string }) {
             const voted = snapshot.receipts.some(r => r.proposal === p.address && r.voter === own?.address)
             return <article className="governance-proposal" id={`proposal-${p.id}`} tabIndex={-1} key={p.address}>
               <div className="section-head compact"><h4>#{p.id.toString()} · {p.action.kind}</h4><span className={`tag proposal-${p.state.toLowerCase()}`}>{eligibility.status}</span></div>
-              <p>{actionDetails(p.action, snapshot, wallet.programId)}</p>
+              <p>{actionDetails(p, snapshot, wallet.programId)}</p>
               {request && <PaymentDetails snapshot={snapshot} request={request} proposal={p} />}
               <VoteTerms proposal={p} />
               {blocked && !isBudgetProposal(p) && p.state === 'Executable' && <p>{proof}</p>}
@@ -187,12 +203,12 @@ export function GovernanceView({ address }: { address: string }) {
         </section>
       })}
       {vote && <div className="governance-overlay"><section className="governance-dialog" role="dialog" aria-modal="true" aria-labelledby="vote-title"><h2 id="vote-title">Vote on #{vote.id.toString()} · {vote.action.kind}</h2>
-        <p>{actionDetails(vote.action, snapshot, wallet.programId)}</p>
+        <p>{actionDetails(vote, snapshot, wallet.programId)}</p>
         <VoteTerms proposal={vote} />
         {isAutomationProposalKind(vote.action.kind) && <AutomationProposalContextDetails context={voteAutomationContext} />}
         {error && <p role="alert">{error}</p>}{busy && <p role="status">Awaiting wallet approval and chain confirmation…</p>}<dl><dt>Current cycle funded</dt><dd>{own?.isFunded && own.fundedCycle === snapshot.pool.currentCycle ? 'Yes' : 'No'}</dd><dt>Funded streak</dt><dd>{own?.fundedCycleStreak.toString() ?? '0'} cycles</dd><dt>Maturation</dt><dd>{own?.isMaturedVoter ? 'Matured voter' : 'Not matured'} · required streak {snapshot.pool.metrics.votingMaturationCycles.toString()} cycles</dd></dl>
         <p>{votingPower(snapshot.pool, own, vote.action).reason}</p>
-        <div className="governance-actions"><button className="primary" disabled={busy || voteYesBlockedByAutomation} onClick={() => void transact({ kind: 'vote', proposal: vote, approve: true })}>Vote YES</button><button className="outline" disabled={busy} onClick={() => void transact({ kind: 'vote', proposal: vote, approve: false })}>Vote NO</button><button className="outline" disabled={busy} onClick={() => setVote(null)}>Cancel</button></div>
+        <div className="governance-actions"><button className="primary" disabled={busy || voteYesBlocked} onClick={() => void transact({ kind: 'vote', proposal: vote, approve: true })}>Vote YES</button><button className="outline" disabled={busy} onClick={() => void transact({ kind: 'vote', proposal: vote, approve: false })}>Vote NO</button><button className="outline" disabled={busy} onClick={() => setVote(null)}>Cancel</button></div>
       </section></div>}
       {creating && <CreateProposal snapshot={snapshot} ownAddress={own?.wallet ?? ''} busy={busy} transactionError={error} close={() => setCreating(false)} submit={(action, policy) => void transact({ kind: 'create', action, policy })} />}
     </>}

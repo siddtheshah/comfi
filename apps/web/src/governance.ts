@@ -319,7 +319,9 @@ export async function fetchGovernance(connection: Connection, programId: string,
     throw new Error('Pool changed while loading governance. Refresh before signing.')
   }
   if (time === null) throw new Error('RPC did not provide chain time')
-  const usdcMint = globalInfo && globalInfo.data.length >= 72 ? toBase58(globalInfo.data.subarray(40, 72)) : undefined
+  const usdcMint = globalInfo?.owner.equals(program) && globalInfo.data.length === 114
+    && globalInfo.data.subarray(0, 8).equals(Buffer.from([149, 8, 156, 202, 160, 252, 176, 217])) // GlobalConfig
+    ? toBase58(globalInfo.data.subarray(40, 72)) : undefined
   return {
     pool: { ...decoded, vaultBalanceAtomic: balance, balanceUsdc: formatUsdc(balance) },
     proposals, operator, limits,
@@ -366,6 +368,14 @@ function isGovernanceCycleCurrent(pool: OnChainPool, now: bigint) {
   const m = metrics(pool)
   return !(m.ballot.winningDeadline > 0n && now >= m.ballot.winningDeadline) && !m.scanningWithdrawals && !m.rolloverCursor && (pool.testingEnabled || m.isClosing || now < pool.cycleStartedAt + pool.cycleDurationSeconds)
 }
+export function withdrawalIntent(snapshot: GovernanceSnapshot, proposal: Proposal) {
+  const { action, terms } = proposal
+  if (action.kind !== 'ApproveWithdrawal' || !snapshot.usdcMint) return
+  const request = snapshot.withdrawals.find(r => r.address === action.request && r.pool === snapshot.pool.address
+    && r.id === terms.targetVersion && r.requiresProposal && r.amount > 0n && r.recipient !== snapshot.pool.vault)
+  if (request) return { request, mint: snapshot.usdcMint }
+}
+
 export function isBudgetProposal(p: Proposal) {
   return p.action.kind === 'ApproveWithdrawal' || p.action.kind === 'SetSpenderLimit' || p.terms.group === 'Budget'
 }
@@ -608,6 +618,9 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
     const eligibility = proposalEligibility(pool, p, snapshot.now, snapshot.cycleElectorates?.[p.deadlineCycle.toString()])
     if (operation.kind === 'vote') {
       if (typeof operation.approve !== 'boolean') throw new Error('Vote approval must be a boolean')
+      if (operation.approve && p.action.kind === 'ApproveWithdrawal' && !withdrawalIntent(snapshot, p)) {
+        throw new Error('Cannot verify withdrawal amount, token account and mint. Refresh before approving.')
+      }
       const power = votingPower(pool, own, p.action)
       if (!power.eligible) throw new Error(power.reason)
       if (!eligibility.canVote) throw new Error('Proposal is outside its voting window or the cycle requires rollover')
