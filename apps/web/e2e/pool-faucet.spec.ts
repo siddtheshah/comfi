@@ -1,3 +1,5 @@
+import { STORAGE_KEY_WALLET_SECRET } from '../src/in-browser-wallet'
+import { Keypair } from '@solana/web3.js'
 import { expect, test } from '@playwright/test'
 
 for (const scenario of ['server error', 'wrong recipient'] as const) {
@@ -18,6 +20,9 @@ for (const scenario of ['server error', 'wrong recipient'] as const) {
       return scenario === 'server error'
         ? route.fulfill({ status: 422, json: { error: 'Localnet mint authority unavailable.' } })
         : route.fulfill({ json: { wallet: '11111111111111111111111111111111', signature: 'signature' } })
+    })
+    await page.addInitScript(({ key, secret }) => localStorage.setItem(key, secret), {
+      key: STORAGE_KEY_WALLET_SECRET, secret: JSON.stringify(Array.from(Keypair.generate().secretKey)),
     })
     await page.goto('/?dev=true')
     await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()

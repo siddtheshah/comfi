@@ -1,3 +1,4 @@
+import { STORAGE_KEY_WALLET_SECRET } from '../src/in-browser-wallet'
 import { expect, test, type Page } from '@playwright/test'
 
 import { createHash } from 'node:crypto'
@@ -214,6 +215,9 @@ test('user can open ComFi in-browser wallet manager, switch modes, and manage ke
       },
     })
   })
+  await page.addInitScript(({ key, secret }) => localStorage.setItem(key, secret), {
+    key: STORAGE_KEY_WALLET_SECRET, secret: JSON.stringify(Array.from(Keypair.generate().secretKey)),
+  })
   await page.goto('/?dev=true')
 
   // Open wallet modal via quick button
@@ -240,11 +244,7 @@ test('user can open ComFi in-browser wallet manager, switch modes, and manage ke
   await expect(page.getByText('Base58 Private Key')).toBeVisible()
   await expect(page.getByText('JSON Array Format')).toBeVisible()
 
-  // Test generate new keypair
-  await page.getByRole('button', { name: /1-Click New Keypair/i }).click()
-  await expect(page.getByRole('button', { name: /Confirm Overwrite/i })).toBeVisible()
-  await page.getByRole('button', { name: /Confirm Overwrite/i }).click()
-  await expect(page.getByText('New in-browser wallet generated successfully!')).toBeVisible()
+  await expect(walletModal.getByRole('button', { name: /Overwrite|New Keypair|Import Key/ })).toHaveCount(0)
 
   // Close modal
   await page.getByRole('button', { name: 'Done' }).click()

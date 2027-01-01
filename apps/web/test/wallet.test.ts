@@ -1,3 +1,4 @@
+import { beginAppWallet, bindAppWallet, readAppWallet } from '../src/app-setup.ts'
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { Connection, Keypair, PublicKey } from '@solana/web3.js'
@@ -353,4 +354,43 @@ test('requestSolAirdrop escalates on missing or invalid parameters', async () =>
     },
     { message: /Invalid solAmount for airdrop/ }
   )
+})
+
+test('app onboarding pins an interrupted setup to the same key, profile, signer and chain', t => {
+  const address = () => Keypair.generate().publicKey.toBase58()
+  const genesis = address(), profile = address(), linkedWallet = address()
+  const storage = walletStorage(t)
+  assert.equal(readAppWallet(storage).keypair, null)
+  assert.throws(() => beginAppWallet(storage, 'bad'), { message: 'Invalid public key input' })
+  assert.throws(() => beginAppWallet(storage, genesis, { profile, linkedWallet: '' }), { message: 'Invalid public key input' })
+  assert.equal(storage.length, 0)
+  const first = beginAppWallet(storage, genesis, { profile, linkedWallet })
+  const wallet = first.keypair.publicKey.toBase58()
+  bindAppWallet(storage, wallet, genesis, profile, linkedWallet)
+  const raw = getStoredWalletSecret(storage)
+  assert.throws(() => beginAppWallet(storage, genesis), { message: 'A wallet is already saved. Reopen it to continue.' })
+  for (const [target, chain, account, payer] of [
+    [address(), genesis, profile, linkedWallet], [wallet, address(), profile, linkedWallet],
+    [wallet, genesis, address(), linkedWallet], [wallet, genesis, profile, address()], [wallet, genesis, profile],
+  ]) {
+    assert.throws(() => bindAppWallet(storage, target, chain, account, payer), { message: 'Resume setup with the original wallet, profile and localnet.' })
+  }
+  assert.equal(getStoredWalletSecret(storage), raw)
+  assert.deepEqual(readAppWallet(storage).keypair?.secretKey, first.keypair.secretKey)
+  assert.deepEqual(readAppWallet(storage).pending, { genesis, profile, linkedWallet })
+  const malformed = walletStorage(t, '{"pending":{}}')
+  assert.throws(() => readAppWallet(malformed), { message: 'Invalid pending wallet setup.' })
+  assert.equal(getStoredWalletSecret(malformed), '{"pending":{}}')
+})
+
+test('new profile retries preserve the first selected profile and wallet', t => {
+  const storage = walletStorage(t)
+  const genesis = Keypair.generate().publicKey.toBase58()
+  const target = beginAppWallet(storage, genesis).keypair.publicKey.toBase58()
+  const profile = Keypair.generate().publicKey.toBase58()
+  bindAppWallet(storage, target, genesis, profile)
+  bindAppWallet(storage, target, genesis, profile)
+  assert.equal(readAppWallet(storage).pending?.profile, profile)
+  assert.throws(() => bindAppWallet(storage, target, genesis, genesis), { message: 'Resume setup with the original wallet, profile and localnet.' })
+  assert.equal(readAppWallet(storage).keypair?.publicKey.toBase58(), target)
 })

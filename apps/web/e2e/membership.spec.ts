@@ -7,8 +7,8 @@ import { toBase58 } from '../src/solana'
 import { memberBytes, programId, writer } from '../test/fixtures/governance'
 import { creator, poolAddress, poolBytes } from '../test/fixtures/pool'
 
-for (const extension of ['Phantom', 'Backpack']) {
-  test(`${extension} signs join, deposit and rollover pause without a ComFi wallet or swap calls`, async ({ page }, testInfo) => {
+for (const extension of ['Phantom', 'Backpack', 'ComFi']) {
+  test(`${extension} signs join, deposit and rollover pause without swap calls`, async ({ page }, testInfo) => {
     await exerciseMembership(page, extension, testInfo)
   })
 }
@@ -212,8 +212,15 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
   await page.goto('/?dev=true')
   expect(await readSecret()).toBeNull()
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
-  await page.getByRole('button', { name: extension === 'Phantom' ? 'Phantom' : '🎒 Backpack', exact: true }).click()
-  await page.getByRole('button', { name: `Connect ${extension}`, exact: true }).click()
+  if (extension === 'ComFi') {
+    await page.getByRole('button', { name: /In-Browser Wallet/ }).click()
+    expect(await readSecret()).toBeNull()
+    await page.getByLabel('Private key').fill(JSON.stringify(Array.from(keypair.secretKey)))
+    await page.getByRole('button', { name: 'Import Key' }).click()
+  } else {
+    await page.getByRole('button', { name: extension === 'Phantom' ? 'Phantom' : '🎒 Backpack', exact: true }).click()
+    await page.getByRole('button', { name: `Connect ${extension}`, exact: true }).click()
+  }
   await page.getByRole('button', { name: 'Done', exact: true }).click()
   await page.getByTestId('pool-pool-0').click()
   await page.getByTestId('tab-people').click()
@@ -227,8 +234,23 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
   await expect(page.getByRole('alert')).toContainText('The initial deposit is below the pool minimum.')
   expect(transactions.size).toBe(0)
   expect(prompts).toBe(0)
+  if (extension !== 'Backpack') tokenData.writeBigUInt64LE(2_000_000n, 64)
   await join.fill('10')
   await page.getByRole('button', { name: 'Join Pool', exact: true }).click()
+
+  if (extension !== 'Backpack') {
+    await expect(page.getByRole('alert')).toContainText('USDC shortfall: 8.00 USDC.')
+    await page.getByRole('button', { name: 'Recheck USDC' }).click()
+    await expect(page.getByRole('alert')).toContainText('USDC shortfall: 8.00 USDC.')
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(join).toHaveValue('10')
+    await page.getByRole('button', { name: 'Join Pool', exact: true }).click()
+    await expect(page.getByRole('alert')).toContainText('USDC shortfall: 8.00 USDC.')
+    expect(transactions.size).toBe(0)
+    expect(prompts).toBe(0)
+    tokenData.writeBigUInt64LE(10_000_000n, 64)
+    await page.getByRole('button', { name: 'Recheck USDC' }).click()
+  }
 
   if (extension === 'Backpack') {
     // 1. Zero SOL: displays shortfall, fee/account creation estimates, no swap UI, supports cancellation
@@ -292,9 +314,9 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
   await page.getByRole('button', { name: 'Approve action' }).click()
   await expect(pause).toContainText('Resume Rollover Participation')
   expect(transactions.size).toBe(3)
-  expect(prompts).toBe(3)
+  expect(prompts).toBe(extension === 'ComFi' ? 0 : 3)
   expect(unexpectedSwapRequests).toEqual([])
-  expect(await readSecret()).toBeNull()
+  if (extension !== 'ComFi') expect(await readSecret()).toBeNull()
   await page.getByTestId('subnav-audit').click()
   await expect(page.getByTestId('deposit-event')).toHaveCount(2)
   await expect(page.getByTestId('deposit-event').nth(0)).toContainText('1.234567 USDC')

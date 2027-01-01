@@ -8,6 +8,8 @@ import { TOKEN_PROGRAM, tokenAddress, usdcAmount } from './pool-setup.ts'
 export const depositDiscriminator = [242, 35, 198, 137, 82, 225, 242, 182]
 export const joinPoolDiscriminator = [14, 65, 62, 16, 116, 17, 195, 107]
 
+export class UsdcShortfall extends Error {}
+
 type FundingAction = 'deposit' | 'join'
 
 function depositCapacity(pool: OnChainPool, member: VotingMember): bigint {
@@ -75,16 +77,26 @@ export async function buildMembershipFundingTransaction(
 
   const mint = new PublicKey(await fetchDeploymentUsdcMint(connection, programId))
   const accounts = await connection.getTokenAccountsByOwner(signer, { mint }, 'confirmed')
-  const eligible = accounts.value.filter(({ account }) => {
-    const { data, owner } = account
-    return owner.equals(TOKEN_PROGRAM) && data.length === 165 && data[108] === 1 &&
-      new PublicKey(data.subarray(0, 32)).equals(mint) &&
-      new PublicKey(data.subarray(32, 64)).equals(signer) &&
-      new DataView(data.buffer, data.byteOffset, data.byteLength).getBigUint64(64, true) >= amount
-  })
+  let available = 0n
   const associated = tokenAddress(signer, mint)
+  let destination: PublicKey | undefined
+  const eligible = accounts.value.filter(({ account, pubkey }) => {
+    const { data, owner } = account
+    if (!owner.equals(TOKEN_PROGRAM) || data.length !== 165 || data[108] !== 1 ||
+        !new PublicKey(data.subarray(0, 32)).equals(mint) ||
+        !new PublicKey(data.subarray(32, 64)).equals(signer)) return false
+    const balance = new DataView(data.buffer, data.byteOffset, data.byteLength).getBigUint64(64, true)
+    if (!destination || balance > available) { available = balance; destination = pubkey }
+    return balance >= amount
+  })
   const source = eligible.find(({ pubkey }) => pubkey.equals(associated)) ?? eligible[0]
-  if (!source) throw new Error('No account for this wallet holds enough deployment USDC for the deposit.')
+  if (!source) {
+    if (amount === 0n) throw new Error('Create a USDC account for this wallet before joining.')
+    const detail = destination
+      ? `Account ${destination.toBase58()} has ${formatFundingAmount(available)} available.`
+      : 'This wallet has no usable USDC account on this network.'
+    throw new UsdcShortfall(`USDC shortfall: ${formatFundingAmount(amount - available)}. Fund one account on this network with the full ${formatFundingAmount(amount)}. ${detail}`)
+  }
 
   const account = (pubkey: PublicKey, isWritable = false, isSigner = false): AccountMeta => ({ pubkey, isWritable, isSigner })
   const common = [account(signer, true, true), account(global), account(poolKey, true)]

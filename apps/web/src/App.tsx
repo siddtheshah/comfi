@@ -36,6 +36,7 @@ const Icon = ({ children }: { children: string }) => <span className="icon" aria
 
 export function App() {
   const wallet = useWallet()
+  const setupPending = wallet.walletMode === 'in-browser' && Boolean(wallet.inBrowserWallet.pending)
   const [view, setView] = useState<View>('overview')
   const [poolTab, setPoolTab] = useState<PoolTab>('overview')
   const poolSource = `${wallet.network}:${wallet.endpoint}:${wallet.programId}:${wallet.publicKey}`
@@ -287,7 +288,7 @@ export function App() {
         {wallet.devMode && <button className={view === 'account' ? 'nav-active' : ''} onClick={() => { setView('account'); setMenu(false) }}><Icon>◎</Icon>User account</button>}
         {wallet.devMode && <button className={view === 'inspector' ? 'nav-active' : ''} onClick={() => { setView('inspector'); setMenu(false) }}><Icon>⌕</Icon>Chain inspector</button>}
         <button className={view === 'automations' ? 'nav-active' : ''} onClick={() => { setView('automations'); setMenu(false) }}><Icon>⚙</Icon>Automations</button>
-        {wallet.devMode && <button data-testid="start-pool" disabled={creatingPool || initializing} onClick={() => { onStartPool(); setMenu(false) }}><Icon>＋</Icon>Start a pool</button>}
+        {wallet.devMode && <button data-testid="start-pool" disabled={creatingPool || initializing || setupPending} onClick={() => { onStartPool(); setMenu(false) }}><Icon>＋</Icon>Start a pool</button>}
         <button data-testid="side-copilot-btn" onClick={() => { setCopilotOpen(true); setMenu(false) }}><Icon>🤖</Icon>ComFi Copilot</button>
       </nav>
       <div className="side-pools">
@@ -390,7 +391,7 @@ export function App() {
                 : 'ComFi In-Browser wallet connected'} · <CopyAddress address={wallet.endpoint} label="RPC URL" />
         </div>
       )}
-      <WalletModal isOpen={walletModalOpen} onClose={() => setWalletModalOpen(false)} />
+      <WalletModal isOpen={walletModalOpen} onClose={() => setWalletModalOpen(false)} onSetup={() => { setInviteAcceptOpen(false); setAccountPoolOpen(false); setView('account') }} />
       <CopilotPanel
         isOpen={copilotOpen}
         onClose={() => setCopilotOpen(false)}
@@ -401,7 +402,7 @@ export function App() {
         walletConnected={wallet.connected}
         walletAddress={wallet.publicKey}
       />
-      {accountPoolOpen && <PoolAccountSetup key={`${poolSource}:${wallet.walletMode}`} onClose={() => setAccountPoolOpen(false)} onAccount={() => { setAccountPoolOpen(false); setView('account') }} onCreated={address => {
+      {accountPoolOpen && !setupPending && <PoolAccountSetup key={`${poolSource}:${wallet.walletMode}`} onClose={() => setAccountPoolOpen(false)} onAccount={() => { setAccountPoolOpen(false); setView('account') }} onCreated={address => {
         setAccountPoolOpen(false)
         setView('overview')
         setNotice(<>Pool creation verified: <CopyAddress address={address} label="pool address" short={4} />.</>)
@@ -441,7 +442,7 @@ export function App() {
       />
       {poolError && view !== 'inspector' && <div className="pool-error" role="alert">Could not load pools on {NETWORK_LABELS[wallet.network]}: {poolError}</div>}
       {notice && <div className="toast" role="status"><span>{notice}</span><button aria-label="Dismiss notice" onClick={closeNotice}>×</button></div>}
-      {view === 'account' && <UserAccountPanel key={`${wallet.network}:${wallet.endpoint}:${wallet.walletMode}:${wallet.publicKey}`} />}
+      {view === 'account' && <UserAccountPanel key={`${wallet.network}:${wallet.endpoint}:${wallet.walletMode}:${setupPending ? wallet.inBrowserWallet.publicKey : wallet.publicKey}`} />}
       {wallet.devMode && view === 'inspector' && <ChainInspector key={`${wallet.network}:${wallet.endpoint}:${wallet.programId}`} />}
       {view === 'automations' && <AutomationDeployerRegistry key={`${poolSource}:${wallet.walletMode}`} />}
       {view === 'overview' && (
@@ -454,7 +455,7 @@ export function App() {
           loadingPools={loadingPools}
           onSelect={goPool}
           onInitialize={wallet.useLocalnetApi && wallet.walletMode === 'mock' ? initialize : undefined}
-          onStart={wallet.devMode ? createPool : undefined}
+          onStart={wallet.devMode && !setupPending ? createPool : undefined}
           onOpenCreateModal={wallet.useLocalnetApi && wallet.walletMode === 'mock' ? onStartPool : undefined}
           creatingPool={creatingPool}
           initializing={initializing}

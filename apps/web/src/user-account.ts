@@ -31,9 +31,13 @@ const u64 = (value: bigint): Bytes => {
 const base64url = (value: Uint8Array) => btoa(String.fromCharCode(...value)).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_')
 const fromBase64url = (value: string) => bytes(Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), char => char.charCodeAt(0)))
 
-export function requireAccountWallet(network: string, endpoint: string, walletMode: string, wallet?: string): PublicKey {
+export function requireAccountNetwork(network: string, endpoint: string) {
   const url = new URL(endpoint)
   if (network !== 'localnet' || !['http:', 'https:'].includes(url.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || url.username || url.password) throw new Error('User accounts currently require a localnet RPC.')
+}
+
+export function requireAccountWallet(network: string, endpoint: string, walletMode: string, wallet?: string): PublicKey {
+  requireAccountNetwork(network, endpoint)
   if (!wallet || !['in-browser', 'phantom', 'backpack'].includes(walletMode)) throw new Error('Connect a base wallet: ComFi Wallet, Phantom, or Backpack.')
   return new PublicKey(wallet)
 }

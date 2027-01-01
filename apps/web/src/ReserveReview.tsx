@@ -6,6 +6,7 @@ import './reserve.css'
 export type ReviewChoice = 'approve' | 'cancel' | 'recheck'
 export type Review = {
   network: string
+  setup?: import('./user-account').ProfileSetup
   action: Estimate
   rechecked?: boolean
   checking?: boolean
@@ -36,6 +37,13 @@ export function ReserveReview({ review }: { review: Review }) {
     >
       <span className="eyebrow">PERSONAL WALLET · {review.network.toUpperCase()}</span>
       <h2 id="reserve-title">{low ? 'Add SOL to continue' : 'Review transaction'}</h2>
+      {review.setup && <>
+        <p>{review.setup.operation === 'create' ? 'Create profile' : 'Link to existing profile'}</p>
+        <code>{review.setup.profile}</code>
+        <p>Wallet to link</p>
+        <code>{review.setup.wallet}</code>
+        <p>Linking grants no pool membership, voting power or access to another wallet’s funds.</p>
+      </>}
       <p>Action fee payer</p>
       <code>{action.wallet.toBase58()}</code>
       {source && (
@@ -77,7 +85,7 @@ export function ReserveReview({ review }: { review: Review }) {
             {checking ? 'Rechecking…' : 'Recheck balance'}
           </button>
         ) : (
-          <button type="button" className="primary" onClick={() => resolve('approve')}>Approve action</button>
+          <button type="button" className="primary" onClick={() => resolve('approve')}>{review.setup ? 'Approve profile link' : 'Approve action'}</button>
         )}
       </div>
     </dialog>

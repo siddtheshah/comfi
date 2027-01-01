@@ -1,15 +1,22 @@
 import { CopyAddress, CopyAddressButton } from './CopyAddress'
 import { useEffect, useRef, useState } from 'react'
-import { Connection } from '@solana/web3.js'
+import { Connection, PublicKey } from '@solana/web3.js'
+import { bindAppWallet, walletStorageLock } from './app-setup'
+import { getPhantomProvider, phantomAddress, type PhantomWindow } from './phantom-wallet'
+import { getBackpackProvider, backpackAddress, type BackpackWindow } from './backpack-wallet'
 import { useWallet } from './wallet'
 import {
-  accountAddresses, accountChainContext, approvalExpiry, authenticator, bindCreationCredential, creationTransaction,
+  accountAddresses, accountChainContext, approvalExpiry, authenticator, bindCreationCredential, credentialStorageKey, type ProfileSetup,
   fetchUserAccount, hex, lookupUserAccount, newCredential, openCredential, parseCredentialBackup, parseCredentialRecord, profileTransaction,
-  requireAccountWallet, sealCredential, sha256, type AccountState,
+  requireAccountNetwork, requireAccountWallet, sealCredential, sha256, type AccountState,
 } from './user-account'
 
 export function UserAccountPanel() {
   const wallet = useWallet()
+  const app = wallet.inBrowserWallet
+  const baseAddress = wallet.walletMode === 'in-browser' && app.pending ? app.publicKey : wallet.publicKey
+  const [target, setTarget] = useState<{ mode: ProfileSetup['walletMode']; address: string }>()
+  const [backedUp, setBackedUp] = useState(false)
   const [passcode, setPasscode] = useState('')
   const [confirmation, setConfirmation] = useState('')
   const [profile, setProfile] = useState('')
@@ -31,7 +38,7 @@ export function UserAccountPanel() {
     const clearPasscode = () => { if (document.hidden) { setPasscode(''); setConfirmation('') } }
     document.addEventListener('visibilitychange', clearPasscode)
     const check = async () => {
-      const base = requireAccountWallet(wallet.network, wallet.endpoint, wallet.walletMode, wallet.publicKey)
+      const base = requireAccountWallet(wallet.network, wallet.endpoint, wallet.walletMode, baseAddress)
       const key = await accountChainContext(new Connection(wallet.endpoint, 'confirmed'), base)
       const raw = localStorage.getItem(key)
       if (raw) parseCredentialRecord(raw)
@@ -40,11 +47,12 @@ export function UserAccountPanel() {
     void check().catch(value => { if (alive.current) setError(value instanceof Error ? value.message : String(value)) })
       .finally(() => { if (alive.current) setChecking(false) })
     return () => { alive.current = false; document.removeEventListener('visibilitychange', clearPasscode) }
-  }, [wallet.network, wallet.endpoint, wallet.walletMode, wallet.publicKey])
+  }, [wallet.network, wallet.endpoint, wallet.walletMode, baseAddress])
 
   const logout = () => {
     if (operation.current || busy) return
     setAccount(null)
+    setTarget(undefined)
     setPasscode('')
     setConfirmation('')
     setProfile('')
@@ -53,17 +61,59 @@ export function UserAccountPanel() {
     setNotice('Logged out of UserAccount.')
   }
 
-  const run = async (action: 'load' | 'create' | 'recover' | 'update') => {
+  const choose = async (mode: ProfileSetup['walletMode']) => {
+    if (operation.current) return
+    operation.current = true
+    setBusy(true); setError(''); setNotice(''); setSignature(''); setTarget(undefined); setPasscode(''); setConfirmation('')
+    try {
+      let address: string
+      if (mode === 'in-browser') {
+        requireAccountNetwork(wallet.network, wallet.endpoint)
+        const genesis = await connection.getGenesisHash()
+        if (!alive.current) throw new Error('Wallet changed during setup.')
+        const existing = account && baseAddress ? { profile: account.address, linkedWallet: baseAddress } : undefined
+        if (app.pending && (app.pending.genesis !== genesis || app.pending.linkedWallet !== existing?.linkedWallet ||
+          (existing && app.pending.profile !== existing.profile))) throw new Error('Resume setup with the original wallet, profile and localnet.')
+        address = app.publicKey ?? await app.begin(genesis, existing)
+        if (!alive.current) throw new Error('Wallet changed during setup.')
+        if (!account) {
+          if (app.publicKey && wallet.walletMode === mode && !app.pending) await wallet.connect()
+          else wallet.setWalletMode(mode)
+          return
+        }
+      } else if (mode === 'phantom') {
+        const provider = getPhantomProvider(window as PhantomWindow)
+        if (!provider?.signTransaction) throw new Error('Install Phantom to sign this link.')
+        address = phantomAddress((await provider.connect()).publicKey)
+      } else {
+        const provider = getBackpackProvider(window as BackpackWindow)
+        if (!provider?.signTransaction) throw new Error('Install Backpack to sign this link.')
+        address = backpackAddress((await provider.connect())?.publicKey ?? provider.publicKey)
+      }
+      if (address === baseAddress) throw new Error('Choose a different wallet to link.')
+      if (alive.current) setTarget({ mode, address })
+    } catch (value) {
+      if (alive.current) setError(value instanceof Error ? value.message : String(value))
+    } finally {
+      operation.current = false
+      if (alive.current) setBusy(false)
+    }
+  }
+
+  const run = async (action: 'load' | 'create' | 'recover' | 'update' | 'link') => {
     if (operation.current) return
     operation.current = true
     setBusy(true); setError(''); setNotice(''); setSignature('')
     const suppliedPasscode = passcode
     setPasscode(''); setConfirmation('')
     try {
-      const base = requireAccountWallet(wallet.network, wallet.endpoint, wallet.walletMode, wallet.publicKey)
+      const base = requireAccountWallet(wallet.network, wallet.endpoint, wallet.walletMode, baseAddress)
       if (!storageKey) throw new Error('Account setup is not ready. Check the localnet connection.')
       if (!saved && suppliedPasscode !== confirmation) throw new Error('Passcodes do not match.')
+      const genesis = await connection.getGenesisHash()
+      if (storageKey !== credentialStorageKey(genesis, base)) throw new Error('Localnet changed. Reopen User account.')
       const raw = localStorage.getItem(storageKey)
+      if (!raw && saved) throw new Error('Restore the saved credential before continuing.')
       if (!raw && action !== 'create') throw new Error('Create a UserAccount first.')
       const record = raw === null ? undefined : parseCredentialRecord(raw)
       let credential = record ? await openCredential(record, suppliedPasscode, storageKey) : await newCredential(base)
@@ -86,29 +136,66 @@ export function UserAccountPanel() {
         auth = await authenticator(credential)
         current = await fetchUserAccount(connection, auth, base)
       }
-      if (!record || legacy) {
-        // Save before signing so uncertain submissions can be retried at the same address.
-        const encrypted = await sealCredential(credential, suppliedPasscode, storageKey)
+      const intended = (await accountAddresses(auth, base)).user.toBase58()
+      if (account && current?.address !== account.address) throw new Error('The loaded profile changed. Reopen User account.')
+      const appTarget = action === 'link' ? target?.mode === 'in-browser' : wallet.walletMode === 'in-browser'
+      if (appTarget && app.pending && !backedUp) throw new Error('Back up the wallet key before continuing.')
+      const encrypted = !record || legacy ? await sealCredential(credential, suppliedPasscode, storageKey) : undefined
+      await navigator.locks.request(walletStorageLock, () => {
         if (!alive.current) throw new Error('Wallet or network changed. Retry with the selected base wallet.')
         if (localStorage.getItem(storageKey) !== raw) throw new Error('The saved credential changed in another tab. Reopen User account.')
-        localStorage.setItem(storageKey, JSON.stringify(legacy ? { ...encrypted, legacy } : encrypted))
-        setSaved(true)
-      }
-      if (!alive.current) throw new Error('Wallet or network changed. Retry with the selected base wallet.')
+        // Save before signing so uncertain submissions can be retried at the same address.
+        if (encrypted) {
+          localStorage.setItem(storageKey, JSON.stringify(legacy ? { ...encrypted, legacy } : encrypted))
+          setSaved(true)
+        }
+        if (appTarget && app.pending) {
+          bindAppWallet(localStorage, app.publicKey!, genesis, intended, action === 'link' ? baseAddress : undefined)
+        }
+      })
+      if (!alive.current) return
       setCanRecover(false)
       setAccount(current)
-      if (action === 'load') {
+      if (action === 'load' && !(current && appTarget && app.pending)) {
         setNotice(current ? 'Account loaded. Enter your passcode again to authorize a profile update.' : 'Credential saved; creation has not been confirmed. You can retry creation.')
         return
       }
-      if (action !== 'update' && current) { setNotice('This UserAccount already exists. You can update its profile reference.'); return }
-      if (action === 'update' && !current) throw new Error('Create the UserAccount before updating its profile.')
-      if (action === 'update' && (!profile.trim() || new TextEncoder().encode(profile).length > 256)) throw new Error('Enter a profile label of 1–256 UTF-8 bytes.')
-      const reference = action === 'update' ? await sha256(new TextEncoder().encode(profile)) : undefined
+      if (action !== 'update') {
+        if (action === 'link' && (!current || !target)) throw new Error('Load your profile and choose a wallet first.')
+        const mode = action === 'link' ? target!.mode : wallet.walletMode
+        if (mode === 'mock') throw new Error('Select a signing wallet.')
+        const setup: ProfileSetup = {
+          network: wallet.network, profile: intended, wallet: action === 'link' ? target!.address : base.toBase58(),
+          ...(action === 'link' ? { operation: 'link', linkedWallet: base.toBase58() } as const : { operation: 'create' } as const),
+          ...(mode === 'in-browser' ? { walletMode: mode, consent: 'create-app-wallet' } as const : { walletMode: mode, consent: 'link-external' } as const),
+        }
+        const result = await wallet.authorizeProfile(auth, setup, () => alive.current)
+        if (!alive.current) return
+        // A newly linked address can unlock the same local profile. Preserve
+        // any unrelated credential already stored for this wallet.
+        if (action === 'link') {
+          const key = credentialStorageKey(genesis, new PublicKey(setup.wallet))
+          if (localStorage.getItem(key) === null) {
+            const encrypted = await sealCredential(credential, suppliedPasscode, key)
+            if (!alive.current) return
+            await navigator.locks.request(walletStorageLock, () => {
+              if (alive.current && localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(encrypted))
+            })
+          }
+        }
+        if (!alive.current) return
+        if (appTarget && app.pending) await app.finish(setup.wallet, intended)
+        setAccount(result.account)
+        setSignature(result.signature ?? '')
+        setTarget(undefined)
+        setNotice(action === 'link' ? 'Wallet link verified on localnet. Switch wallets to use the linked address.' : 'UserAccount created and verified on localnet.')
+        return
+      }
+      if (!current) throw new Error('Create the UserAccount before updating its profile.')
+      if (!profile.trim() || new TextEncoder().encode(profile).length > 256) throw new Error('Enter a profile label of 1–256 UTF-8 bytes.')
+      const reference = await sha256(new TextEncoder().encode(profile))
       const expires = await approvalExpiry(connection)
-      const transaction = action === 'update'
-        ? await profileTransaction(auth, base, current!, reference!, expires)
-        : await creationTransaction(auth, base, expires)
+      const transaction = await profileTransaction(auth, base, current, reference, expires)
       if (!alive.current) throw new Error('Wallet or network changed. Retry with the selected base wallet.')
       setNotice('Approve the transaction with your base wallet…')
       const txSignature = await wallet.sendTransaction(transaction)
@@ -116,12 +203,12 @@ export function UserAccountPanel() {
       setSignature(txSignature)
       setNotice('Transaction confirmed. Verifying account state…')
       const updated = await fetchUserAccount(connection, auth, base)
-      if (!updated || (reference && (updated.profileReference !== hex(reference) || updated.nextSequence !== current!.nextSequence + 1n))) throw new Error('Transaction confirmed but account readback does not match. Reload the account before retrying.')
+      if (!updated || updated.profileReference !== hex(reference) || updated.nextSequence !== current.nextSequence + 1n) throw new Error('Transaction confirmed but account readback does not match. Reload the account before retrying.')
       const { user } = await accountAddresses(auth, base)
       if (updated.address !== user.toBase58()) throw new Error('Confirmed account address does not match the saved credential.')
       if (alive.current) {
         setAccount(updated)
-        setNotice(action === 'update' ? 'Profile reference updated and verified on localnet.' : 'UserAccount created and verified on localnet.')
+        setNotice('Profile reference updated and verified on localnet.')
         setProfile('')
       }
     } catch (value) {
@@ -149,26 +236,53 @@ export function UserAccountPanel() {
     try {
       if (file.size > 16_384) throw new Error('Account backup is too large.')
       const record = parseCredentialBackup(await file.text(), storageKey)
-      if (!alive.current) throw new Error('Wallet or network changed. Reopen User account.')
-      if (localStorage.getItem(storageKey)) throw new Error('An account credential is already saved. Nothing was overwritten.')
-      localStorage.setItem(storageKey, JSON.stringify(record))
+      await navigator.locks.request(walletStorageLock, () => {
+        if (!alive.current) throw new Error('Wallet or network changed. Reopen User account.')
+        if (localStorage.getItem(storageKey) !== null) throw new Error('An account credential is already saved. Nothing was overwritten.')
+        localStorage.setItem(storageKey, JSON.stringify(record))
+      })
       setSaved(true); setPasscode(''); setConfirmation('')
       setNotice('Encrypted backup restored. Enter its passcode and load your account.')
     } catch (value) { if (alive.current) setError(value instanceof Error ? value.message : String(value)) }
     finally { operation.current = false; if (alive.current) setBusy(false) }
   }
 
+  const needsBackup = app.pending && (wallet.walletMode === 'in-browser' || target?.mode === 'in-browser')
+  const downloadWallet = () => {
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(new Blob([app.exportSecretJson()], { type: 'application/json' }))
+    link.download = 'comfi-localnet-wallet.json'
+    link.click()
+    URL.revokeObjectURL(link.href)
+    setBackedUp(true)
+  }
+
   return <section className="page user-account-page" aria-labelledby="user-account-title">
     <p className="eyebrow">Your ComFi identity</p>
     <h1 id="user-account-title">User account</h1>
-    <p>Create a stable identity with your base wallet and a browser passcode. Each transaction requires both.</p>
+    <p>Localnet only. Create a profile with your wallet and browser passcode, or load an existing profile to add another wallet. Pool actions stay separate.</p>
     <div className="user-account-grid">
       <div className="form-card">
-        <h2>{account ? 'Update your profile' : saved ? 'Your saved account' : 'Create a UserAccount'}</h2>
-        <p className="account-base">Base wallet: {wallet.publicKey ? <CopyAddress address={wallet.publicKey} label="base wallet address" /> : 'Disconnected'}</p>
-        {wallet.walletMode === 'mock' && <button className="primary" onClick={() => wallet.setWalletMode('in-browser')}>Use ComFi base wallet</button>}
-        <form onSubmit={event => { event.preventDefault(); void run(account ? 'update' : canRecover ? 'recover' : 'create') }}>
-          {account && <label>Profile label
+        <h2>{target ? 'Link a wallet' : account ? 'Update your profile' : saved ? 'Your saved account' : 'Create a UserAccount'}</h2>
+        <p className="account-base">Base wallet: {baseAddress ? <CopyAddress address={baseAddress} label="base wallet address" /> : 'Disconnected'}</p>
+        {wallet.network === 'localnet' && (!baseAddress || wallet.walletMode === 'mock') && <>
+          <p className="form-note">Connect Phantom or Backpack in the wallet manager, or start a ComFi wallet with a new profile here.</p>
+          <button className="primary" disabled={busy || Boolean(app.loadError)} onClick={() => void choose('in-browser')}>{app.publicKey ? 'Use ComFi base wallet' : 'Create ComFi wallet'}</button>
+        </>}
+        {!target && app.pending?.linkedWallet && <p className="account-base">Resume with the original base wallet <code>{app.pending.linkedWallet}</code>. Load its profile and select the ComFi wallet.</p>}
+        {account && !target && <div className="account-actions">
+          {wallet.walletMode !== 'in-browser' && <button disabled={busy} className="ghost" onClick={() => void choose('in-browser')}>{app.pending ? 'Resume ComFi wallet' : app.publicKey ? 'Link ComFi wallet' : 'Create ComFi wallet'}</button>}
+          {wallet.walletMode !== 'phantom' && <button disabled={busy} className="ghost" onClick={() => void choose('phantom')}>Link Phantom</button>}
+          {wallet.walletMode !== 'backpack' && <button disabled={busy} className="ghost" onClick={() => void choose('backpack')}>Link Backpack</button>}
+        </div>}
+        {target && <p className="account-base">New wallet <code>{target.address}</code></p>}
+        {needsBackup && backedUp && <p className="form-note">Keep your key offline. Download the encrypted profile backup separately once it is available.</p>}
+        {needsBackup && !backedUp && <>
+          <p className="form-note">Save the wallet key before funding. Anyone with this file or access to this browser’s local storage can control the wallet. Keep the file offline and separate from your encrypted profile backup.</p>
+          <button type="button" className="ghost" onClick={downloadWallet}>Download wallet key</button>
+        </>}
+        {baseAddress && wallet.walletMode !== 'mock' && !(wallet.walletMode === 'in-browser' && app.pending?.linkedWallet) && <form onSubmit={event => { event.preventDefault(); void run(target ? 'link' : account ? 'update' : canRecover ? 'recover' : 'create') }}>
+          {account && !target && <label>Profile label
             <input value={profile} onChange={event => setProfile(event.target.value)} placeholder="e.g. My first ComFi profile" disabled={busy} required />
           </label>}
           <label>Browser passcode
@@ -181,13 +295,14 @@ export function UserAccountPanel() {
           </label>}
           <p className="form-note">Use at least 8 characters. Your passcode encrypts a separate authenticator key in this browser and is required for every account transaction. Keep your passcode and encrypted backup; there is no passcode reset yet.</p>
           <div className="account-actions">
-            <button className="primary" type="submit" disabled={busy || checking || !storageKey}>
-              {busy ? 'Working…' : account ? 'Send test update' : canRecover ? 'Recover with saved key' : saved ? 'Create or recover account' : 'Create UserAccount'}
+            <button className="primary" type="submit" disabled={busy || checking || !storageKey || Boolean(needsBackup && !backedUp)}>
+              {busy ? 'Working…' : target ? 'Review wallet link' : account ? 'Send test update' : canRecover ? 'Recover with saved key' : saved ? 'Create or recover account' : 'Create UserAccount'}
             </button>
             {saved && !account && <button className="ghost" type="button" onClick={() => void run('load')} disabled={busy || !storageKey || !passcode}>Load account</button>}
+            {target && <button className="ghost" type="button" onClick={() => { setTarget(undefined); setPasscode('') }} disabled={busy}>Cancel link</button>}
             {account && <button className="ghost" type="button" onClick={logout} disabled={busy}>Log out</button>}
           </div>
-        </form>
+        </form>}
         {checking && <p role="status">Checking the localnet account program…</p>}
         {error && <p className="account-error" role="alert">{error}</p>}
         {notice && <p role="status">{notice}</p>}

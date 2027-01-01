@@ -95,6 +95,11 @@ test('direct join encodes the initial deposit and uses a non-associated funded t
 })
 
 test('deposit rejects invalid amounts, nonmembers, inactive accounts, and insufficient deployment USDC', async () => {
+  const missing = fixture()
+  missing.getTokenAccountsByOwner = async () => ({ context: { slot: 1 }, value: [] })
+  await assert.rejects(build(missing, programId, creator, snapshot({ member: false }), 'join', '10'), {
+    message: 'USDC shortfall: 10.00 USDC. Fund one account on this network with the full 10.00 USDC. This wallet has no usable USDC account on this network.',
+  })
   const connection = fixture(1_000_000n)
   await assert.rejects(build(connection, programId, creator, snapshot(), 'unknown' as never, '1'), { message: 'Invalid membership funding action.' })
   await assert.rejects(build(connection, programId, creator, snapshot(), 'deposit', '1e1'), { message: 'Enter a USDC amount with up to six decimal places.' })
@@ -104,7 +109,7 @@ test('deposit rejects invalid amounts, nonmembers, inactive accounts, and insuff
   const inactive = snapshot()
   inactive.members[0].status = 'Evicted'
   await assert.rejects(build(connection, programId, creator, inactive, 'deposit', '1'), { message: 'An active pool membership is required to deposit.' })
-  await assert.rejects(build(connection, programId, creator, snapshot(), 'deposit', '2'), { message: 'No account for this wallet holds enough deployment USDC for the deposit.' })
+  await assert.rejects(build(connection, programId, creator, snapshot(), 'deposit', '2'), { message: `USDC shortfall: 1.00 USDC. Fund one account on this network with the full 2.00 USDC. Account ${alternate.toBase58()} has 1.00 USDC available.` })
   await assert.rejects(build(connection, programId, creator, snapshot({ closing: true }), 'deposit', '1'), { message: 'This pool is closing.' })
   const overdue = snapshot({ cursor: true })
   overdue.pool.testingEnabled = false

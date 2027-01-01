@@ -5,7 +5,7 @@ import { useWallet } from './wallet'
 import { formatUsdc } from './solana'
 import { DepositHistory } from './DepositHistory'
 import { prepareClosureClaims } from '../../shared/closure-claims'
-import { buildMembershipFundingTransaction, formatFundingAmount, fundingPoolBlocker } from './membership'
+import { buildMembershipFundingTransaction, formatFundingAmount, fundingPoolBlocker, UsdcShortfall } from './membership'
 import type { PoolItem } from './data'
 import {
   buildGovernanceTransaction,
@@ -65,6 +65,7 @@ export function PeopleView({
   const [loaded, setLoaded] = useState<{ source: string; snapshot: GovernanceSnapshot } | null>(null)
   const snapshot = loaded?.source === source ? loaded.snapshot : null
   const [error, setError] = useState('')
+  const [retry, setRetry] = useState<{ kind: 'join' | 'deposit'; amount: string }>()
   const [actionError, setActionError] = useState('')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
@@ -124,6 +125,7 @@ export function PeopleView({
   useEffect(() => {
     setMessage('')
     setActionError('')
+    setRetry(undefined)
     setBusy(inFlight.current.has(source))
     setConfirmLeave(false)
   }, [source])
@@ -148,6 +150,7 @@ export function PeopleView({
     inFlight.current.add(source)
     setBusy(true)
     setActionError('')
+    setRetry(undefined)
     setMessage('')
     try {
       const connection = new Connection(wallet.endpoint, 'confirmed')
@@ -179,6 +182,7 @@ export function PeopleView({
       }
     } catch (failure) {
       if (mounted.current && sourceRef.current === activeSource) {
+        if (failure instanceof UsdcShortfall && 'amount' in operation) setRetry(operation)
         setActionError(failure instanceof Error ? failure.message : String(failure))
       }
     } finally {
@@ -488,6 +492,10 @@ export function PeopleView({
       {subTab === 'actions' && (
         <div className="my-membership-section" data-testid="my-membership-section">
           {actionError && <p className="pool-error" role="alert">{actionError}</p>}
+          {retry && <div className="account-actions">
+            <button className="ghost" onClick={() => { setActionError(''); setRetry(undefined) }}>Cancel</button>
+            <button className="primary" onClick={() => void transact(retry)}>Recheck USDC</button>
+          </div>}
           {!wallet.connected ? (
             <div className="empty-notice-card">
               <h3>Connect Your Wallet</h3>
@@ -505,7 +513,7 @@ export function PeopleView({
               {admissionOpen && !fundingUnavailable && (
                 canSign
                   ? <FundingForm key={`${source}:${completedFunding}`} joining minimum={snapshot.pool.minimumDepositAtomic}
-                      obligation={snapshot.pool.memberObligationAmountAtomic} disabled={busy}
+                      obligation={snapshot.pool.memberObligationAmountAtomic} disabled={busy || Boolean(retry)}
                       onSubmit={amount => void transact({ kind: 'join', amount })} />
                   : <p>Connect a signing wallet to join this pool.</p>
               )}
@@ -564,7 +572,7 @@ export function PeopleView({
                 {own.status === 'Active' && !fundingUnavailable && (
                   canSign
                     ? <FundingForm key={`${source}:${completedFunding}`} minimum={snapshot.pool.minimumDepositAtomic}
-                        obligation={snapshot.pool.memberObligationAmountAtomic} disabled={busy}
+                        obligation={snapshot.pool.memberObligationAmountAtomic} disabled={busy || Boolean(retry)}
                         onSubmit={amount => void transact({ kind: 'deposit', amount })} />
                     : <div className="lifecycle-card"><h4>Deposit USDC</h4><p>Connect a signing wallet to deposit.</p></div>
                 )}

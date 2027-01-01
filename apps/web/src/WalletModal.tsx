@@ -5,9 +5,10 @@ import { NETWORK_LABELS } from './network'
 interface WalletModalProps {
   isOpen: boolean
   onClose: () => void
+  onSetup: () => void
 }
 
-export function WalletModal({ isOpen, onClose }: WalletModalProps) {
+export function WalletModal({ isOpen, onClose, onSetup }: WalletModalProps) {
   const wallet = useWallet()
   const { inBrowserWallet, walletMode, setWalletMode } = wallet
 
@@ -18,7 +19,6 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
   const [importInput, setImportInput] = useState('')
   const [importError, setImportError] = useState<string | null>(null)
   const [faucetError, setFaucetError] = useState('')
-  const [confirmGenerate, setConfirmGenerate] = useState(false)
   const activeMode = useRef({ mode: walletMode, revision: 0 })
   if (activeMode.current.mode !== walletMode) {
     activeMode.current = { mode: walletMode, revision: activeMode.current.revision + 1 }
@@ -42,32 +42,17 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
     }
   }
 
-  const handleImport = () => {
+  const handleImport = async () => {
     setImportError(null)
     try {
       if (!importInput.trim()) {
         throw new Error('Please enter a secret key (Base58 or JSON byte array).')
       }
-      inBrowserWallet.importSecret(importInput)
+      await inBrowserWallet.importSecret(importInput)
       setImportInput('')
-      setConfirmGenerate(false)
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
       setImportError(msg)
-    }
-  }
-
-  const handleGenerate = () => {
-    if (!confirmGenerate) {
-      setConfirmGenerate(true)
-      return
-    }
-    setConfirmGenerate(false)
-    setImportError(null)
-    try {
-      inBrowserWallet.generateNew()
-    } catch (error: unknown) {
-      setImportError(error instanceof Error ? error.message : String(error))
     }
   }
 
@@ -75,7 +60,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
     copyAttempt.current++
     setCopiedField(null)
     setCopyError(null)
-    setConfirmGenerate(false)
+    setShowExport(false); setImportInput('')
     onClose()
   }
   const activePubkey = wallet.publicKey
@@ -159,12 +144,20 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
         {copyError && <p className="wallet-alert error" role="alert">{copyError}</p>}
         {wallet.connectionError && <p className="wallet-alert error" role="alert">{wallet.connectionError}</p>}
 
+        {walletMode !== 'mock' && wallet.devMode && wallet.network === 'localnet' && (wallet.connected || walletMode === 'in-browser') &&
+          <div className="wallet-management-card">
+            <p className="wallet-card-desc">Connecting alone changes no profile. To add a wallet to an existing profile, first load it with your linked wallet.</p>
+            <button className="primary" onClick={() => { closeModal(); onSetup() }}>
+              {walletMode !== 'in-browser' ? 'Set up or load profile' : inBrowserWallet.pending ? 'Resume wallet setup' : browserWalletAvailable ? 'Manage profile' : 'Set up ComFi wallet'}
+            </button>
+          </div>}
+        {walletMode === 'in-browser' && wallet.network !== 'localnet' && !wallet.connected && <p>New ComFi wallet setup is available on localnet only. Connect an external wallet or restore a saved ComFi wallet.</p>}
         {/* In-Browser Wallet Content */}
         {walletMode === 'in-browser' ? (
           <>
             {inBrowserWallet.loadError && (
               <div className="wallet-alert error" role="alert">
-                {inBrowserWallet.loadError} Existing key data is preserved. Import a backed-up private key or confirm replacing the stored key.
+                {inBrowserWallet.loadError} Existing key data is preserved. Restore the ComFi wallet from your backup.
               </div>
             )}
             {/* Balances Card */}
@@ -209,7 +202,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
             )}
 
             {/* Localnet / Devnet Airdrop Faucet */}
-            {wallet.devMode && <div className="wallet-faucet-card">
+            {wallet.devMode && !inBrowserWallet.pending && <div className="wallet-faucet-card">
               <span className="wallet-card-label">Localnet & Devnet Faucet</span>
               <p className="wallet-card-desc">
                 Instantly fund your browser keypair with test SOL and USDC.
@@ -242,14 +235,6 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
               <span className="wallet-card-label">Keypair Management</span>
               
               <div className="wallet-actions-row">
-                <button
-                  type="button"
-                  className={`btn-subtle ${confirmGenerate ? 'btn-danger' : ''}`}
-                  onClick={handleGenerate}
-                >
-                  {confirmGenerate ? '⚠️ Confirm Overwrite?' : '🔑 1-Click New Keypair'}
-                </button>
-
                 <button
                   type="button"
                   className="btn-subtle"
@@ -295,8 +280,8 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
               )}
 
               {/* Import Panel */}
-              <div className="wallet-import-panel">
-                <span className="wallet-sublabel">Import Existing Private Key</span>
+              {!browserWalletAvailable && <div className="wallet-import-panel">
+                <span className="wallet-sublabel">Restore ComFi wallet from backup</span>
                 <div className="import-row">
                   <input
                     type="password"
@@ -315,7 +300,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
                   </button>
                 </div>
                 {importError && <p role="alert" className="import-error-msg">{importError}</p>}
-              </div>
+              </div>}
             </div>
           </>
         ) : walletMode === 'phantom' ? (
@@ -400,7 +385,7 @@ export function WalletModal({ isOpen, onClose }: WalletModalProps) {
           <button
             type="button"
             className="disconnect-btn"
-            disabled={wallet.isConnecting || (walletMode === 'in-browser' && !browserWalletAvailable) || (walletMode === 'phantom' && !wallet.phantomAvailable) || (walletMode === 'backpack' && !wallet.backpackAvailable)}
+            disabled={wallet.isConnecting || (walletMode === 'in-browser' && (!browserWalletAvailable || Boolean(inBrowserWallet.pending))) || (walletMode === 'phantom' && !wallet.phantomAvailable) || (walletMode === 'backpack' && !wallet.backpackAvailable)}
             onClick={() => runWalletAction(wallet.connected ? wallet.disconnect : wallet.connect)}
           >
             {wallet.connected ? 'Disconnect' : 'Connect Wallet'}

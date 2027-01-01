@@ -1,13 +1,14 @@
 import { expect, test } from '@playwright/test'
 import { createHash } from 'node:crypto'
-import { Connection, PublicKey } from '@solana/web3.js'
+import { Connection, Keypair, PublicKey, Transaction } from '@solana/web3.js'
 import { authenticator, accountAddresses, credentialStorageKey, newCredential, openCredential, sealCredential, USER_ACCOUNT_PROGRAM } from '../src/user-account'
 
 test('create, reload, and update a passcode-authenticated UserAccount on the real localnet', async ({ page }) => {
   await page.goto('/?dev=true')
   await page.getByRole('button', { name: 'User account', exact: true }).click()
   await expect(page.getByRole('alert')).toContainText('Connect a base wallet')
-  await page.getByRole('button', { name: 'Use ComFi base wallet' }).click()
+  await page.getByRole('button', { name: 'Create ComFi wallet' }).click()
+  await page.getByRole('button', { name: 'Download wallet key' }).click()
   await expect(page.getByRole('button', { name: 'Create UserAccount', exact: true })).toBeEnabled()
 
   // Only test SOL is provided externally; creation/signing/confirmation/readback
@@ -27,7 +28,7 @@ test('create, reload, and update a passcode-authenticated UserAccount on the rea
   await page.getByLabel('Browser passcode', { exact: true }).fill(passcode)
   await page.getByLabel('Confirm passcode', { exact: true }).fill(passcode)
   await page.getByRole('button', { name: 'Create UserAccount', exact: true }).click()
-  await page.getByRole('button', { name: 'Approve action' }).click()
+  await page.getByRole('button', { name: 'Approve profile link' }).click()
   await expect(page.getByRole('status')).toContainText('UserAccount created and verified', { timeout: 30_000 })
   const user = await page.getByTestId('user-account-address').innerText()
   await expect(page.getByTestId('user-account-sequence')).toHaveText('1')
@@ -101,7 +102,8 @@ test('create, reload, and update a passcode-authenticated UserAccount on the rea
 test('a legacy creation conflict can be recovered with the original encrypted key', async ({ page }) => {
   await page.goto('/?dev=true')
   await page.getByRole('button', { name: 'User account', exact: true }).click()
-  await page.getByRole('button', { name: 'Use ComFi base wallet' }).click()
+  await page.getByRole('button', { name: 'Create ComFi wallet' }).click()
+  await page.getByRole('button', { name: 'Download wallet key' }).click()
   await expect(page.getByRole('button', { name: 'Create UserAccount', exact: true })).toBeEnabled()
 
   const wallet = new PublicKey((await page.locator('.account-base code').innerText()).trim())
@@ -148,6 +150,7 @@ test('a legacy creation conflict can be recovered with the original encrypted ke
 
   await passcodeField.fill(passcode)
   await page.getByRole('button', { name: 'Recover with saved key', exact: true }).click()
+  await page.getByRole('button', { name: 'Approve profile link' }).click()
   await expect(page.getByRole('status')).toContainText('UserAccount created and verified', { timeout: 30_000 })
   const recovered = await readRecord()
   expect(recovered.legacy).toEqual(legacy)
@@ -157,4 +160,154 @@ test('a legacy creation conflict can be recovered with the original encrypted ke
   const { user } = await accountAddresses(await authenticator(unlocked), wallet)
   expect(user.equals(old.user)).toBe(false)
   await expect(page.getByTestId('user-account-address')).toHaveText(user.toBase58())
+})
+
+test('external consent and interrupted app wallet linking preserve both signers and the intended profile', async ({ page }, testInfo) => {
+  const rpc = 'http://127.0.0.1:18899'
+  const connection = new Connection(rpc, 'confirmed')
+  const extension = Keypair.generate()
+  const address = extension.publicKey.toBase58()
+  const signed: Transaction[] = []
+  await page.exposeFunction('approveFixture', (bytes: number[]) => {
+    const tx = Transaction.from(Buffer.from(bytes))
+    expect(tx.feePayer?.toBase58()).toBe(address)
+    expect(tx.instructions).toHaveLength(2)
+    expect(tx.instructions[1].programId.equals(USER_ACCOUNT_PROGRAM)).toBe(true)
+    tx.partialSign(extension)
+    expect(tx.verifySignatures()).toBe(true)
+    signed.push(tx)
+    return Array.from(tx.signature!)
+  })
+  await page.addInitScript(address => {
+    const publicKey = { toBase58: () => address }
+    Object.assign(window, { solana: {
+      isPhantom: true, publicKey, connect: async () => ({ publicKey }),
+      disconnect: async () => {}, on: () => {}, removeListener: () => {},
+      signTransaction: async (tx: Transaction) => {
+        const fixture = window as unknown as { approveFixture: (bytes: number[]) => Promise<number[]>; Buffer: typeof Buffer }
+        const signature = await fixture.approveFixture(Array.from(tx.serialize({ requireAllSignatures: false })))
+        tx.addSignature(tx.feePayer!, fixture.Buffer.from(signature))
+        return tx
+      },
+    } })
+  }, address)
+
+  const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
+  const connect = async () => {
+    await click('⚡ ComFi Wallet')
+    await click('Phantom')
+    await click('Connect Phantom')
+    await click('Set up or load profile')
+    await expect(page.locator('.account-base').first()).toContainText(address)
+  }
+  const pass = 'profile fixture passcode'
+  const unlock = () => page.getByLabel('Browser passcode', { exact: true }).fill(pass)
+  await page.goto('/?dev=true')
+  await connect()
+  expect(signed).toHaveLength(0)
+  await unlock()
+  await page.getByLabel('Confirm passcode').fill(pass)
+  await click('Create UserAccount')
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('SOL shortfall')
+  await expect(dialog).toContainText(address)
+  await click('Cancel')
+  await expect(page.getByRole('alert')).toContainText('Wallet review cancelled.')
+  expect(signed).toHaveLength(0)
+  const funding = await connection.requestAirdrop(extension.publicKey, 1_000_000_000)
+  await expect.poll(async () => (await connection.getSignatureStatuses([funding])).value[0]?.confirmationStatus).toMatch(/confirmed|finalized/)
+  await unlock()
+  await click('Create or recover account')
+  await click('Approve profile link')
+  await expect(page.getByTestId('user-account-sequence')).toHaveText('1')
+  const profile = await page.getByTestId('user-account-address').innerText()
+  expect(signed).toHaveLength(1)
+
+  await click('Create ComFi wallet')
+  await expect(page.getByRole('button', { name: 'Review wallet link' })).toBeDisabled()
+  const target = await page.locator('.account-base').last().locator('code').innerText()
+  await page.screenshot({ path: testInfo.outputPath('backup.png'), fullPage: true })
+  const review = async () => {
+    await click('Download wallet key')
+    await unlock()
+    await click('Review wallet link')
+  }
+  await review()
+  await expect(dialog).toContainText(profile)
+  await expect(dialog).toContainText(target)
+  await expect(dialog).toContainText(address)
+  await dialog.screenshot({ path: testInfo.outputPath('link.png') })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect.poll(() => page.locator('.sidebar').evaluate(node => node.getBoundingClientRect().right)).toBeLessThanOrEqual(0)
+  expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+  await page.screenshot({ path: testInfo.outputPath('link-mobile.png') })
+  await page.setViewportSize({ width: 1280, height: 900 })
+  // Interrupt confirmation only. The transaction still reaches the actual validator.
+  await page.route(rpc, async route => {
+    const request = route.request().postDataJSON()
+    if (request.method !== 'getSignatureStatuses') return route.continue()
+    return route.fulfill({ json: { jsonrpc: '2.0', id: request.id, error: { code: -32000, message: 'Fixture confirmation interrupted' } } })
+  })
+  await click('Approve profile link')
+  await expect(page.locator('.account-error')).toContainText('Fixture confirmation interrupted')
+  expect(signed).toHaveLength(2)
+  expect(signed[1].signatures.map(s => s.publicKey.toBase58())).toEqual([address, target])
+  const link = signed[1].instructions[1].keys[6].pubkey
+  await expect.poll(async () => (await connection.getAccountInfo(link))?.data[72]).toBe(1)
+  await page.unroute(rpc)
+  await page.reload()
+  await connect()
+  await unlock()
+  await click('Load account')
+  await expect(page.getByTestId('user-account-address')).toHaveText(profile)
+  await click('Resume ComFi wallet')
+  await expect(page.locator('.account-base').last()).toContainText(target)
+  await review()
+  await expect(page.getByRole('status')).toContainText('Wallet link verified')
+  await expect(page.getByTestId('user-account-sequence')).toHaveText('2')
+  expect(signed).toHaveLength(2)
+  expect(await connection.getBalance(new PublicKey(target))).toBe(0)
+  await click('⚡ ComFi Wallet')
+  await click('⚡ In-Browser Wallet')
+  await expect(page.locator('.wallet-pubkey-display')).toHaveText(target)
+  await click('Done')
+  await unlock()
+  await click('Load account')
+  await expect(page.getByTestId('user-account-address')).toHaveText(profile)
+  await expect(page.getByTestId('user-account-sequence')).toHaveText('2')
+  expect(signed).toHaveLength(2)
+})
+
+test('simultaneous starts in two tabs create only one recoverable app wallet', async ({ page, context }) => {
+  const other = await context.newPage()
+  const tabs = [page, other]
+  await Promise.all(tabs.map(async tab => {
+    await tab.goto('/?dev=true')
+    await tab.getByRole('button', { name: 'User account', exact: true }).click()
+    await expect(tab.getByRole('button', { name: 'Create ComFi wallet' })).toBeEnabled()
+  }))
+
+  // Queue both tabs behind a held lock so neither can win before both have started.
+  await page.evaluate(() => new Promise<void>(ready => {
+    void navigator.locks.request('comfi:wallet-storage', () => new Promise<void>(release => {
+      window.addEventListener('release-wallet-lock', () => release(), { once: true })
+      ready()
+    }))
+  }))
+  await Promise.all(tabs.map(tab => tab.getByRole('button', { name: 'Create ComFi wallet' }).click()))
+  await expect.poll(() => page.evaluate(async () =>
+    (await navigator.locks.query()).pending?.filter(lock => lock.name === 'comfi:wallet-storage').length
+  )).toBe(2)
+  await page.evaluate(() => window.dispatchEvent(new Event('release-wallet-lock')))
+  const backupVisible = () => Promise.all(tabs.map(tab => tab.getByRole('button', { name: 'Download wallet key' }).isVisible()))
+  await expect.poll(async () => (await backupVisible()).filter(Boolean).length).toBe(1)
+  const winner = (await backupVisible()).indexOf(true)
+  const address = await tabs[winner].locator('.account-base code').innerText()
+  const loser = tabs[1 - winner]
+  await expect(loser.locator('.account-error')).toHaveText('A wallet is already saved. Reopen it to continue.')
+  await loser.reload()
+  await loser.getByRole('button', { name: 'User account', exact: true }).click()
+  await loser.getByRole('button', { name: 'Use ComFi base wallet' }).click()
+  await expect(loser.locator('.account-base code')).toHaveText(address)
+  await expect(loser.getByTestId('start-pool')).toBeDisabled()
 })

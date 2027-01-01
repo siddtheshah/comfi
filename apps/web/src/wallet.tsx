@@ -1,5 +1,7 @@
 import { createContext, type PropsWithChildren, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { Connection, Keypair, PublicKey, Transaction, type BlockhashWithExpiryBlockHeight } from '@solana/web3.js'
+import { beginAppWallet, readAppWallet, walletStorageLock, type PendingWallet } from './app-setup'
+import { authorizeProfileWallet, type Authenticator, type ProfileSetup } from './user-account'
 import { ReserveReview, type Review } from './ReserveReview'
 import { reviewAction } from './reserve-flow'
 import { toBase58 } from './solana'
@@ -19,8 +21,6 @@ import {
   fetchDeploymentUsdcMint,
   fetchSolBalance,
   fetchUsdcBalance,
-  generateNewKeypair,
-  getOrCreateInBrowserKeypair,
   getStoredWalletSecret,
   importKeypairFromSecret,
   requestSolAirdrop,
@@ -39,8 +39,10 @@ export type InBrowserWalletState = {
   isAirdropping: boolean
   statusMessage: string | null
   errorMessage: string | null
-  generateNew: () => void
-  importSecret: (secret: string) => void
+  pending?: PendingWallet
+  begin: (genesis: string, existing?: { profile: string; linkedWallet: string }) => Promise<string>
+  finish: (address: string, profile: string) => Promise<void>
+  importSecret: (secret: string) => Promise<void>
   exportSecretBase58: () => string
   exportSecretJson: () => string
   requestAirdrop: (solAmount?: number) => Promise<string>
@@ -71,6 +73,7 @@ export type WalletState = {
   walletMode: WalletMode
   setWalletMode: (mode: WalletMode) => void
   sendTransaction: (transaction: Transaction, onSubmission?: (signature: string, latest: BlockhashWithExpiryBlockHeight) => void) => Promise<string>
+  authorizeProfile: (auth: Authenticator, setup: ProfileSetup, active: () => boolean) => ReturnType<typeof authorizeProfileWallet>
   inBrowserWallet: InBrowserWalletState
   mockWallet: {
     publicKey?: string
@@ -85,14 +88,11 @@ function requireBrowserKeypair(keypair: Keypair | null): Keypair {
   return keypair
 }
 
-function loadBrowserWallet(createIfMissing: boolean) {
+function loadBrowserWallet() {
   try {
-    // Preserve recovery warnings for existing wallets without creating a key on startup.
-    if (createIfMissing) return { keypair: getOrCreateInBrowserKeypair(), loadError: null }
-    const stored = getStoredWalletSecret()
-    return { keypair: stored === null ? null : importKeypairFromSecret(stored), loadError: null }
+    return { ...readAppWallet(localStorage), loadError: null }
   } catch {
-    return { keypair: null, loadError: 'The in-browser wallet could not be opened from local storage.' }
+    return { keypair: null, pending: undefined, loadError: 'The in-browser wallet could not be opened from local storage.' }
   }
 }
 
@@ -132,7 +132,7 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
   }, [endpoint])
   const [walletMode, updateWalletMode] = useState<WalletMode>(mockPublicKey ? 'mock' : 'phantom')
   const [connected, setConnected] = useState(Boolean(mockPublicKey))
-  const [{ keypair, loadError }, setBrowserWallet] = useState(() => loadBrowserWallet(false))
+  const [{ keypair, loadError, pending }, setBrowserWallet] = useState(loadBrowserWallet)
   const browserPublicKey = keypair?.publicKey.toBase58()
 
   const [phantomPublicKey, setPhantomPublicKey] = useState<string>()
@@ -175,10 +175,10 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
     setBackpackPublicKey(undefined)
     setConnectionError(null)
     setIsConnecting(false)
-    if (mode === 'in-browser' && !keypair) setBrowserWallet(loadBrowserWallet(true))
+    if (mode === 'in-browser') setBrowserWallet(loadBrowserWallet())
     updateWalletMode(mode)
     setConnected(mode !== 'phantom' && mode !== 'backpack')
-  }, [phantomSession, backpackSession, walletMode, keypair, mockPublicKey])
+  }, [phantomSession, backpackSession, walletMode, mockPublicKey])
 
   const connect = useCallback(async () => {
     setConnectionError(null)
@@ -259,29 +259,43 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
     setIsLoadingBalance(false)
   }, [source, keypair])
 
-  const generateNew = useCallback(() => {
-    clearMessages()
-    const { keypair: newKp, exportData } = generateNewKeypair()
-    storeWalletSecret(exportData.secretKeyBase58)
-    setBrowserWallet({ keypair: newKp, loadError: null })
-    setSolBalance(0)
-    setUsdcBalance(null)
-    setStatusMessage('New in-browser wallet generated successfully!')
-  }, [clearMessages])
+  const begin = useCallback(async (genesis: string, existing?: { profile: string; linkedWallet: string }) => {
+    if (!devMode || network !== 'localnet') throw new Error('App wallet creation requires localnet.')
+    const created = await navigator.locks.request(walletStorageLock, () => beginAppWallet(localStorage, genesis, existing))
+    setBrowserWallet({ ...created, loadError: null })
+    return created.keypair.publicKey.toBase58()
+  }, [devMode, network])
 
-  const importSecret = useCallback((input: string) => {
+  const finish = useCallback(async (address: string, profile: string) => {
+    await navigator.locks.request(walletStorageLock, () => {
+      const saved = readAppWallet(localStorage)
+      if (saved.keypair?.publicKey.toBase58() !== address || saved.pending?.profile !== profile) {
+        throw new Error('The pending wallet or profile changed. Reopen setup.')
+      }
+      storeWalletSecret(exportKeypair(saved.keypair).secretKeyBase58)
+    })
+    setBrowserWallet(loadBrowserWallet())
+    if (walletMode === 'in-browser') setConnected(true)
+  }, [walletMode])
+
+  const importSecret = useCallback(async (input: string) => {
     clearMessages()
     if (!input || input.trim().length === 0) {
       throw new Error('Secret key input cannot be empty.')
     }
     const imported = importKeypairFromSecret(input)
-    const exported = exportKeypair(imported)
-    storeWalletSecret(exported.secretKeyBase58)
-    setBrowserWallet({ keypair: imported, loadError: null })
+    await navigator.locks.request(walletStorageLock, () => {
+      // Another tab may have recovered an unreadable key since this modal opened.
+      if (pending || (getStoredWalletSecret() !== null && (!loadError || !loadBrowserWallet().loadError))) {
+        throw new Error('A wallet is already saved. Use a separate browser profile to restore another wallet.')
+      }
+      storeWalletSecret(exportKeypair(imported).secretKeyBase58)
+    })
+    setBrowserWallet({ keypair: imported, pending: undefined, loadError: null })
     setSolBalance(null)
     setUsdcBalance(null)
     setStatusMessage('Wallet imported successfully!')
-  }, [clearMessages])
+  }, [clearMessages, pending, loadError])
 
   const exportSecretBase58 = useCallback(() => {
     return exportKeypair(requireBrowserKeypair(keypair)).secretKeyBase58
@@ -292,6 +306,7 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
   }, [keypair])
 
   const requestAirdrop = useCallback(async (solAmount = 1): Promise<string> => {
+    if (pending) throw new Error('Finish wallet setup before funding.')
     if (!devMode) throw new Error('SOL airdrops are available in development mode.')
     const pubkey = requireBrowserKeypair(keypair).publicKey.toBase58()
     clearMessages()
@@ -311,9 +326,10 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
     } finally {
       setIsAirdropping(false)
     }
-  }, [devMode, endpoint, keypair, clearMessages, refreshBalances])
+  }, [devMode, endpoint, keypair, clearMessages, refreshBalances, pending])
 
   const requestUsdcFaucet = useCallback(async (amount = 100): Promise<void> => {
+    if (pending) throw new Error('Finish wallet setup before funding.')
     if (!useLocalnetApi) throw new Error('The test USDC faucet requires the configured localnet RPC.')
     const pubkey = requireBrowserKeypair(keypair).publicKey.toBase58()
     clearMessages()
@@ -335,7 +351,7 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
     } finally {
       setIsAirdropping(false)
     }
-  }, [clearMessages, keypair, refreshBalances, useLocalnetApi])
+  }, [clearMessages, keypair, refreshBalances, useLocalnetApi, pending])
 
   useEffect(() => {
     setSolBalance(null)
@@ -360,7 +376,7 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
     isAirdropping,
     statusMessage,
     errorMessage,
-    generateNew,
+    begin, finish, pending,
     importSecret,
     exportSecretBase58,
     exportSecretJson,
@@ -378,7 +394,7 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
     isAirdropping,
     statusMessage,
     errorMessage,
-    generateNew,
+    begin, finish, pending,
     importSecret,
     exportSecretBase58,
     exportSecretJson,
@@ -392,8 +408,8 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
     if (walletMode === 'phantom') return phantomPublicKey
     if (walletMode === 'backpack') return backpackPublicKey
     if (!connected) return undefined
-    return walletMode === 'in-browser' ? browserPublicKey : mockPublicKey
-  }, [connected, walletMode, browserPublicKey, mockPublicKey, phantomPublicKey, backpackPublicKey])
+    return walletMode === 'in-browser' ? (pending ? undefined : browserPublicKey) : mockPublicKey
+  }, [connected, walletMode, browserPublicKey, pending, mockPublicKey, phantomPublicKey, backpackPublicKey])
 
   const [review, setReview] = useState<Review | null>(null)
   const reviewAbortRef = useRef<{ source: string; abort: () => void } | null>(null)
@@ -407,33 +423,46 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
     }
   }, [currentTransactionSource])
 
-  const sendTransaction = useCallback(async (transaction: Transaction, onSubmission?: (signature: string, latest: BlockhashWithExpiryBlockHeight) => void): Promise<string> => {
-    if (!activePublicKey) throw new Error('Connect a wallet before signing a transaction.')
+  const submit = useCallback(async (transaction: Transaction, onSubmission?: (signature: string, latest: BlockhashWithExpiryBlockHeight) => void, setup?: ProfileSetup): Promise<string> => {
+    const payer = activePublicKey ?? (setup && pending && walletMode === 'in-browser' ? browserPublicKey : undefined)
+    if (!payer) throw new Error('Connect a wallet before signing a transaction.')
     if (walletMode === 'mock') throw new Error('Select ComFi Wallet, Phantom or Backpack to sign governance transactions.')
-    const source = `${network}:${programId}:${endpoint}:${activePublicKey}:${walletMode}`
+    const source = currentTransactionSource
+    const target = setup?.operation === 'link' ? setup.walletMode : undefined
+    if (setup && (network !== 'localnet' || !devMode || setup.network !== network ||
+      transaction.feePayer?.toBase58() !== payer ||
+      (setup.operation === 'link' ? setup.linkedWallet : setup.wallet) !== payer)) {
+      throw new Error('Profile transaction does not match the selected wallet.')
+    }
     const connection = new Connection(endpoint, 'confirmed')
     const assertCurrent = () => {
+      if (setup?.walletMode === 'in-browser' && pending) {
+        const saved = readAppWallet(localStorage)
+        if (saved.pending?.profile !== setup.profile || saved.keypair?.publicKey.toBase58() !== setup.wallet) throw new Error('Pending wallet setup changed.')
+      }
       if (source !== transactionSource.current) throw new Error('Wallet or network changed during transaction approval. Retry on the selected network.')
     }
     const presentReview = (next: Review | null) => {
       reviewAbortRef.current = next ? { source, abort: () => next.resolve('cancel') } : null
-      setReview(next)
+      setReview(next && { ...next, setup })
     }
     return navigator.locks.request('comfi:wallet-review', { ifAvailable: true }, async lock => {
       if (!lock) throw new Error('Finish the pending wallet review first.')
-      transaction.feePayer = new PublicKey(activePublicKey)
+      transaction.feePayer = new PublicKey(payer)
       const latest = await reviewAction(connection, transaction, network, presentReview, assertCurrent)
       assertCurrent()
       const expectedMessage = transaction.serializeMessage()
       let signed = transaction
-      if (walletMode === 'in-browser') transaction.partialSign(requireBrowserKeypair(keypair))
-      else {
-        const provider = walletMode === 'phantom' ? phantomProvider : backpackProvider
-        if (!provider?.signTransaction) throw new Error('The selected extension cannot sign transactions.')
-        signed = await provider.signTransaction(transaction)
+      for (const mode of target ? [target, walletMode] : [walletMode]) {
+        if (mode === 'in-browser') signed.partialSign(requireBrowserKeypair(keypair))
+        else {
+          const provider = mode === 'phantom' ? phantomProvider : backpackProvider
+          if (!provider?.signTransaction) throw new Error('The selected extension cannot sign transactions.')
+          signed = await provider.signTransaction(signed)
+        }
+        assertCurrent()
+        if (!expectedMessage.equals(signed.serializeMessage())) throw new Error('Wallet changed the transaction message.')
       }
-      assertCurrent()
-      if (!expectedMessage.equals(signed.serializeMessage())) throw new Error('Wallet changed the transaction message.')
       const serialized = signed.serialize()
       if (!signed.signature) throw new Error('Wallet did not sign the transaction.')
       onSubmission?.(toBase58(signed.signature), latest)
@@ -442,7 +471,19 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
       await confirmWalletTransaction(connection, signature, latest)
       return signature
     })
-  }, [activePublicKey, endpoint, walletMode, keypair, phantomProvider, backpackProvider, network, programId])
+  }, [activePublicKey, currentTransactionSource, browserPublicKey, pending, devMode, endpoint, walletMode, keypair, phantomProvider, backpackProvider, network, programId])
+
+  const sendTransaction = useCallback<WalletState['sendTransaction']>((tx, onSubmission) =>
+    submit(tx, onSubmission), [submit])
+
+  const authorizeProfile = useCallback<WalletState['authorizeProfile']>((auth, request, active) => {
+    const setup = { ...request }
+    if (setup.network !== network || !devMode || network !== 'localnet') throw new Error('Profile setup requires the selected localnet.')
+    return authorizeProfileWallet(new Connection(endpoint, 'confirmed'), auth, setup, tx => {
+      if (!active()) throw new Error('Wallet or network changed. Retry with the selected base wallet.')
+      return submit(tx, undefined, setup)
+    })
+  }, [submit, endpoint, devMode, network])
 
   const wallet = useMemo<WalletState>(() => ({
     connected: Boolean(activePublicKey),
@@ -472,7 +513,7 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
     walletMode,
     setWalletMode,
     inBrowserWallet,
-    sendTransaction,
+    sendTransaction, authorizeProfile,
     mockWallet: {
       publicKey: mockPublicKey,
       endpoint,
@@ -498,7 +539,7 @@ export function MockWalletProvider({ children, deployment }: PropsWithChildren<{
     connect,
     disconnect,
     setWalletMode,
-    sendTransaction,
+    sendTransaction, authorizeProfile,
   ])
 
   return <WalletContext.Provider value={wallet}>{children}{review && <ReserveReview review={review} />}</WalletContext.Provider>
