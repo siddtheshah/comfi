@@ -1,5 +1,9 @@
 # ComFi task list
 
+## ADR 0012 implementation scope
+
+- [ ] [Claimed: Codex-ADR12 | Deadline: 2027-01-01T07:22:00Z] **12.00 — Wallet onboarding decision and cleanup plan**. Record ADR 0012, the sponsored enrollment retirement backlog and the fund safety findings from the ADR 0011 review.
+
 ## ADR 0011 implementation scope
 
 [ADR 0011 — Rollover liveness and conditional proposals](programs/comfi/adrs/0011-rollover-liveness.md) is proposed and implemented on `next-release` for fresh pools. See the [release checks](programs/comfi/adrs/0011-verification.md). [ADR 0010 implementation history](#adr-0010-implementation-scope) records the prior baseline. The latest settlement revision supersedes the earlier instruction to divert immediately on retry.
