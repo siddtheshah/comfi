@@ -2,6 +2,8 @@
 
 ## Status
 
+[ADR 0012](0012-wallet-onboarding.md) supersedes the USDC enrollment incentive. The descriptions below document the prior reward flow. Member-paid SOL remains in effect.
+
 Accepted — 2026-12-21. Revised 2026-12-23 to limit pool rebates to cycle rollover.
 [ADR 0010](0010-pool-rebate-eligibility.md) defines which pool work qualifies.
 This is the execution and fee-payer model for

@@ -2,7 +2,28 @@
 
 ## ADR 0012 implementation scope
 
-- [ ] [Claimed: Codex-ADR12 | Deadline: 2027-01-01T07:22:00Z] **12.00 — Wallet onboarding decision and cleanup plan**. Record ADR 0012, the sponsored enrollment retirement backlog and the fund safety findings from the ADR 0011 review.
+- [x] [Completed: Codex-ADR12] **12.00 — Wallet onboarding decision and cleanup plan**. Record ADR 0012, the sponsored enrollment retirement backlog and the fund safety findings from the ADR 0011 review.
+
+[ADR 0012](programs/comfi/adrs/0012-wallet-onboarding.md) retires the joining reward. [F1–F4](ISSUES.md) track the fund safety review. Tasks 12.07–12.09 are independent ADR 0011 follow-ups and can start immediately.
+
+### Protect existing funds and retire sponsorship
+
+- [ ] **12.01 — Inventory enrollment balances (F1)**. Verify retained program IDs, budget accounts, creator keys, vaults and balances against deployment records. Record evidence for empty deployments and flag inaccessible ledgers. Reconcile credits, rewards and returns before removing any exit.
+- [ ] **12.02 — Preserve creator recovery (F1)** (after 12.01). For retained budgets, fix cancellation under closure ownership before disabling legacy access. Test ordinary cancellation, rejection during rollover and queued closure, immediate seal, handoff, expired recovery, empty budgets, frozen transfer retry, wrong signer/mint/vault, duplicate cancellation and unchanged pool balances. Document a verified no-budget outcome if applicable.
+- [ ] **12.03 — Retire program reward paths** (after 12.02). Disable fund_enrollment and sponsored_join_pool together. Remove unused reward accounts, seeds, events, errors and exports from fresh builds. Remove cancel_enrollment only where no budget depends on it. Regenerate IDL and fixtures. Verify legacy calls cannot create commitments and ordinary open and vouched admissions still work.
+- [ ] **12.04 — Clean up callers and quotes** (after 12.03). Remove enrollment reward and sponsored-slot dependencies from the sponsor API, scripts, workspace commands, fixtures, tests and guides. Check consumers before retiring shared capacity tooling. Preserve historical sponsored deposit decoding and test old transactions. Keep independent automation and rollover rewards.
+
+### Support both wallet choices
+
+- [ ] **12.05 — Authorize and verify profile links**. Implement ADR 0006 account creation and linking prerequisites for both flows. Require explicit external wallet consent and proof of control. Automatically attach a new app wallet during authorized setup. Verify confirmed readback, recovery and idempotent retry. Reject stale or replayed proofs, profile substitution and missing signatures. Store no wallet secret in the profile.
+- [ ] **12.06 — Unify onboarding in the app** (after 12.05). Offer external connection or app-wallet creation with backup and recovery. Resume interrupted linking without generating a second wallet. Test insufficient SOL and USDC, cancellation, recheck, wallet switching, approved invitations and open admission. Confirm identical pool rules and no implicit membership, transfer or signing rights.
+
+### Resolve settlement findings
+
+- [ ] **12.07 — Specify and verify payment intent (F2)**. Decide and document token-address versus wallet-owner authorization. Display the approved payee semantics before voting and enforce them through acceptance and settlement. Test changed authority, third-party payees, frozen or recreated accounts, wrong mint and destination, and post-closure retry. Preserve existing liabilities without redirection or duplicate payment.
+- [ ] **12.08 — Reconcile closure from the journal (F3)**. Add bounded permissionless reconciliation after immediate seal, publication and recovery. Retire unaccepted approvals and provisional holds once, suppress successors and preserve accepted withdrawals and earned rebates. Verify paid plus outstanding equals accepted before refunds. Test missing proposal pages, interrupted batches, payment races, mismatched reserves and claim-order independence. Keep voting and sealing available.
+- [ ] **12.09 — Pin the closure reason and notice (F4)**. Reproduce automatic closure before, at and after a ballot deadline. Apply the governing notice once, preserve voted and legacy delays, and verify both member and eviction refunds under late finalization.
+- [ ] **12.10 — Verify release readiness** (after 12.04, 12.06–12.09). Run Rust, IDL, workspace, browser and isolated localnet checks. Publish wallet parity, balance reconciliation, legacy exit and closure evidence. Update [open findings](ISSUES.md) only with verified outcomes. Record unresolved deployments and prevent upgrades that could strand balances.
 
 ## ADR 0011 implementation scope
 

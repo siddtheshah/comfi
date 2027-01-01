@@ -2,6 +2,8 @@
 
 ## Status
 
+[ADR 0012](0012-wallet-onboarding.md) supersedes the USDC enrollment incentive. The descriptions below document the prior reward flow. Member-paid SOL remains in effect.
+
 Accepted — 2026-12-21. Revised under [ADR 0009](0009-execution-and-fee-payers.md).
 This replaces pool-funded SOL enrollment budgets and automatic reserve top-ups
 in the original decision. Sponsored enrollment is simplified to a one-time
