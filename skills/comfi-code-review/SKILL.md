@@ -175,7 +175,7 @@ Every reviewer subagent must format its output strictly adhering to this Markdow
 ### 4. Findings & Observations
 - **[BLOCKER]** `apps/web/src/wallet.tsx:L120`: Missing parameter escalation check when keypair is null.
 - **[WARNING]** `apps/web/src/WalletModal.tsx:L45`: Add explicit aria-label to close button.
-- **[NOTE]** `services/sponsor-api/src/index.ts:L15`: Clean typing on configuration object.
+- **[NOTE]** `apps/web/src/membership.ts:L15`: Clean typing on configuration object.
 
 ### 5. Final Verdict
 VERDICT: [APPROVED | CHANGES_REQUESTED]

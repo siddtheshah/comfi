@@ -5,7 +5,7 @@ import { Keypair, PublicKey, SystemProgram, type Connection, type ParsedTransact
 import { decodeVotingMember, type GovernanceSnapshot } from '../src/governance.ts'
 import { buildMembershipFundingTransaction as build, formatFundingAmount } from '../src/membership.ts'
 import { fetchDepositHistory } from '../src/deposit-history.ts'
-import { TOKEN_PROGRAM, tokenAddress } from '../src/pool-setup.ts'
+import { ASSOCIATED_TOKEN_PROGRAM, TOKEN_PROGRAM, tokenAddress } from '../src/pool-setup.ts'
 import { decodePoolAccountData, toBase58 } from '../src/solana.ts'
 import { creator, poolAddress, poolBytes } from './fixtures/pool.ts'
 import { memberAddress, memberBytes, programId, writer } from './fixtures/governance.ts'
@@ -215,6 +215,41 @@ test('deposit history paginates confirmed pool transactions, finds direct and in
   assert.equal(new Set(result.events.map(event => event.id)).size, 4)
   assert.equal(result.unavailable, 17)
   assert.equal(result.before, rows.at(-1)?.signature)
+})
+
+test('historical sponsored joins record only the initial deposit, even with a reward transfer', async () => {
+  const vault = new PublicKey(snapshot().pool.vault)
+  const [receipt] = PublicKey.findProgramAddressSync([Buffer.from('sponsored_enrollment'), wallet.toBuffer()], program)
+  const [budget] = PublicKey.findProgramAddressSync([Buffer.from('enrollment'), poolKey.toBuffer()], program)
+  const rewardVault = tokenAddress(budget, mint)
+  const accounts = [
+    wallet, global, poolKey, ata, vault, new PublicKey(memberAddress), receipt, budget, rewardVault,
+    mint, TOKEN_PROGRAM, ASSOCIATED_TOKEN_PROGRAM, SystemProgram.programId, program, program,
+  ]
+  const legacy = instruction('sponsored_join_pool', accounts, 12_345_678n, 80)
+  const reward = {
+    programId: TOKEN_PROGRAM, accounts: [rewardVault, ata, budget],
+    data: toBase58(Buffer.from([3, 64, 66, 15, 0, 0, 0, 0, 0])),
+  }
+  const transactions = [
+    confirmedTransaction('paid', [legacy], [reward]),
+    confirmedTransaction('free', [instruction('sponsored_join_pool', accounts, 0n, 80)], [reward]),
+    confirmedTransaction('failed', [legacy]),
+  ]
+  transactions[2].meta!.err = { InstructionError: [0, 'InvalidArgument'] }
+  const rpc = {
+    async getSignaturesForAddress() {
+      return transactions.map(tx => ({ signature: tx.transaction.signatures[0], slot: 1, memo: null, err: null }))
+    },
+    async getParsedTransactions() { return transactions },
+  }
+  const history = () => fetchDepositHistory(rpc, programId, poolAddress, vault.toBase58())
+  assert.deepEqual((await history()).events, [{
+    id: 'paid:0:0', signature: 'paid', wallet: creator, member: memberAddress,
+    amount: 12_345_678n, kind: 'Joined with deposit', blockTime: 1001,
+  }])
+  accounts[5] = alternate
+  await assert.rejects(history(), { message: 'Deposit history transaction has an invalid member account.' })
 })
 
 test('deposit history rejects an incomplete response or a transaction with a mismatched signature', async () => {

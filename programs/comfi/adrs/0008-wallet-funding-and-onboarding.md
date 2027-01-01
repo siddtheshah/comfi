@@ -109,16 +109,8 @@ not depend on a swap provider or enrollment service.
 
 ## Implementation References
 
-- [Sponsored enrollment](../src/enrollment.rs) already implements the simplified
-  one-time USDC-reward enrollment model (`fund_enrollment`, `cancel_enrollment`,
-  `sponsored_join_pool`, `EnrollmentBudget`, and global `SponsoredEnrollment`
-  member-to-pool association PDA), with the earlier pool SOL enrollment budgets
-  and separate enrollment fee payers retired.
-- The [sponsor API README](../../../services/sponsor-api/README.md) documents
-  this one-time USDC-reward enrollment flow, while the
-  [sponsor API service](../../../services/sponsor-api/src/index.ts) retains
-  off-chain enrollment and capacity quote signing (`POST /v1/quotes/enrollment`,
-  with on-chain quote verification unsupported).
+- [ADR 0012](0012-wallet-onboarding.md) retired reward funding, sponsored joins
+  and quotes. [Creator recovery](../src/enrollment.rs) remains available.
 - The [wallet](../../../apps/web/src/wallet.tsx) (via
   [reserve-flow.ts](../../../apps/web/src/reserve-flow.ts)) still includes the
   coupled [reserve quote flow](../../../apps/web/RESERVE.md); keeping cost

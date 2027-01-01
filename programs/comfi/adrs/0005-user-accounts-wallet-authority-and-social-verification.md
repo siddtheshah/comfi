@@ -508,7 +508,7 @@ Existing integration points; User Accounts and verification are not implemented:
 - [Program instruction entry points](../src/lib.rs)
 - [Frontend wallet state](../../../apps/web/src/wallet.tsx)
 - [Frontend account decoding](../../../apps/web/src/solana.ts)
-- [Sponsor API](../../../services/sponsor-api/src/service.ts)
+- [Retirement of sponsor quotes](0012-wallet-onboarding.md)
 - [ADR 0004: Admission and governance defenses](0004-sybil-resistance-and-governance-takeover-defense.md)
 - [SIWS specification](https://github.com/phantom/sign-in-with-solana)
 - [SAS overview](https://attest.solana.com/)

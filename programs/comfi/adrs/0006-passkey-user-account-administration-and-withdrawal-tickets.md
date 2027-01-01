@@ -396,7 +396,7 @@ Existing integration points; passkey authorization and tickets are not implement
 - [Pool instructions, payment authorization, and refund handlers](../src/pool.rs)
 - [Program entry points](../src/lib.rs)
 - [Frontend wallet integration](../../../apps/web/src/wallet.tsx)
-- [Sponsor API](../../../services/sponsor-api/src/service.ts)
+- [Retirement of sponsor quotes](0012-wallet-onboarding.md)
 - [WebAuthn specification](https://www.w3.org/TR/webauthn-3/)
 - [SimpleWebAuthn](https://simplewebauthn.dev/)
 - [SIWS specification](https://github.com/phantom/sign-in-with-solana)

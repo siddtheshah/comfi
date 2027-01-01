@@ -15,11 +15,9 @@ import { confirmWalletTransaction } from '../../apps/web/src/transaction-confirm
 
 let rawRpcUrl;
 let allowDevnet = false;
-let enrollmentOnly = false;
 let administratorPath;
 let creatorPath;
 for (const arg of process.argv.slice(2)) {
-  if (arg === '--enrollment-only') { enrollmentOnly = true; continue; }
   if (arg === '--allow-devnet') { allowDevnet = true; continue; }
   if (arg.startsWith('--rpc-url=')) { rawRpcUrl = arg.slice('--rpc-url='.length); continue; }
   if (arg.startsWith('--administrator=')) { administratorPath = arg.slice('--administrator='.length); continue; }
@@ -27,7 +25,7 @@ for (const arg of process.argv.slice(2)) {
   if (!arg.startsWith('--') && !rawRpcUrl) { rawRpcUrl = arg; continue; }
   throw new Error(`Unsupported argument: ${arg}`);
 }
-const rpcUrl = requireTestRpc(rawRpcUrl, { allowDevnet: allowDevnet && !enrollmentOnly });
+const rpcUrl = requireTestRpc(rawRpcUrl, { allowDevnet });
 const connection = new Connection(rpcUrl, 'confirmed');
 const loadKeypair = async path => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(await readFile(path, 'utf8'))));
 const keypair = async name => {
@@ -68,18 +66,18 @@ async function createPool(initialDeposit, cycleDuration = 15) {
   const member = pda(text('member'), pool.toBuffer(), creator.publicKey.toBuffer());
   const vault = PublicKey.findProgramAddressSync([pool.toBuffer(), tokenProgram.toBuffer(), config.usdcMint.toBuffer()], associated)[0];
   await program.methods.createPool({
-    memberCap: 3, minimumDeposit: new BN(enrollmentOnly ? 0 : 1_000_000), memberObligationAmount: new BN(10_000_000), initialDeposit: new BN(initialDeposit), enrollmentFee: new BN(1_000_000),
+    memberCap: 3, minimumDeposit: new BN(1_000_000), memberObligationAmount: new BN(10_000_000), initialDeposit: new BN(initialDeposit), enrollmentFee: new BN(1_000_000),
     voteThreshold: 5001, votingPeriodSeconds: new BN(cycleDuration), timelockSeconds: new BN(0), cycleDurationSeconds: new BN(cycleDuration),
     creatorAliasHash: Array(32).fill(0), creatorEncryptionPublicKey: Array(32).fill(0), closureTiming: null, testingEnabled: false,
     spenderLimitDeadlineCycles: new BN(1), withdrawalDeadlineCycles: new BN(1), configModificationDeadlineCycles: new BN(2),
-    spenderLimitExecutionMode: { thresholdMet: {} }, withdrawalExecutionMode: enrollmentOnly ? { thresholdMet: {} } : { onDeadline: {} }, configModificationExecutionMode: { onDeadline: {} },
+    spenderLimitExecutionMode: { thresholdMet: {} }, withdrawalExecutionMode: { onDeadline: {} }, configModificationExecutionMode: { onDeadline: {} },
   }).accounts({ creator: creator.publicKey, global, creatorUsdc: source.address, treasuryUsdc: config.treasuryUsdc, pool, vault, usdcMint: config.usdcMint, creatorMember: member }).rpc();
   return { pool, member, vault };
 }
 function deposit({ pool, member, vault }, amount) {
   return program.methods.deposit(new BN(amount)).accounts({ memberWallet: creator.publicKey, global, pool, member, sourceUsdc: source.address, vault }).rpc();
 }
-const { pool, member, vault } = await createPool(20_000_000, enrollmentOnly ? 20 : 15);
+const { pool, member, vault } = await createPool(20_000_000);
 // The member pays the network fee. No quote signer, receipt, or token CPI is needed.
 const unchanged = [pool, vault, config.treasuryUsdc, source.address];
 const beforeAlias = await connection.getMultipleAccountsInfo(unchanged);
@@ -94,12 +92,6 @@ assert.equal(confirmed.meta.preBalances[0] - confirmed.meta.postBalances[0], con
 assert.deepEqual((await program.account.member.fetch(member)).aliasHash, alias);
 assert.deepEqual(await connection.getMultipleAccountsInfo(unchanged), beforeAlias);
 console.log('Member-funded alias update preserved pool and token accounts.');
-if (enrollmentOnly) {
-  const { testEnrollment } = await import('./test-enrollment.mjs');
-  await testEnrollment({ program, administrator, creator, global, pool, member, vault, mint: config.usdcMint, roll, deposit, createPool, pda, number });
-  console.log('Sponsored enrollment checks passed.');
-  process.exit(0);
-}
 const proposal = pda(text('proposal'), pool.toBuffer(), number(0));
 await program.methods.createProposal({ setSpenderLimit: { member, cap: new BN(5_000_000) } }).accounts({ proposerWallet: creator.publicKey, pool, proposer: member, proposal }).remainingAccounts([{ pubkey: member, isSigner: false, isWritable: false }]).rpc();
 const cycleAddress = cycle => pda(text('cycle'), pool.toBuffer(), member.toBuffer(), number(cycle));

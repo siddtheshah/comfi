@@ -77,7 +77,7 @@ This skill provides step-by-step execution workflows for discovering, claiming, 
 
 ### Phase 3: Implement & Validate
 
-1. Modify necessary files in the target package (`apps/web`, `apps/testing`, `services/sponsor-api`, `programs/comfi`). Keep changes focused and at small granularity.
+1. Modify necessary files in the target package (`apps/web`, `apps/testing`, `extensions/comfi-mcp`, `programs/comfi`). Keep changes focused and at small granularity.
 2. Adhere strictly to repository rules:
    - Run tests after every change: `npm test`
    - Zero failure evasion: Do not use `try-catch` to suppress genuine errors; escalate on invalid parameters.

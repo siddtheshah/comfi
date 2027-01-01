@@ -1,6 +1,6 @@
 ---
 name: comfi-testing
-description: Execute unit tests, type checks, backend action simulations, and end-to-end tests across the ComFi monorepo workspaces (@comfi/testing, @comfi/sponsor-api, @comfi/web). Use when adding or updating tests, validating test coverage, diagnosing test failures, running regression checks, or verifying parameter escalation invariants.
+description: Execute unit tests, type checks, backend action simulations, and end-to-end tests across the ComFi monorepo workspaces (@comfi/testing, @comfi/mcp-server, @comfi/web). Use when adding or updating tests, validating test coverage, diagnosing test failures, running regression checks, or verifying parameter escalation invariants.
 ---
 
 # ComFi Testing Guide & Skill
@@ -22,7 +22,7 @@ All automated and manual testing in ComFi must strictly adhere to the following 
 ## 2. Test Suites & Execution Commands
 
 ### A. Workspace Unit Tests
-Runs all unit test suites across monorepo packages (`@comfi/testing` and `@comfi/sponsor-api`):
+Runs all unit test suites across monorepo packages (`@comfi/web`, `@comfi/testing`, and `@comfi/mcp-server`):
 
 ```bash
 npm test
@@ -33,12 +33,12 @@ To run tests for a specific workspace:
 # Test localnet backend actions, governance simulation, and formatting
 npm test --workspace=@comfi/testing
 
-# Test sponsor quotes, allowances, and signature verification
-npm test --workspace=@comfi/sponsor-api
+# Test wallet funding, membership, and governance
+npm test --workspace=@comfi/web
 ```
 
 ### B. Type Checking
-Verifies TypeScript compilation and type definitions across all packages (`apps/web`, `apps/testing`, and `services/sponsor-api`):
+Verifies TypeScript compilation and type definitions across all packages (`apps/web`, `apps/testing`, and `extensions/comfi-mcp`):
 
 ```bash
 npm run typecheck
@@ -123,6 +123,6 @@ Before creating a completion commit (or Subagent Commit 2):
 
 - [ ] `npm test` passes with 0 failures.
 - [ ] `npm run typecheck` passes with 0 errors across all workspaces.
-- [ ] Any newly added functions or action handlers include negative escalation tests in `apps/testing/test/api.test.ts` or `services/sponsor-api/test/service.test.ts`.
+- [ ] Any newly added functions or action handlers include negative escalation tests in the affected workspace’s test suite.
 - [ ] No `try-catch` blocks were added to conceal contract errors or unexpected states.
 - [ ] `TASKLIST.md` is updated to reflect the completed task.

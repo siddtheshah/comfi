@@ -114,6 +114,13 @@ wallet recovery and resumable profile linking.
 
 ## Implementation References
 
+The former private quote service signed only join and capacity estimates.
+Its capacity request required sponsored slots. A search of workspace dependencies,
+imports, route callers and scripts found no independent consumer. Ordinary
+[admission checks](../../../apps/web/src/membership.ts) use the pool’s member
+count and cap directly. [Deposit history](../../../apps/web/src/deposit-history.ts)
+still reads prior sponsored joins and counts only the member’s initial deposit.
+
 Current [browser wallet](../../../apps/web/src/in-browser-wallet.ts) and
 [localnet profile setup](../../../apps/web/src/UserAccountPanel.tsx) are
 separate. Only [creator recovery](../src/enrollment.rs) remains from the reward

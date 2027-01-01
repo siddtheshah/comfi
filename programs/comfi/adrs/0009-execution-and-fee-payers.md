@@ -194,10 +194,8 @@ budgets.
   automation USDC settlement (`spend_automation`) and pool USDC withdrawal
   rules. The USDC completion rebate for `roll_cycle` remains in the
   [backlog](../../../TASKLIST.md).
-- [Sponsored enrollment](../src/enrollment.rs) already implements the simplified
-  one-time USDC-reward enrollment model (`fund_enrollment`, `cancel_enrollment`,
-  `sponsored_join_pool`) with member-fronted SOL fees and retired pool SOL
-  enrollment budgets.
+- [ADR 0012](0012-wallet-onboarding.md) retired reward funding, sponsored joins
+  and quotes. [Creator recovery](../src/enrollment.rs) remains available.
 - [Reference automations](../../reference-automations/src/lib.rs), the
   [automation keeper](../../../scripts/automation-keeper.mjs), and
   [localnet E2E verification](../../../scripts/verify-automation-localnet.mjs)

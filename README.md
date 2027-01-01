@@ -25,7 +25,7 @@ This monorepo is organized into the following packages and services:
 | :--- | :--- | :--- |
 | **`@comfi/web`** | [`apps/web`](./apps/web) | Member web application (React, Vite, TypeScript) for pool exploration, multi-wallet connections, governance voting, and treasury management. |
 | **`@comfi/testing`** | [`apps/testing`](./apps/testing) | Localnet fixture simulator and keeper tests. |
-| **`@comfi/sponsor-api`** | [`services/sponsor-api`](./services/sponsor-api) | Off-chain enrollment and capacity quotes. Member actions are wallet-funded. |
+| **`@comfi/mcp-server`** | [`extensions/comfi-mcp`](./extensions/comfi-mcp) | Local MCP server for ComFi pools. |
 | **`comfi`** | [`programs/comfi`](./programs/comfi) | Anchor smart contract guarding USDC vaults, member accounts, cycles, and governance proposals. |
 
 ---
@@ -95,13 +95,13 @@ Always run test suites before committing changes:
   ```shell
   npm test
   ```
-  *Executes test suites across `@comfi/testing` and `@comfi/sponsor-api`.*
+  *Executes test suites across `@comfi/web`, `@comfi/testing`, and `@comfi/mcp-server`.*
 
 - **Type Checking**:
   ```shell
   npm run typecheck
   ```
-  *Strict TypeScript verification across `@comfi/web`, `@comfi/testing`, and `@comfi/sponsor-api`.*
+  *Strict TypeScript verification across `@comfi/web`, `@comfi/testing`, and `@comfi/mcp-server`.*
 
 - **End-to-End Tests**:
   ```shell

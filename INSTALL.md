@@ -73,7 +73,7 @@ cd comfi
 npm install
 ```
 
-This installs all dependencies across the monorepo workspaces (`apps/web`, `services/sponsor-api`, and root dev dependencies including `@coral-xyz/anchor`, `@solana/web3.js`, `@solana/spl-token`, and Playwright).
+This installs all dependencies across the monorepo workspaces (`apps/web`, `apps/testing`, `extensions/comfi-mcp`, and root dev dependencies including `@coral-xyz/anchor`, `@solana/web3.js`, `@solana/spl-token`, and Playwright).
 
 ---
 
@@ -227,7 +227,7 @@ account address, or look up a transaction signature on the selected network.
 Run the full validation suite:
 
 ```bash
-# 1. Run unit tests across workspaces (sponsor quote verification & business logic)
+# 1. Run unit tests across workspaces (wallet, pool and MCP server checks)
 npm run test
 
 # 2. Run TypeScript strict typecheck
