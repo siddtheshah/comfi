@@ -481,7 +481,7 @@ pub struct TallyClosureClaims<'info> {
     #[account(mut, has_one = vault)]
     pub pool: Box<Account<'info, Pool>>,
     pub vault: Box<Account<'info, TokenAccount>>,
-    #[account(has_one = pool, seeds = [crate::Control::SEED, pool.key().as_ref()], bump = control.bump)]
+    #[account(mut, has_one = pool, seeds = [crate::Control::SEED, pool.key().as_ref()], bump = control.bump)]
     pub control: Box<Account<'info, crate::Control>>,
 }
 
@@ -529,6 +529,8 @@ pub struct ClaimClosureRefund<'info> {
     )]
     pub member_usdc: Box<Account<'info, TokenAccount>>,
     pub token_program: Program<'info, Token>,
+    #[account(has_one = pool, seeds = [crate::Control::SEED, pool.key().as_ref()], bump = control.bump)]
+    pub control: Box<Account<'info, crate::Control>>,
 }
 
 #[derive(Accounts)]
@@ -639,6 +641,8 @@ pub struct ClaimEvictionRefund<'info> {
     )]
     pub user_usdc: Box<Account<'info, TokenAccount>>,
     pub token_program: Program<'info, Token>,
+    #[account(has_one = pool, seeds = [crate::Control::SEED, pool.key().as_ref()], bump = control.bump)]
+    pub control: Box<Account<'info, crate::Control>>,
 }
 
 #[derive(Accounts)]
@@ -3130,10 +3134,14 @@ pub fn tally_closure_claims(ctx: Context<TallyClosureClaims>) -> Result<()> {
     let pool = &mut ctx.accounts.pool;
     pool.ensure_unlocked()?;
     require!(pool.is_closing, ComfiError::PoolNotClosing);
-    let control = &ctx.accounts.control;
-    require!(control.schema == 1 && control.reserves_match(pool), ComfiError::WithdrawalReserveProtected);
+    let control = &mut ctx.accounts.control;
+    control.require_journal(pool)?;
     pool.check_closure_reserves(ctx.accounts.vault.amount)?;
-    tally_batch(pool, &pool_info, ctx.accounts.vault.amount, ctx.remaining_accounts)?;
+    if !matches!(ClosureClaims::load(&pool_info)?, ClosureClaims::Ready { .. }) {
+        tally_batch(pool, &pool_info, ctx.accounts.vault.amount, ctx.remaining_accounts)?;
+        control.closure_cursor = control.closure_cursor.checked_add(ctx.remaining_accounts.len() as u64)
+            .ok_or(ComfiError::MathOverflow)?;
+    }
     Ok(())
 }
 
@@ -3210,6 +3218,7 @@ pub fn claim_closure_refund(ctx: Context<ClaimClosureRefund>) -> Result<()> {
     let (positive_claims, junior_balance) = pool.refund_basis(
         ClosureClaims::load(&pool.to_account_info())?, ctx.accounts.vault.amount, Clock::get()?.unix_timestamp,
     )?;
+    ctx.accounts.control.require_journal(pool)?;
     let member_key = member.key();
     member.restore_legacy_creator_surplus(pool, member_key);
     member.settle_closure_benefit(pool)?;
@@ -3436,6 +3445,7 @@ pub fn claim_eviction_refund(ctx: Context<ClaimEvictionRefund>) -> Result<()> {
         ctx.accounts.pool.refund_basis(
             ClosureClaims::load(&ctx.accounts.pool.to_account_info())?, ctx.accounts.vault.amount, Clock::get()?.unix_timestamp,
         )?;
+        ctx.accounts.control.require_journal(&ctx.accounts.pool)?;
     } else {
         ctx.accounts.pool.ensure_idle()?;
     }

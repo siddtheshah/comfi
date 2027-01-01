@@ -505,6 +505,10 @@ test('member lifecycle actions build valid instructions and escalate invalid par
  assert.throws(()=>buildGovernanceTransaction(programId,creator,s,{kind:'claim_eviction_refund'}),/No escrowed surplus/)
  s.members[0].claimableSurplusEscrow=5_000_000n
  const evictionTx=buildGovernanceTransaction(programId,creator,s,{kind:'claim_eviction_refund'})
+ const [control] = PublicKey.findProgramAddressSync([Buffer.from('control'), new PublicKey(s.pool.address).toBuffer()], new PublicKey(programId))
+ for (const tx of [closureTx, evictionTx]) {
+   assert.deepEqual(tx.instructions[0].keys.at(-1), { pubkey: control, isWritable: false, isSigner: false })
+ }
  assert.deepEqual(evictionTx.instructions[0].data.subarray(0,8),createHash('sha256').update('global:claim_eviction_refund').digest().subarray(0,8))
 })
 

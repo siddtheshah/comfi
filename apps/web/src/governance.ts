@@ -604,7 +604,7 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
     name = 'claim_closure_refund'
     const mintPubkey = new PublicKey(snapshot.usdcMint ?? pool.vault)
     const userUsdc = deriveAta(signer, mintPubkey)
-    keys = [account(wallet, true, true), account(global), account(pool.address, true), account(own.address, true), account(pool.vault, true), account(userUsdc.toBase58(), true), account(tokenProgram)]
+    keys = [account(wallet, true, true), account(global), account(pool.address, true), account(own.address, true), account(pool.vault, true), account(userUsdc.toBase58(), true), account(tokenProgram), account(pda('control', keyBytes(pool.address)))]
   } else if (operation.kind === 'claim_eviction_refund') {
     if (!own) throw new Error('You are not a member of this pool')
     if (own.status !== 'Evicted') throw new Error('Only evicted members can claim eviction refunds')
@@ -612,7 +612,7 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
     name = 'claim_eviction_refund'
     const mintPubkey = new PublicKey(snapshot.usdcMint ?? pool.vault)
     const userUsdc = deriveAta(signer, mintPubkey)
-    keys = [account(wallet, true, true), account(global), account(pool.address, true), account(own.address, true), account(pool.vault, true), account(userUsdc.toBase58(), true), account(tokenProgram)]
+    keys = [account(wallet, true, true), account(global), account(pool.address, true), account(own.address, true), account(pool.vault, true), account(userUsdc.toBase58(), true), account(tokenProgram), account(pda('control', keyBytes(pool.address)))]
   } else {
     const p = operation.proposal
     const eligibility = proposalEligibility(pool, p, snapshot.now, snapshot.cycleElectorates?.[p.deadlineCycle.toString()])

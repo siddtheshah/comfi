@@ -162,7 +162,7 @@ export function PeopleView({
         }
         return wallet.sendTransaction(transaction)
       }
-      if (operation.kind === 'claim_closure_refund') {
+      if (operation.kind === 'claim_closure_refund' || (operation.kind === 'claim_eviction_refund' && fresh.pool.metrics?.isClosing)) {
         await prepareClosureClaims(
           connection, new PublicKey(wallet.programId), new PublicKey(poolAddress), new PublicKey(fresh.pool.vault),
           fresh.pool.metrics?.headMember ?? null, new Map(fresh.members.map(member => [member.address, member.nextMember])),

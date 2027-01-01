@@ -2,7 +2,7 @@
 // Reboot identical snapshots to compare transaction orders without waiting
 // for a one-hour vote, a four-hour recovery window or a one-day notice.
 import assert from 'node:assert/strict'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, writeFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import anchor from '@coral-xyz/anchor'
 import BN from 'bn.js'
@@ -12,7 +12,7 @@ import {
   getAssociatedTokenAddressSync, freezeAccount, thawAccount, createMint, createAssociatedTokenAccount,
 } from '@solana/spl-token'
 import { selectMemberImage } from '../extensions/comfi-mcp/src/rollover.ts'
-import { prepareClosureClaims } from '../apps/shared/closure-claims.ts'
+import { prepareClosureClaims, reconcileClosureJournal } from '../apps/shared/closure-claims.ts'
 import { prepareRollover, runRollover } from '../apps/shared/rollover-inventory.ts'
 import { rolloverOperator } from '../apps/shared/rollover-operator.ts'
 import { saveGenesis } from './release-genesis.mjs'
@@ -102,13 +102,16 @@ function fixture(pool) {
     for (const w of voters) await rolloverOperator(program, pool, w).ballotAction('approve')
     assert((await state()).ballot.winningDeadline.gtn(0))
   }
+  const reconcile = () => reconcileClosureJournal(rpc, program.programId, pool, vault, tx => provider.sendAndConfirm(tx))
+  const batch = (expected, keys, replay = false) => program.methods.reconcileClosure(expected).accounts({ pool, control, vault })
+    .remainingAccounts(keys.map(key => meta(key))).preInstructions(replayInstructions(replay)).rpc()
   const tally = (...voters) => program.methods.tallyClosureClaims().accounts({ pool, vault, control })
     .remainingAccounts(voters.map(w => meta(member(w), false))).rpc()
   const claim = (w = creator, replay = false) => program.methods.claimClosureRefund().accounts({
     global, pool, control, vault, member: member(w), memberWallet: w.publicKey, memberUsdc: ata(w),
   }).preInstructions(replayInstructions(replay)).signers([w]).rpc()
   return { pool, vault, member, control, progress, ballot, state, guard, read, checkpoint, step,
-    recover, finalize, deposit, propose, vote, roll, elect, tally, claim }
+    recover, finalize, deposit, propose, vote, roll, elect, reconcile, batch, tally, claim }
 }
 
 async function create(initial = 10) {
@@ -164,7 +167,7 @@ const orders = [
   { publish: true, paymentFirst: true },
   { publish: false, paymentFirst: false, notice: 86400 },
 ]
-async function seedActive(f) {
+async function seedActive(f, interrupt = false) {
   const { pool, member } = f
   const proposals = []
   for (const i of [0, 1]) {
@@ -180,6 +183,19 @@ async function seedActive(f) {
   for (let cycle = 0; cycle < 3; cycle++) {
     if (cycle === 1) for (const proposal of proposals) await f.vote(proposal)
     await f.deposit()
+    if (cycle === 2 && interrupt) {
+      const opening = await f.state()
+      for (let attempt = 0; attempt < 30; attempt++) {
+        await runRollover(program, pool, opening, admin, { maxBatches: 1 })
+        const c = await f.guard()
+        if (c.phase.budget && c.workCursor.eqn(1)) {
+          assert(c.liabilityTail.isZero() && c.outstanding.isZero())
+          await f.elect()
+          return
+        }
+      }
+      assert.fail('Did not interrupt budget staging')
+    }
     await f.roll()
   }
   await f.deposit()
@@ -220,16 +236,16 @@ async function verifyActive(f, { publish, paymentFirst, notice = 0 }) {
     await assert.rejects(f.recover(old), /InvalidRolloverProgress/)
     await assert.rejects(f.step(old, [rebate]), /InvalidRolloverProgress/)
   }
-  const unpaid = paymentFirst ? 20 : 30
+  let unpaid = paymentFirst ? 20 : 30
   const earned = publish ? 750_000 : 0
   const expected = 20_000_000n - BigInt(earned)
-  await freezeAccount(rpc, admin, destination, mint, admin)
+  if (!notice) await freezeAccount(rpc, admin, destination, mint, admin)
   const frozen = async () => {
     await assert.rejects(pay(1), /0x11|Account is frozen|AccountFrozen/)
     assert.equal((await program.account.liability.fetch(pda('liability', pool, 1))).paid, false)
     assert.deepEqual((await program.account.withdrawalRequest.fetch(pda('request', pool, 1))).status, { outstanding: {} })
   }
-  await frozen()
+  if (!notice) await frozen()
   await reserves(unpaid)
   const checkpoint = await f.checkpoint()
   if (publish) await f.step(checkpoint, [rebate])
@@ -243,6 +259,30 @@ async function verifyActive(f, { publish, paymentFirst, notice = 0 }) {
   assert.equal(closed.closingConferredPoolCapital.add(closed.closingNonConferredBasis).toString(), String(expected))
   await assert.rejects(f.recover(checkpoint, true), /InvalidRolloverProgress/)
   await assert.rejects(f.step(checkpoint, [rebate], peer), publish ? /ConstraintSeeds/ : /InvalidRolloverProgress/)
+  await assert.rejects(f.tally(creator), /ClosureJournalIncomplete/)
+  const records = id => [pda('budget', pool, id), pda('rebate', pool, id)]
+  const pair = i => [pda('liability', pool, i), pda('request', pool, i)]
+  for (const id of [1, 2]) await f.batch((await f.guard()).batch, records(id))
+  const begin = (await f.guard()).batch
+  await assert.rejects(f.batch(begin, records(3)), /InvalidWithdrawalAccount/)
+  await assert.rejects(f.batch(begin, [...records(3), ...pair(1)]), /InvalidWithdrawalAccount/)
+  await f.batch(begin, [...records(3), ...pair(0)])
+  await assert.rejects(f.batch(begin, [...records(3), ...pair(0)], true), /InvalidRolloverProgress/)
+  const interrupted = await f.guard()
+  assert(interrupted.liabilityCursor.eqn(1) && !interrupted.journalVerified)
+  if (notice) {
+    // A payment between two batches changes both the checkpoint and the
+    // audited prefix. The stale transaction cannot count the payment twice.
+    await pay(0)
+    unpaid -= 10
+    assert((await f.guard()).rangePaid.eq(units(10)))
+    await assert.rejects(f.batch(interrupted.batch, [...records(3), ...pair(1)]), /InvalidRolloverProgress/)
+    await freezeAccount(rpc, admin, destination, mint, admin)
+  }
+  await f.reconcile()
+  const verified = await f.guard()
+  assert(verified.journalVerified && verified.liabilityCursor.eq(verified.liabilityTail))
+  assert(verified.auditedOutstanding.eq(units(unpaid)) && verified.auditedRebates.eqn(earned))
   await f.tally(creator)
   await frozen()
   await assert.rejects(pay(1, ata(peer)), /RecipientMismatch/)
@@ -255,8 +295,8 @@ async function verifyActive(f, { publish, paymentFirst, notice = 0 }) {
   }
   await thawAccount(rpc, admin, destination, mint, admin)
   await pay(1, destination, peer)
-  await reserves(paymentFirst ? 0 : 10, earned)
-  if (!paymentFirst) await pay(0)
+  await reserves(unpaid - 20, earned)
+  if (unpaid === 30) await pay(0)
   await reserves(0, earned)
   await assert.rejects(pay(1), /InvalidWithdrawalAccount/)
   if (publish) {
@@ -367,10 +407,10 @@ async function seedRoster(f, eviction) {
 }
 
 async function seedCases() {
-  const pools = { active: await create(), partial: await create(4), none: await create(), owed: await create(),
+  const pools = { active: await create(), staging: await create(), partial: await create(4), none: await create(), owed: await create(),
     expired: await create(), escrow: await create(), exited: await create() }
   await Promise.all([
-    seedActive(pools.active), seedPartial(pools.partial), pools.none.elect(), pools.owed.elect(), pools.expired.elect(),
+    seedActive(pools.active), seedActive(pools.staging, true), seedPartial(pools.partial), pools.none.elect(), pools.owed.elect(), pools.expired.elect(),
     seedRoster(pools.escrow, true), seedRoster(pools.exited, false),
   ])
   const edits = []
@@ -379,7 +419,8 @@ async function seedCases() {
   for (const [name, f] of Object.entries(pools)) {
     names[name] = f.pool
     keys.push(f.vault)
-    if (name !== 'active' && name !== 'escrow') edits.push(...await retime(f, { owed: name === 'owed' || name === 'expired', expired: name === 'expired' }))
+    if (name === 'staging') edits.push(...await retime(f, { active: true, expired: true }))
+    else if (name !== 'active' && name !== 'escrow') edits.push(...await retime(f, { owed: name === 'owed' || name === 'expired', expired: name === 'expired' }))
   }
   await writeFile(join(dir, 'pools.json'), JSON.stringify(names))
   // Wait for every pool to settle before copying any program accounts.
@@ -390,9 +431,43 @@ async function seedCases() {
     const escrow = await retime(pools.escrow, i < 2 ? {} : {
       auto: true, notice: 3600, age: [-1800, 300, 7200][i - 2],
     })
-    await saveGenesis(program, keys, [...edits, ...active, ...escrow], i + 1)
+    const mismatch = i === 1 ? [
+      [pools.staging.control, 'control', c => { c.outstanding = new BN(1) }],
+      [pools.staging.pool, 'pool', p => { p.withdrawalReserve = new BN(1) }],
+    ] : []
+    await saveGenesis(program, keys, [...edits, ...active, ...escrow, ...mismatch], i + 1)
+    // Omit the actual inventory page, leaving the canonical request and
+    // staging evidence intact for permissionless recovery.
+    const page = pda('rollover-inventory', pools.staging.pool, 0) + '.json'
+    await rename(join(dir, 'seed-' + (i + 1), page), join(dir, 'omitted-' + i + '.json'))
   }
   console.log('Saved unstarted boundaries, partial deposit, eviction escrow and exit')
+}
+
+async function verifyStaging(f) {
+  const { pool } = f
+  assert.equal(await rpc.getAccountInfo(pda('rollover-inventory', pool, 0)), null)
+  await f.recover(await f.checkpoint())
+  assert((await f.guard()).owner.closure)
+  if (stage === 2) {
+    await assert.rejects(f.reconcile(), /WithdrawalReserveProtected/)
+    await assert.rejects(f.tally(creator), /ClosureJournalIncomplete/)
+    assert(!(await f.guard()).journalVerified)
+    return
+  }
+  await f.reconcile()
+  const c = await f.guard()
+  assert(c.journalVerified && c.liabilityTail.eqn(1) && c.liabilityCursor.eqn(1))
+  assert(c.outstanding.isZero() && (await f.state()).pendingApprovals.isZero())
+  for (const i of [0, 1]) {
+    const r = await program.account.withdrawalRequest.fetch(pda('request', pool, i))
+    assert(r.status.paymentFailed && r.failure.poolClosed && r.liabilityIndex === null && r.retryProposal === null)
+  }
+  await assert.rejects(f.batch(c.batch, []), /InvalidRolloverProgress/)
+  await f.tally(creator)
+  await f.claim()
+  assert.equal(await balance(f.vault), 0n)
+  console.log('Verified interrupted staging, missing inventory, no provisional holds or successors')
 }
 
 async function verifyUnstarted({ none, owed, expired, partial }) {
@@ -422,6 +497,7 @@ async function verifyUnstarted({ none, owed, expired, partial }) {
   const closed = await partial.state()
   assert(closed.closingNonConferredBasis.isZero() && closed.closingConferredPoolCapital.eq(units(40)))
   const start = await balance(ata(creator))
+  await partial.reconcile()
   await partial.tally(creator)
   await partial.claim()
   assert.equal(await balance(ata(creator)) - start, 40_000_000n)
@@ -463,6 +539,11 @@ async function verifyAutomaticNotice(f) {
     assert((await f.guard()).noticeEnd.eq(control.noticeEnd))
   }
   const before = await balance(vault)
+  if (stage === 3) {
+    await assert.rejects(f.claim(), /ClosureJournalIncomplete/)
+    await assert.rejects(release(), /ClosureJournalIncomplete/)
+  }
+  await f.reconcile()
   if (stage === 4) {
     await assert.rejects(f.claim(), /ClosureNoticePending/)
     await assert.rejects(release(), /ClosureNoticePending/)
@@ -484,6 +565,7 @@ async function verifyRoster(f, eviction, reverse) {
   await f.finalize()
   const head = eviction ? peer : small
   if (!reverse) {
+    await f.reconcile()
     await assert.rejects(f.tally(creator), /IncompleteMemberList/)
     await f.tally(head)
     await assert.rejects(f.claim(), /ClosureClaimsNotTallied/)
@@ -679,6 +761,7 @@ if (process.env.COMFI_TEST_RECOVERY === '1') {
   for (const name in pools) pools[name] = fixture(new PublicKey(pools[name]))
   if (stage <= orders.length) await verifyActive(pools.active, orders[stage - 1])
   if (stage >= 3) await verifyAutomaticNotice(pools.escrow)
+  if (stage <= 2) await verifyStaging(pools.staging)
   if (stage === 1) await verifyUnstarted(pools)
   if (stage <= 2) {
     await verifyRoster(pools.escrow, true, stage === 2)

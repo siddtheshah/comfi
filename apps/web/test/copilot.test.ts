@@ -511,6 +511,15 @@ test('Copilot explains recovery, staged budget evidence and committed obligation
   assert.doesNotMatch(text, /resume the current checkpoint/)
   snapshot.pool.metrics.isClosing = true
   assert.match(describeGovernance(snapshot), /PoolClosed/)
+  snapshot.operator!.liabilities[0].request = 'shared'
+  snapshot.withdrawals[0].address = 'shared'
+  snapshot.proposals = [1n, 2n].map(transition => ({
+    pool: 'pool', id: transition, state: 'Executable', action: { kind: 'ApproveWithdrawal', request: 'shared' },
+    deadlineCycle: 3n, terms: { group: 'Budget', runtime: { transition }, policy: {} },
+  })) as unknown as typeof snapshot.proposals
+  const duplicate = describeGovernance(snapshot)
+  assert.match(duplicate, /Proposal #1 ApproveWithdrawal — PoolClosed/)
+  assert.match(duplicate, /Proposal #2 ApproveWithdrawal — Accepted/)
   assert.throws(() => describeGovernance({ ...snapshot, operator: undefined }),
     { message: 'Pool control unavailable. Check the pool migration before acting.' })
 })

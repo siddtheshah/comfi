@@ -280,6 +280,8 @@ export function decodeControl(bytes: Uint8Array, pool: string) {
     quorumFlags: r.u64(), funded: r.u64(), contributors: r.u64(), noticeEnd: r.i64(),
     rebateRate: r.u64(), cash: r.u128(), escrow: r.u128(), surplus: r.u128(), outstanding: r.u128(),
     benefits: r.u128(), rebateReserve: r.u128(), batch: r.u64(),
+    auditedTransition: r.u64(), requestCursor: r.u64(), rangeAmount: r.u128(), rangePaid: r.u64(),
+    auditedOutstanding: r.u64(), auditedRebates: r.u64(), unmatchedReceipts: r.u64(), journalVerified: r.bool(),
   }
 }
 

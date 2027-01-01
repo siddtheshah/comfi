@@ -9,6 +9,7 @@ import { createAccount, getAssociatedTokenAddressSync, createAssociatedTokenAcco
 import { requireLocalnet } from './user-account/client.mjs'
 import { saveGenesis } from './release-genesis.mjs'
 import { runRollover, indexNewProposals } from '../apps/shared/rollover-inventory.ts'
+import { reconcileClosureJournal } from '../apps/shared/closure-claims.ts'
 import { rolloverOperator } from '../apps/shared/rollover-operator.ts'
 import { readState, meta } from '../apps/shared/rollover-state.ts'
 import { scanBatch } from '../apps/shared/rollover-scan.ts'
@@ -254,6 +255,7 @@ if (process.env.COMFI_RELEASE_STAGE === '1') {
   const after = await program.account.pool.fetch(pool)
   assert(after.isClosing && after.nextProposalId.eq(before.nextProposalId))
   await assert.rejects(rolloverOperator(program, pool, payer).successor(new PublicKey(fixture.approvals[0])), /Successor is not due/)
+  await reconcileClosureJournal(rpc, program.programId, pool, vault, tx => program.provider.sendAndConfirm(tx))
   await program.methods.claimClosureRefund().accounts({
     pool, global, vault, member, memberWallet: wallet, memberUsdc: treasuryUsdc,
   }).rpc()

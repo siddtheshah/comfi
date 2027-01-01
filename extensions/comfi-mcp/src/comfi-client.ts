@@ -744,7 +744,8 @@ export function createSolanaComfiClient(rawConfig: ComfiClientConfig): ComfiRpcC
         proposals: proposals.map(p => {
           const unresolved = ['Open', 'Queued', 'Executable'].includes(p.state)
           const request = withdrawals.find(r => r.address === p.actionDetails.request)
-          const accepted = request && state.liabilities.some(l => l.request === request.address)
+          const accepted = request && state.liabilities.some(l => l.request === request.address
+            && l.transition.toString() === p.terms.runtime.transition)
           return { ...p, successorActive: !closed && p.terms.runtime.successorDue !== null,
             effectiveState: unresolved && accepted ? 'Accepted' : closed && unresolved ? 'PoolClosed' : p.state }
         }),

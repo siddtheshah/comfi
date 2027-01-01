@@ -12,6 +12,8 @@ pub use control::*;
 mod settlement;
 mod budget;
 mod payments;
+mod reconciliation;
+pub use reconciliation::*;
 pub use payments::*;
 pub use budget::*;
 mod execution;
@@ -306,6 +308,10 @@ pub mod comfi {
         pool::pool_handlers::claim_closure_refund(ctx)
     }
 
+    pub fn reconcile_closure<'info>(ctx: Context<'info, ReconcileClosure<'info>>, batch: u64) -> Result<()> {
+        reconciliation::reconcile(ctx, batch)
+    }
+
     pub fn tally_closure_claims(ctx: Context<TallyClosureClaims>) -> Result<()> {
         pool::pool_handlers::tally_closure_claims(ctx)
     }
@@ -513,4 +519,6 @@ pub enum ComfiError {
     ClosureRecoveryNotDue,
     #[msg("Wait until the pinned closure notice has elapsed.")]
     ClosureNoticePending,
+    #[msg("Reconcile the sealed liability journal before distributing closure claims.")]
+    ClosureJournalIncomplete,
 }

@@ -117,6 +117,7 @@ impl Liability {
             );
         }
         release(pool, c, p, self.amount)?;
+        c.record_audited_payment(self)?;
         c.outstanding -= u128::from(self.amount);
         c.batch = batch;
         b.reserved = remaining;
@@ -233,6 +234,10 @@ impl Rebate {
         );
         let batch = c.batch.checked_add(1).ok_or(ComfiError::MathOverflow)?;
         release(pool, c, p, self.amount)?;
+        if self.transition <= c.audited_transition {
+            c.audited_rebates = c.audited_rebates.checked_sub(self.amount)
+                .ok_or(ComfiError::WithdrawalReserveProtected)?;
+        }
         c.rebate_reserve -= u128::from(self.amount);
         c.batch = batch;
         if p.last_completed_cycle == Some(self.cycle) {

@@ -42,7 +42,7 @@ export function describeGovernance(snapshot: GovernanceSnapshot, wallet?: string
     const eligibility = proposalEligibility(pool, p, now, snapshot.cycleElectorates?.[String(p.deadlineCycle)])
     const { group, policy, runtime } = p.terms
     const action = p.action
-    const accepted = action.kind === 'ApproveWithdrawal' && liabilities.some(l => l.request === action.request)
+    const accepted = action.kind === 'ApproveWithdrawal' && liabilities.some(l => l.request === action.request && l.transition === runtime.transition)
     const unresolved = ['Open', 'Queued', 'Executable'].includes(p.state)
     const state = unresolved && accepted ? 'Accepted' : closed && unresolved ? 'PoolClosed' : p.state
     const review = !closed && !closure.won && !progress?.active && eligibility.canExecute && Array.isArray(standaloneProof(snapshot, p))

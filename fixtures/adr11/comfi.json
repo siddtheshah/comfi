@@ -336,7 +336,8 @@
           "name": "pool",
           "writable": true,
           "relations": [
-            "member"
+            "member",
+            "control"
           ]
         },
         {
@@ -377,6 +378,29 @@
         {
           "name": "token_program",
           "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "control",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  116,
+                  114,
+                  111,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool"
+              }
+            ]
+          }
         }
       ],
       "args": []
@@ -424,7 +448,8 @@
           "name": "pool",
           "writable": true,
           "relations": [
-            "member"
+            "member",
+            "control"
           ]
         },
         {
@@ -465,6 +490,29 @@
         {
           "name": "token_program",
           "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "control",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  116,
+                  114,
+                  111,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool"
+              }
+            ]
+          }
         }
       ],
       "args": []
@@ -3145,6 +3193,82 @@
       ]
     },
     {
+      "name": "reconcile_closure",
+      "discriminator": [
+        40,
+        246,
+        141,
+        168,
+        22,
+        249,
+        16,
+        112
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool.id",
+                "account": "Pool"
+              }
+            ]
+          },
+          "relations": [
+            "control"
+          ]
+        },
+        {
+          "name": "control",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  116,
+                  114,
+                  111,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "relations": [
+            "pool"
+          ]
+        }
+      ],
+      "args": [
+        {
+          "name": "batch",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "record_withdrawal_failure",
       "discriminator": [
         60,
@@ -4579,6 +4703,7 @@
         },
         {
           "name": "control",
+          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -6058,6 +6183,11 @@
       "code": 6091,
       "name": "ClosureNoticePending",
       "msg": "Wait until the pinned closure notice has elapsed."
+    },
+    {
+      "code": 6092,
+      "name": "ClosureJournalIncomplete",
+      "msg": "Reconcile the sealed liability journal before distributing closure claims."
     }
   ],
   "types": [
@@ -6926,6 +7056,38 @@
           {
             "name": "batch",
             "type": "u64"
+          },
+          {
+            "name": "audited_transition",
+            "type": "u64"
+          },
+          {
+            "name": "request_cursor",
+            "type": "u64"
+          },
+          {
+            "name": "range_amount",
+            "type": "u128"
+          },
+          {
+            "name": "range_paid",
+            "type": "u64"
+          },
+          {
+            "name": "audited_outstanding",
+            "type": "u64"
+          },
+          {
+            "name": "audited_rebates",
+            "type": "u64"
+          },
+          {
+            "name": "unmatched_receipts",
+            "type": "u64"
+          },
+          {
+            "name": "journal_verified",
+            "type": "bool"
           }
         ]
       }

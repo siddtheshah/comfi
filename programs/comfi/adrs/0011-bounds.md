@@ -227,21 +227,39 @@ identity of committed liabilities. The sealed cycle selects all published
 member images and the committed pool extensions, excluding unpublished exit
 weights, configuration, surplus deductions and planned rebate charges.
 
-Closure supersedes outstanding spending authority across the pool in one
-write. Treat any unresolved, unaccepted approval as `PoolClosed` and any
-pending successor as inert when displaying closed pools. Raw proposal and
-request records remain historical evidence. An Outstanding request alone
-does not prove acceptance. Use its indexed liability and accepted budget
-range, including during BudgetResults before proposal resolution. Unaccepted
-ranges never enter the reserve. Only accepted unpaid entries can settle.
+### Journal reconciliation (12.08)
 
-Each budget acceptance and settlement updates the aggregate journal under
-the pool lock. Tally takes the control PDA after the vault to check that
-outstanding withdrawals plus earned unpaid rebates equal the single pool
-reserve. This aggregate replaces rescanning individual liabilities. A payment
-reduces cash, gross conferred capital and reserve together. Thus the net
-snapshot remains valid across batches. Subtract unpaid eviction escrow only
-as part of senior principal. Tally committed positive claims from the linked
-roster and saved exit weights. Both member and eviction refunds require the
-completed tally and elapsed notice, while accepted payments remain available
-throughout. A damaged reserve can delay distribution without blocking sealing.
+Sealing disables spending and successors immediately. Anyone may submit
+`reconcile_closure(batch)` with the writable pool and control, then the vault.
+The existing 512-byte Control allocation stores the new fields in its zeroed
+suffix. Existing pools start unverified, including previously tallied pools.
+No migration of accepted budgets or requests is needed for ADR 0011 accounts.
+
+1. Supply the canonical budget and rebate PDAs for transition
+   `audited_transition + 1`, including unallocated addresses. Append up
+   to four consecutive liability and writable request pairs starting at
+   `liability_cursor`. Repeat the transition until its range is exhausted.
+   Verify each accepted receipt against the request and decision. The sum
+   of paid entries must match the recorded paid amount and the remainder
+   must match the reserved amount. Count the earned rebate only when the
+   range completes. Interrupted staging can extend the historical tail
+   without creating any payment authority.
+2. After the last transition, supply up to eight writable request PDAs from
+   `request_cursor` through the exclusive `next_request_id` bound. Submit
+   one empty batch for a pool with no transitions and no requests. Match
+   indexed requests to the accepted receipt count and retire unaccepted
+   approvals as `PoolClosed`. Historical proposals and failed outcomes
+   remain evidence. Match an approval to a payment by request **and**
+   transition so a delayed duplicate cannot claim a later acceptance.
+3. Compare audited withdrawals and rebates independently against Control
+   and the combined pool reserve. A payment advances the batch number.
+   If already inspected, its receipt also updates the audited prefix and
+   any unfinished range. Refresh the checkpoint before resuming.
+
+Tally uses writable Control after the vault. Follow the committed roster and
+saved exit weights unless automatic closure already published a complete
+tally. Both refund instructions append read-only Control after the token
+program. Closure refunds and eviction escrow payments during closure require
+a verified journal, completed tally, balanced reserves and elapsed notice.
+The shared client resumes these batches before claiming. Neither voting nor
+sealing needs a journal scan or a proposal page.

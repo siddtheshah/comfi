@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { PublicKey } from '@solana/web3.js'
 import anchor from '@coral-xyz/anchor'
 import BN from 'bn.js'
-import { prepareClosureClaims } from '../../shared/closure-claims.ts'
+import { prepareClosureClaims, reconcileClosureJournal } from '../../shared/closure-claims.ts'
 import { publishedMembers } from '../../shared/member-images.ts'
 import {
   decodeBudget, decodeClosureBallot, decodeClosureVote, decodeControl, decodeExecutionReceipt,
@@ -60,6 +60,9 @@ test('localnet ballot, control, receipts and staged progress agree with the gene
   assert.equal(progress.phase, 'Completion')
   const control = decodeControl(bytes('Control'), pool)
   assert.equal(control.rebateReserve, 0n)
+  assert.equal(control.journalVerified, false)
+  assert.equal(control.unmatchedReceipts, 0n)
+  assert.equal(control.auditedTransition, 0n)
   const budget = decodeBudget(bytes('Budget'), pool)
   assert.equal(budget.decision, 'Accepted')
   let reserved = 0n
@@ -101,12 +104,23 @@ test('closure tally uses the fixed extension, canonical control and linked roste
   const [control] = PublicKey.findProgramAddressSync([Buffer.from('control'), key.toBuffer()], owner)
   const member = records.Member[0].address
   const data = bytes('Pool')
+  const sealed = anchorRead('Control')
+  sealed.owner = { closure: {} }
+  sealed.journalVerified = true
+  const verified = await program.coder.accounts.encode('control', sealed)
+  const controlData = Buffer.alloc(512)
+  verified.copy(controlData)
   const calls: string[][] = []
   const prepare = (data: Buffer) => prepareClosureClaims(
-    { getAccountInfo: async () => ({ owner, data, lamports: 1, executable: false }) },
+    { getAccountInfo: async address => ({ owner, data: address.equals(control) ? controlData : data, lamports: 1, executable: false }) },
     owner, key, anchorRead('Pool').vault, member, new Map([[member, null]]),
     async tx => calls.push(tx.instructions[0].keys.map(k => k.pubkey.toBase58())),
   )
+  const rpc = (record: Buffer) => ({
+    getAccountInfo: async (address: PublicKey) => ({ owner, data: address.equals(control) ? record : data, lamports: 1, executable: false }),
+  })
+  await assert.rejects(reconcileClosureJournal(rpc(controlData), owner, key, key, async () => assert.fail()), /Invalid closure pool or vault/)
+  await assert.rejects(reconcileClosureJournal(rpc(bytes('Control')), owner, key, anchorRead('Pool').vault, async () => assert.fail()), /Closure does not own/)
   await assert.rejects(prepare(data.subarray(0, 665)), /Unsupported pool/)
   await prepare(data)
   assert.deepEqual(calls, [[pool, anchorRead('Pool').vault.toBase58(), control.toBase58(), member]])
@@ -115,6 +129,31 @@ test('closure tally uses the fixed extension, canonical control and linked roste
   assert.equal(calls.length, 1)
   data[672] = 3
   await assert.rejects(prepare(data), /Invalid closure tally/)
+})
+
+test('reconciliation passes the payment-sensitive checkpoint and refuses a stalled cursor', async () => {
+  const owner = program.programId
+  const key = new PublicKey(pool)
+  const vault = anchorRead('Pool').vault
+  const [control] = PublicKey.findProgramAddressSync([Buffer.from('control'), key.toBuffer()], owner)
+  const c = anchorRead('Control')
+  c.owner = { closure: {} }
+  c.auditedTransition = c.transition
+  const journal = Buffer.alloc(512)
+  const encoded = await program.coder.accounts.encode('control', c)
+  encoded.copy(journal)
+  const rpc = {
+    getAccountInfo: async (address: PublicKey) => ({ owner, data: address.equals(control) ? journal : bytes('Pool'), lamports: 1, executable: false }),
+  }
+  const expected = await program.methods.reconcileClosure(c.batch).accountsStrict({ pool: key, control, vault }).instruction()
+  let calls = 0
+  await assert.rejects(reconcileClosureJournal(rpc, owner, key, vault, async tx => {
+    calls++
+    assert.deepEqual(tx.instructions[0].data, expected.data)
+    assert.deepEqual(tx.instructions[0].keys.slice(0, 3), expected.keys)
+    assert.equal(tx.instructions[0].keys.length, 5)
+  }), /Closure journal did not advance/)
+  assert.equal(calls, 1)
 })
 
 test('generated attempt instruction fits all twelve invocation roles with compute budget', async () => {

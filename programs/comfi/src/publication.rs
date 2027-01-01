@@ -175,6 +175,11 @@ impl Published {
             return Ok(());
         }
         self.verify(pool, p, c)?;
+        // Automatic closure already tallied the staged roster. Count it
+        // only on publication so recovery cannot inherit a partial cursor.
+        if pool.is_closing {
+            c.closure_cursor = u64::from(pool.member_count);
+        }
         // The win can arrive even during Completion. Verify the unchanged
         // plan first, then seal N+1 in this same transaction. Closure owns
         // reconciliation and never charges it to the published rebate.

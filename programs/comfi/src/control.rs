@@ -61,6 +61,15 @@ pub struct Control {
     pub benefits: u128,
     pub rebate_reserve: u128,
     pub batch: u64,
+    // Appended in the existing zero-filled 512-byte allocation.
+    pub audited_transition: u64,
+    pub request_cursor: u64,
+    pub range_amount: u128,
+    pub range_paid: u64,
+    pub audited_outstanding: u64,
+    pub audited_rebates: u64,
+    pub unmatched_receipts: u64,
+    pub journal_verified: bool,
 }
 impl Control {
     pub const SPACE: usize = 512;

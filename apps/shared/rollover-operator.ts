@@ -207,7 +207,8 @@ export function rolloverOperator(program: Client, pool: PublicKey, signer: Keypa
       proposals: proposals.map(({ publicKey, account: q }) => ({
         address: publicKey.toBase58(), id: q.id.toString(),
         state: p.isClosing && (q.state.open || q.state.queued || q.state.executable)
-          ? (q.action.approveWithdrawal && records.liabilities.some(l => l.request === q.action.approveWithdrawal.request.toBase58())
+          ? (q.action.approveWithdrawal && records.liabilities.some(l => l.request === q.action.approveWithdrawal.request.toBase58()
+            && l.transition.toString() === q.terms.runtime.transition.toString())
             ? 'Accepted' : 'PoolClosed') : Object.keys(q.state)[0],
         terms: {
           threshold: effectiveThreshold(q), mode: Object.keys(q.executionMode)[0], group: Object.keys(q.terms.group)[0],
