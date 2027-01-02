@@ -1,6 +1,6 @@
 # ADR 0014 — Count proposal votes one funded cycle at a time
 
-**Proposed · 2027-01-02 · Ordinary governance proposals only**
+**Proposed · 2027-01-02 · Ordinary governance and shared vote counting**
 
 ## Context and problem statement
 
@@ -126,8 +126,10 @@ available VTC. The current 66.67% rule requires eleven yes for five deadline
 voters over three cycles. Review turnout settings alongside approval floors.
 
 Pool locking stays separate under [ADR 0002](0002-low-quorum-pool-locking.md).
-[ADR 0013 closure objections](0013-closure-objections.md) retain their own
-frozen denominator and ballot rules even though the code shares a weight helper.
+[ADR 0013 closure objections](0013-closure-objections.md) share standing
+choices and per-cycle counting. Closure uses its own timed intervals and
+eligibility rules. A 10% veto against cumulative available VTC replaces
+the ordinary quorum and approval tests. Silence permits closure.
 
 ## Open policy decisions before implementation
 
