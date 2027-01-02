@@ -777,7 +777,75 @@ async function enrollmentRecovery() {
   console.log('Verified governance-approved vouched admission')
 }
 
-if (process.env.COMFI_TEST_RECOVERY === '1') {
+// Shift the clock only. Preserve the program's winning guard, including
+// its zero value after a blocking objection.
+async function verifyBallots() {
+  if (!stage) {
+    const edits = [], keys = [...external]
+    for (const blocked of [true, false]) {
+      const f = await create()
+      const op = rolloverOperator(program, f.pool, creator)
+      const before = await op.status()
+      assert.equal(before.wallet.unrealized, '10000000')
+      assert(before.wallet.canNominate && !before.wallet.canObject)
+      await f.elect()
+      const live = await op.status()
+      assert(!live.wallet.canNominate && live.wallet.canObject && live.ballot.nominator === creator.publicKey.toBase58())
+      await assert.rejects(f.finalize(), /ClosureBallotLive/)
+      if (blocked) {
+        await op.ballotAction('reject')
+        await assert.rejects(op.ballotAction('reject'), /Closure choice already recorded/)
+      }
+      assert.equal((await f.state()).ballot.winningDeadline.isZero(), blocked)
+      const now = await rpc.getBlockTime(await rpc.getSlot())
+      assert(Number.isSafeInteger(now))
+      const deadline = new BN(now - 300)
+      keys.push(f.vault)
+      edits.push([f.pool, 'pool', p => {
+        p.cycleStartedAt = deadline.subn(3600)
+        p.closureTally.start = deadline.subn(86400)
+        p.closureTally.deadline = deadline
+        if (!blocked) p.ballot.winningDeadline = deadline
+      }], [f.ballot, 'closureBallot', b => {
+        b.openedAt = deadline.subn(86400)
+        b.deadline = deadline
+      }])
+    }
+    await saveGenesis(program, keys, edits)
+    return
+  }
+  for (const [id, blocked] of [true, false].entries()) {
+    const f = fixture(pda('pool', id))
+    assert.equal(await rpc.getAccountInfo(f.member(recipient)), null)
+    const outsider = rolloverOperator(program, f.pool, recipient)
+    const expired = await outsider.status()
+    assert.equal(expired.ballot.objectionsRequired, '1')
+    assert.equal(expired.ballot.no, blocked ? '1' : '0')
+    assert(!expired.wallet.canObject && !expired.wallet.canNominate)
+    assert((await outsider.ballotAction('finalize')).tx)
+    const op = rolloverOperator(program, f.pool, creator)
+    const result = await op.status()
+    assert.equal(result.ballot.result, blocked ? 'Lost' : 'Won')
+    assert.equal(result.sealed, !blocked)
+    assert(!result.wallet.canNominateNext)
+    if (blocked) {
+      await assert.rejects(op.ballotAction('open'), /RepeatClosureNominator/)
+    } else {
+      await f.reconcile()
+      await f.tally(creator)
+      await f.claim()
+      assert.equal(await balance(f.vault), 0n)
+      const paid = await op.status()
+      assert.equal(paid.refundPhase, 'Ready')
+      assert(paid.control.journalVerified && paid.wallet.refundClaimed && paid.wallet.unrealized === '0')
+    }
+    console.log('Nonmember finalized', result.ballot.result, 'objections', result.ballot.no)
+  }
+}
+
+if (process.env.COMFI_TEST_BALLOT === '1') {
+  await verifyBallots()
+} else if (process.env.COMFI_TEST_RECOVERY === '1') {
   await enrollmentRecovery()
 } else if (stage === 0) {
   await seedCases()

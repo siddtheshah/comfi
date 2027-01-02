@@ -128,3 +128,42 @@ test('closure revisions sign the receipt revision and use current published elig
   s.operator.ballot!.nominator = proposalAddress
   assert.equal(closureState(s, creator).canOpen, true)
 })
+
+test('published benefit, objection rights and next nomination are independent', async () => {
+  const s = await snapshot()
+  s.pool = poolFromAccount(poolAddress, operatorRecords(false, true).pool.toString('base64'), '100000000')
+  const m = s.members[0], ballot = s.operator.ballot!
+  ballot.nominator = proposalAddress
+  const metrics = s.pool.metrics
+  metrics.cumulativeBenefitPerMember = 25_000_000n * 1_000_000_000_000n
+  assert.equal(closureState(s, creator).unrealized, 2_000_000n)
+  assert(closureState(s, creator).canVote)
+  m.status = 'Exited'
+  assert(!closureState(s, creator).canVote)
+  assert(closureState(s, creator).canNominateNext)
+  assert(!closureState(s, creator).canOpen)
+  s.now = ballot.deadline
+  metrics.ballot.winningDeadline = 0n
+  Object.assign(metrics.closureTally!, { fundedNo: 1, fundedYes: 0 })
+  assert(closureState(s, creator).canOpen)
+  const open = { kind: 'open_closure_ballot', sequence: ballot.sequence } as const
+  assert.equal(actionRecorded(s, s, creator, open), false)
+  ballot.nominator = creator
+  assert.equal(actionRecorded(s, s, creator, open), true)
+  assert(!closureState(s, creator).canOpen)
+  m.closureClaimed = true
+  assert.equal(closureState(s, creator).unrealized, 0n)
+  m.claimableSurplusEscrow = 1n
+  assert.equal(closureState(s, creator).unrealized, 1n)
+  m.surplusAmount = m.totalContributions + 1n
+  assert.throws(() => closureState(s, creator), /Surplus exceeds contributions/)
+  s.now = -1n
+  assert.throws(() => closureState(s, creator), /Invalid closure clock/)
+})
+
+test('invalid closure claim phases and malformed member images fail closed', () => {
+  const f = operatorRecords(false, true)
+  f.pool[752] = 3
+  assert.throws(() => poolFromAccount(poolAddress, f.pool.toString('base64'), '0'), /Invalid closure tally state/)
+  assert.throws(() => decodeVotingMember(memberAddress, memberBytes().subarray(0, 317), 9n), /unsupported Member/)
+})

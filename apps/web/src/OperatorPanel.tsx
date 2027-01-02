@@ -41,25 +41,48 @@ export function OperatorPanel({ snapshot, wallet, disabled, submit }: {
     <section className="rollover-status" aria-label="Closure ballot" id="closure-ballot">
       <div className="section-head compact">
         <h3>Closure ballot{ballot && ` #${ballot.sequence}`}</h3>
-        <span className="tag">{m.isClosing ? 'Closing' : c.queuedBoundary ? 'Closure queued' : c.won ? 'Closure approved' : c.canFinalize ? 'Voting ended' : ballot?.result ?? 'No ballot'}</span>
+        <span className="tag">{m.isClosing ? 'Closing' : c.queuedBoundary ? 'Closure queued' : c.won ? 'Closure approved' : m.closureTally && c.blocked ? 'Closure blocked' : c.canFinalize ? 'Voting ended' : ballot?.result ?? 'No ballot'}</span>
       </div>
       {ballot && <>
         {m.closureTally ? <>
-          <p>Nomination by <CopyAddress address={ballot.nominator!} label="nominator" /></p>
-          <p>{String(c.objections)} NO · {String(c.support)} YES · {String(c.capacity)} available VTC through completed intervals. {String(c.needed)} NO would block at this capacity.</p>
+          <p>Nomination by <CopyAddress address={ballot.nominator!} label="nominator" short={8} /></p>
+          <p><strong>Objection credits · {String(c.objections)} received · {String(c.needed)} needed to block</strong></p>
+          <p>{String(c.capacity)} available voting credits through completed cycles. {String(c.support)} in support.
+            {ballot.result === 'Voting' && !c.canFinalize && ' The threshold can change until the deadline.'}</p>
         </> : <p><strong>YES {String(ballot.yes)} · NO {String(ballot.no)}</strong> · {String(c.requiredYes)} YES required from {String(ballot.denominator)} {ballot.fallback ? 'prior contributors' : 'funded members'} at roster version {String(ballot.rosterVersion)} ({ballot.thresholdBps / 100}%).</p>}
         <p>Voting deadline {date(ballot.deadline)} · {String(ballot.noticeSeconds)} seconds of notice after approval.</p>
         {c.voted && <p>Your vote was recorded as {c.voted.approve ? 'YES' : 'NO'}.</p>}
       </>}
       {c.queuedBoundary > 0n && <p><strong>Closure follows transition {String(c.queuedBoundary)}.</strong> Recovery deadline {date(c.recoveryAt)}. {c.canRecover ? 'Recover now to discard unpublished changes and close at the committed cycle. Accepted payments remain owed.' : 'Any wallet can finish this rollover before the deadline.'}</p>}
       {c.noticeEnd > 0n && <p>Closure notice ends {date(c.noticeEnd)}. Refunds require a completed tally.</p>}
-      {m.closureTally && !m.isClosing && <p>Unrealized benefit {usdc(c.unrealized)} USDC. {c.canOpen ? 'You can nominate closure.' : 'Nomination unavailable.'} Silence permits closure. Objections block at 10% of available VTC, rounded up to at least one.</p>}
+      {m.closureTally && <>
+        {wallet && <p>Unrealized benefit before any shortfall · <strong>{usdc(c.unrealized)} USDC</strong></p>}
+        {!m.isClosing && !c.won && <>
+          <p>Silence allows closure. Objections block at 10% of available voting credits, rounded up to at least one.</p>
+          <p>{!wallet ? 'Connect a wallet to check eligibility.' : c.canOpen ? 'You can nominate closure now.'
+            : c.repeat ? 'Another wallet must nominate before you can nominate again.'
+            : c.canNominateNext ? 'You can nominate next if this ballot is blocked.'
+            : 'Nomination requires positive unrealized benefit.'}</p>
+          {wallet && ballot?.result === 'Voting' && !c.canFinalize && <p>{c.canVote
+            ? 'You can object. Your choice carries forward each eligible cycle.'
+            : 'You are currently ineligible to object.'}</p>}
+        </>}
+        {m.isClosing && <>
+          <p><strong>Refund progress</strong> · {control.journalVerified ? 'Liabilities verified' :
+            `Checking liabilities (${control.liabilityCursor} of ${control.liabilityTail})`} · {m.refundPhase === 'Ready'
+            ? 'Claims tallied' : m.refundPhase === 'Counting' ? 'Counting claims' : 'Tally pending'}</p>
+          {wallet && <p>{c.refundClaimed ? 'Your refund was claimed.' : c.escrowOutstanding > 0n
+            ? `Unclaimed eviction escrow · ${usdc(c.escrowOutstanding)} USDC` : !c.unrealized
+            ? 'No outstanding benefit.' : c.noticeEnd > snapshot.now ? 'Your refund is waiting for the notice period to end.'
+            : 'Your refund is unclaimed.'}</p>}
+        </>}
+      </>}
       <div className="governance-actions">
-        {!m.isClosing && !c.won && (!ballot || ballot.result === 'Lost') && <button className="outline" disabled={disabled || !c.canOpen} onClick={() => submit({ kind: 'open_closure_ballot', sequence: control.ballotSequence + 1n })}>Open closure ballot</button>}
+        {!m.isClosing && !c.won && (!ballot || ballot.result === 'Lost' || (m.closureTally && c.blocked)) && <button className="outline" disabled={disabled || !c.canOpen} onClick={() => submit({ kind: 'open_closure_ballot', sequence: control.ballotSequence + 1n })}>Open closure ballot</button>}
         {ballot?.result === 'Voting' && !c.canFinalize && (!c.voted || m.closureTally) && <>
           <button className="outline" disabled={disabled || !c.canVote || c.voted?.approve === true} onClick={() => submit({ kind: 'vote_closure', sequence: ballot.sequence, approve: true })}>Vote YES to close</button>
-          <button className="outline" disabled={disabled || !c.canVote || c.voted?.approve === false} onClick={() => submit({ kind: 'vote_closure', sequence: ballot.sequence, approve: false })}>Vote NO to closure</button>
-          {!c.canVote && <p>Voting requires current eligibility. Standing choices resume when eligibility returns.</p>}
+          <button className="outline" disabled={disabled || !c.canVote || c.voted?.approve === false} onClick={() => submit({ kind: 'vote_closure', sequence: ballot.sequence, approve: false })}>{m.closureTally ? 'Object to closure' : 'Vote NO to closure'}</button>
+          {!m.closureTally && !c.canVote && <p>Voting requires current eligibility. Standing choices resume when eligibility returns.</p>}
         </>}
         {ballot && c.canFinalize && <button className="outline" disabled={disabled} onClick={() => submit({ kind: 'finalize_closure_ballot', sequence: ballot.sequence })}>Finalize closure ballot</button>}
         {c.canRecover && <button className="primary" disabled={disabled} onClick={() => submit({ kind: 'recover_closure', transition: control.transition, batch: control.batch })}>Recover and close at cycle {String(pool.currentCycle)}</button>}

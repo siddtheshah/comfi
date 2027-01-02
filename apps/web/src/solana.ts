@@ -1,3 +1,4 @@
+import { readRefundPhase } from '../../../extensions/comfi-mcp/src/rollover.ts'
 import type { PoolItem } from './data'
 import { PublicKey, type Commitment } from '@solana/web3.js'
 
@@ -117,6 +118,7 @@ export type PoolMetrics = {
   editVersions: bigint[]
   electorate: { version: bigint; funded: number; contributors: number }
   ballot: { sequence: bigint; rosterVersion: bigint; winningDeadline: bigint; noticeSeconds: bigint }
+  refundPhase?: ReturnType<typeof readRefundPhase>
   closureTally?: { fundedYes: number; fundedNo: number; contributorYes: number; contributorNo: number; available: bigint; yes: bigint; no: bigint; start: bigint; deadline: bigint; duration: bigint }
   closureTiming: { duration: bigint; notice: bigint }
 }
@@ -173,7 +175,7 @@ function decodeMetrics(bytes: Uint8Array): PoolMetrics {
     electorate: { version: u64(), funded: u32(), contributors: u32() },
     ballot: { sequence: u64(), rosterVersion: u64(), winningDeadline: i64(), noticeSeconds: i64() },
     closureTiming: { duration: i64(), notice: i64() },
-    ...(bytes.length === 905 && { closureTally: (() => {
+    ...(bytes.length === 905 && { refundPhase: readRefundPhase(bytes), closureTally: (() => {
       const fundedYes = u32(), fundedNo = u32(), contributorYes = u32(), contributorNo = u32()
       take(16) // provisional choices
       return { fundedYes, fundedNo, contributorYes, contributorNo, available: u64(), yes: u64(), no: u64(), start: i64(), deadline: i64(), duration: i64() }

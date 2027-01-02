@@ -505,3 +505,68 @@ export function closureStatus(state: OperatorState, winningDeadline: bigint, nex
   }
   return { won, queuedBoundary, recoveryAt, recoveryDue: queuedBoundary > 0n && recoveryAt > 0n && now >= recoveryAt, requiredYes }
 }
+
+// The 57-byte claim tally precedes the final 96 bytes of pool history.
+export function readRefundPhase(bytes: Uint8Array) {
+  if (bytes.length !== 905 && bytes.length !== 825) throw new Error('Unsupported pool account size')
+  const phase = bytes[bytes.length - 96 - 57]
+  if (phase > 2) throw new Error('Invalid closure tally state')
+  return (['Pending', 'Counting', 'Ready'] as const)[phase]
+}
+
+export function readPublishedMember(address: string, bytes: Uint8Array, committedCycle: bigint) {
+  new PublicKey(address)
+  const r = new AccountReader(selectMemberImage(bytes, committedCycle), 'Member')
+  const pool = r.key(), wallet = r.key(), role = r.enum(['Member', 'Spender', 'Admin']), isFunded = r.bool(), depositedTotal = r.u64()
+  r.take(32 + 32 + 4 + 1)
+  const surplusAmount = r.u64()
+  const totalWithdrawn = r.u64()
+  const closureClaimed = r.bool()
+  const lastBenefitIndex = r.u128()
+  const cumulativeBenefitReceived = r.u64()
+  const totalContributions = r.u64(), surplusCycle = r.u64()
+  const fundedCycle = r.u64(), isPaused = r.bool(), nextMember = r.optionKey(), status = r.enum(['Active', 'Leaving', 'Exited', 'Evicted'])
+  const claimableSurplusEscrow = r.u64()
+  const vouchedBy = r.optionKey()
+  const lineageDepth = r.u32()
+  const vouchedCount = r.u32()
+  const joinedCycle = r.u64()
+  const fundedCycleStreak = r.u64(), isMaturedVoter = r.bool()
+  return {
+    address, pool, wallet, role, isFunded, depositedTotal, totalContributions, surplusCycle, fundedCycle, isPaused, nextMember, status, fundedCycleStreak, isMaturedVoter,
+    surplusAmount, totalWithdrawn, lastBenefitIndex, cumulativeBenefitReceived, closureClaimed, claimableSurplusEscrow, vouchedBy, lineageDepth, vouchedCount, joinedCycle,
+  }
+}
+
+// Mirror settle_closure_benefit on the published member image, without
+// spending principal or treating a pending withdrawal as a refund.
+export function closureWallet(member: ReturnType<typeof readPublishedMember> | undefined, pool: {
+  currentCycle: Integer; memberObligationAmount: Integer; cumulativeBenefitPerMember: Integer
+  electorate: { funded: number; version: Integer }; isClosing: boolean
+}, ballot: OperatorState['ballot'], now: bigint, won: boolean) {
+  const cycle = BigInt(pool.currentCycle.toString())
+  if (now < 0n || cycle < 0n) throw new Error('Invalid closure clock')
+  let unrealized = 0n
+  if (member) {
+    const m = member
+    if (m.surplusAmount > m.totalContributions) throw new Error('Surplus exceeds contributions')
+    const funded = m.isFunded && (cycle > m.surplusCycle ? m.fundedCycle === m.surplusCycle
+      : m.fundedCycle === cycle && m.depositedTotal >= BigInt(pool.memberObligationAmount.toString()))
+    const delta = BigInt(pool.cumulativeBenefitPerMember.toString()) - m.lastBenefitIndex
+    const benefit = m.cumulativeBenefitReceived + (funded && delta > 0n ? delta / 1_000_000_000_000n : 0n)
+    if (!m.closureClaimed && benefit >= 1n << 64n) throw new Error('Closure benefit overflow')
+    const junior = m.totalContributions - m.surplusAmount - benefit
+    unrealized = m.claimableSurplusEscrow + (m.closureClaimed ? 0n : m.surplusAmount + (junior > 0n ? junior : 0n))
+  }
+  const active = member?.status === 'Active' && (pool.electorate.funded ? member.isFunded : member.totalContributions > 0n)
+  const open = !pool.isClosing && !won && BigInt(pool.electorate.version.toString()) > 0n
+  const live = ballot?.result === 'Voting' && now >= ballot.openedAt && now < ballot.deadline
+  const blocked = ballot?.result === 'Lost' || (ballot?.result === 'Voting' && now >= ballot.deadline && !won && !pool.isClosing)
+  const repeat = !!member && ballot?.nominator === member.wallet
+  const canNominateNext = open && unrealized > 0n && !repeat
+  return {
+    unrealized, canNominateNext, canNominate: canNominateNext && (!ballot || blocked),
+    canObject: open && live && active, repeat, blocked,
+    refundClaimed: member?.closureClaimed ?? false, escrowOutstanding: member?.claimableSurplusEscrow ?? 0n,
+  }
+}

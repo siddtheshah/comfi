@@ -1,6 +1,6 @@
 import { Buffer } from 'buffer'
 import { PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js'
-import { closureVotes, closureStatus, effectiveWithdrawalStatus, rolloverPhases } from '../../../extensions/comfi-mcp/src/rollover.ts'
+import { closureWallet, closureVotes, closureStatus, effectiveWithdrawalStatus, rolloverPhases } from '../../../extensions/comfi-mcp/src/rollover.ts'
 import { ASSOCIATED_TOKEN_PROGRAM, encodeAction, deriveAta, type GovernanceSnapshot } from './governance.ts'
 
 export type OperatorAction =
@@ -33,27 +33,19 @@ export function closureState({ pool, members, operator, now }: GovernanceSnapsho
     if (entry) return fallback ? entry.contributor : entry.funded
     return member?.status === 'Active' && (fallback ? member.totalContributions > 0n : member.isFunded)
   }
-  let unrealized = 0n
-  if (member) {
-    const funded = pool.currentCycle > member.surplusCycle
-      ? member.isFunded && member.fundedCycle === member.surplusCycle
-      : member.isFunded && member.fundedCycle === pool.currentCycle && member.depositedTotal >= pool.memberObligationAmountAtomic
-    const delta = m.cumulativeBenefitPerMember - member.lastBenefitIndex
-    const accrued = funded && delta > 0n ? delta / 1_000_000_000_000n : 0n
-    const junior = member.totalContributions - member.surplusAmount - member.cumulativeBenefitReceived - accrued
-    unrealized = member.claimableSurplusEscrow + (member.closureClaimed ? 0n : member.surplusAmount + (junior > 0n ? junior : 0n))
-  }
+  const rights = closureWallet(member, { ...m, currentCycle: pool.currentCycle,
+    memberObligationAmount: pool.memberObligationAmountAtomic }, ballot ?? null, now, status.won)
   const t = m.closureTally
   const fallback = !m.electorate.funded
   const totals = t && ballot ? closureVotes(t, m.electorate, now) : null
   return {
-    ...status, voted, unrealized, capacity: totals?.denominator, objections: totals?.no, support: totals?.yes,
+    ...status, ...rights, voted, capacity: totals?.denominator, objections: totals?.no, support: totals?.yes,
     needed: totals?.objectionsRequired,
     noticeEnd: control?.noticeEnd || (status.won ? m.ballot.winningDeadline + m.ballot.noticeSeconds : 0n),
-    canOpen: available && (control.ballotSequence === 0n || ballot?.result === 'Lost') &&
-      m.electorate.version > 0n && (t ? unrealized > 0n && ballot?.nominator !== wallet : eligible(m.electorate.version, fallback)),
+    canOpen: available && (t ? rights.canNominate && (!control.ballotSequence || !!ballot)
+      : (control.ballotSequence === 0n || ballot?.result === 'Lost') && m.electorate.version > 0n && eligible(m.electorate.version, fallback)),
     canVote: available && ballot?.result === 'Voting' && now >= ballot.openedAt && now < ballot.deadline &&
-      (t ? eligible(m.electorate.version, fallback) : !voted && eligible(ballot.rosterVersion, ballot.fallback)),
+      (t ? rights.canObject : !voted && eligible(ballot.rosterVersion, ballot.fallback)),
     canFinalize: !!control && ballot?.result === 'Voting' && now >= ballot.deadline,
     canRecover: !!control && !m.isClosing && status.recoveryDue,
   }
@@ -147,7 +139,7 @@ export function actionRecorded(before: GovernanceSnapshot, current: GovernanceSn
   const state = current.operator
   const member = current.members.find(v => v.wallet === wallet)
   switch (action.kind) {
-    case 'open_closure_ballot': return state?.ballot?.sequence === action.sequence
+    case 'open_closure_ballot': return state?.ballot?.sequence === action.sequence && (!current.pool.metrics.closureTally || state.ballot.nominator === wallet)
     case 'vote_closure': return state?.votes.some(v => v.wallet === wallet && v.sequence === action.sequence && v.approve === action.approve)
     case 'finalize_closure_ballot': return state?.ballot?.sequence === action.sequence && state.ballot.result !== 'Voting'
     case 'recover_closure': return state?.control?.owner === 'Closure' && current.pool.currentCycle === before.pool.currentCycle

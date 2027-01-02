@@ -105,7 +105,7 @@ export async function readState(program: RolloverProgram, pool: PublicKey) {
         || !control.endingCycle.eq(current.currentCycle) || !progress.upperBound.eq(current.nextProposalId)))) {
     throw new Error('Inconsistent rollover checkpoint')
   }
-  return { program, pool, derive, keys, current, control, progress, expected, now }
+  return { program, pool, derive, keys, current, control, progress, expected, now, poolBytes: root.data }
 }
 export type State = Awaited<ReturnType<typeof readState>>
 

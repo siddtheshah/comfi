@@ -107,13 +107,13 @@ walletName for the chosen signer, or crankerWallet for roll_cycle.
 
 | Action | Additional input or result |
 | --- | --- |
-| `rollover_status` | Committed and staged settings, ballot, queue, recovery and notice timestamps, terms, budgets, unpaid liabilities and earned rebates. Amounts use atomic USDC. |
+| `rollover_status` | Select a wallet with `walletName`. Inspect `wallet.unrealized` in atomic USDC, `canNominate`, `canNominateNext` (if blocked), `canObject`, ballot nominator, deadline, result, `no` and `objectionsRequired` through completed cycles. Track `control.journalVerified`, `refundPhase`, `wallet.refundClaimed` and `wallet.escrowOutstanding` alongside the queue, notice and unpaid liabilities. |
 | `create_proposal` | Optional policy contains blocking, deferCycles and reproposeAfter. Specify null for absent cycle counts. Supplied counts must be 1–366. Only eligible nonfinancial configuration votes can block. |
 | `roll_cycle` | Optional chunkSize and allChunks. Check published and waiting before continuing. |
 | `settle_withdrawal` | Liability index. The recipient is fixed. |
 | `collect_rebate` | Transition ID and optional destination owned by the recorded cranker. |
 | `materialize_successor` | The failed predecessor's proposalAddress. |
-| `open_closure_ballot`, `vote_closure`, `finalize_closure_ballot` | Vote with a boolean approve value. Finalization is permissionless after the exclusive voting deadline. |
+| `open_closure_ballot`, `vote_closure`, `finalize_closure_ballot` | Use `approve: false` to object or `true` to support. A changed choice revises the standing vote. Finalization is permissionless after the exclusive voting deadline. |
 | `recover_closure` | Available at the winning deadline plus 14,400 seconds if the owed boundary remains incomplete. |
 
 Use decimal strings for large identifiers. A payment or rebate transfer
@@ -243,3 +243,13 @@ requester. Closure divides the junior balance among positive claimants as descri
 
 
 
+
+
+### Verify closure on isolated localnet
+
+Build with `anchor build -p reference_automations` and `anchor build -p comfi -- --features testing`.
+Run `npm run check:idl`, then `bash scripts/adr11-localnet.sh ballot` to compare
+one standing objection with zero turnout. The fixture advances the deadline in
+a new genesis and uses a nonmember to finalize both ballots. Run
+`bash scripts/adr11-localnet.sh closure` for settlement, recovery, notice and
+claim ordering. See [ADR 0013](adrs/0013-closure-objections.md) for the voting rules.

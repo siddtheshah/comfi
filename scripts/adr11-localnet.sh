@@ -5,9 +5,10 @@ case "${1:-}" in
   funding) port=18520; script=test-release-funding ;;
   settlement) port=18220; script=test-rollover-settlement ;;
   recovery) port=18620; script=test-closure-claims; export COMFI_TEST_RECOVERY=1 ;;
+  ballot) port=18820; script=test-closure-claims; export COMFI_TEST_BALLOT=1 ;;
   closure) port=18320; script=test-closure-claims ;;
   automation) port=18420; script=verify-automation-localnet ;;
-  *) echo 'Expected funding, settlement, closure, recovery or automation' >&2; exit 2 ;;
+  *) echo 'Expected funding, settlement, ballot, closure, recovery or automation' >&2; exit 2 ;;
 esac
 shift
 if (( $# > 0 )); then

@@ -1,4 +1,4 @@
-import { fetchOperatorState, type OperatorState, AccountReader, readProposalTerms, selectMemberImage, decodeWithdrawal, DISCRIMINATORS, fetchOutcomes, readProgress, type RolloverProgress, type Withdrawal, type WithdrawalOutcome } from '../../../extensions/comfi-mcp/src/rollover.ts'
+import { fetchOperatorState, type OperatorState, AccountReader, readProposalTerms, readPublishedMember, decodeWithdrawal, DISCRIMINATORS, fetchOutcomes, readProgress, type RolloverProgress, type Withdrawal, type WithdrawalOutcome } from '../../../extensions/comfi-mcp/src/rollover.ts'
 export { decodeWithdrawal, type Withdrawal }
 import { Buffer } from 'buffer'
 import { Connection, PublicKey, SystemProgram, Transaction, TransactionInstruction, type AccountMeta } from '@solana/web3.js'
@@ -156,27 +156,7 @@ export function decodeProposal(address: string, bytes: Uint8Array, automationPro
   return { address, pool, id, proposer, origin, action, yesVotes, noVotes, votingCycle, deadlineCycle, executableCycle, deadline, executableAfter, state, executionMode, voteThreshold, targetIsVoter, actionBinding, terms }
 }
 export function decodeVotingMember(address: string, bytes: Uint8Array, committedCycle: bigint): VotingMember {
-  new PublicKey(address)
-  const r = new Reader(selectMemberImage(bytes, committedCycle), 'Member')
-  const pool = r.key(), wallet = r.key(), role = r.enum(['Member', 'Spender', 'Admin']), isFunded = r.bool(), depositedTotal = r.u64()
-  r.take(32 + 32 + 4 + 1)
-  const surplusAmount = r.u64()
-  const totalWithdrawn = r.u64()
-  const closureClaimed = r.bool()
-  const lastBenefitIndex = r.u128()
-  const cumulativeBenefitReceived = r.u64()
-  const totalContributions = r.u64(), surplusCycle = r.u64()
-  const fundedCycle = r.u64(), isPaused = r.bool(), nextMember = r.optionKey(), status = r.enum(['Active', 'Leaving', 'Exited', 'Evicted'])
-  const claimableSurplusEscrow = r.u64()
-  const vouchedBy = r.optionKey()
-  const lineageDepth = r.u32()
-  const vouchedCount = r.u32()
-  const joinedCycle = r.u64()
-  const fundedCycleStreak = r.u64(), isMaturedVoter = r.bool()
-  return {
-    address, pool, wallet, role, isFunded, depositedTotal, totalContributions, surplusCycle, fundedCycle, isPaused, nextMember, status, fundedCycleStreak, isMaturedVoter,
-    surplusAmount, totalWithdrawn, lastBenefitIndex, cumulativeBenefitReceived, closureClaimed, claimableSurplusEscrow, vouchedBy, lineageDepth, vouchedCount, joinedCycle,
-  }
+  return readPublishedMember(address, bytes, committedCycle)
 }
 export function decodeSpenderCycle(address: string, bytes: Uint8Array): SpenderCycle {
   new PublicKey(address)

@@ -1,4 +1,4 @@
-import { closureVotes, closureStatus, fetchOperatorState, effectiveWithdrawalStatus, type OperatorState, AccountReader, readProposalTerms, selectMemberImage, DISCRIMINATORS, decodeWithdrawal, readProgress, fetchOutcomes, failureReasons, type RolloverProgress, type Withdrawal, type WithdrawalOutcome } from './rollover.js'
+import { readRefundPhase, closureVotes, closureStatus, fetchOperatorState, effectiveWithdrawalStatus, type OperatorState, AccountReader, readProposalTerms, readPublishedMember, closureWallet, DISCRIMINATORS, decodeWithdrawal, readProgress, fetchOutcomes, failureReasons, type RolloverProgress, type Withdrawal, type WithdrawalOutcome } from './rollover.js'
 import { Connection, PublicKey } from '@solana/web3.js'
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
@@ -30,6 +30,7 @@ export interface ComfiClientConfig {
 export interface DecodedPoolMetrics {
   isClosing: boolean
   totalNonConferredCapital: string
+  cumulativeBenefitPerMember: string
   totalSettledCapital: string
   fundedMemberCount: number
   totalConferredCapital: string
@@ -54,6 +55,7 @@ export interface DecodedPoolMetrics {
   electorate: { version: string; funded: number; contributors: number }
   ballot: { sequence: string; rosterVersion: string; winningDeadline: string; noticeSeconds: string }
   closureTiming: { duration: string; notice: string }
+  refundPhase?: ReturnType<typeof readRefundPhase>
   closureTally?: {
     fundedYes: number; fundedNo: number; contributorYes: number; contributorNo: number
     available: string; yes: string; no: string; start: string; deadline: string; duration: string
@@ -110,6 +112,7 @@ export interface DecodedProposal {
 }
 
 export interface DecodedMember {
+  closure?: JsonFields<ReturnType<typeof closureWallet>>
   address: string
   pool: string
   wallet: string
@@ -332,7 +335,7 @@ function decodePoolMetrics(bytes: Uint8Array): DecodedPoolMetrics | null {
   mode() // closeExecutionMode
   const totalSettledCapital = u64()
   const fundedMemberCount = u32()
-  u128() // cumulativeBenefitPerMember
+  const cumulativeBenefitPerMember = u128()
   const totalConferredCapital = u64()
   bool() // hasSnapshottedClosure
   u64() // closingVaultBasis
@@ -365,6 +368,7 @@ function decodePoolMetrics(bytes: Uint8Array): DecodedPoolMetrics | null {
   return {
     isClosing,
     totalNonConferredCapital: totalNonConferredCapital.toString(),
+    cumulativeBenefitPerMember: cumulativeBenefitPerMember.toString(),
     totalSettledCapital: totalSettledCapital.toString(),
     fundedMemberCount,
     totalConferredCapital: totalConferredCapital.toString(),
@@ -392,7 +396,7 @@ function decodePoolMetrics(bytes: Uint8Array): DecodedPoolMetrics | null {
       winningDeadline: i64().toString(), noticeSeconds: i64().toString(),
     },
     closureTiming: { duration: i64().toString(), notice: i64().toString() },
-    ...(bytes.length === 905 && { closureTally: (() => {
+    ...(bytes.length === 905 && { refundPhase: readRefundPhase(bytes), closureTally: (() => {
       const fundedYes = u32(), fundedNo = u32(), contributorYes = u32(), contributorNo = u32()
       take(16)
       return { fundedYes, fundedNo, contributorYes, contributorNo, available: u64().toString(), yes: u64().toString(),
@@ -553,30 +557,13 @@ export function decodeProposal(address: string, bytes: Uint8Array): DecodedPropo
 
 export function decodeMember(address: string, bytes: Uint8Array, cycle: bigint): DecodedMember {
   assertValidPublicKey(address, 'memberAddress')
-  const r = new AccountReader(selectMemberImage(bytes, cycle), 'Member')
-  const pool = r.key()
-  const wallet = r.key()
-  const role = r.enum(['Member', 'Spender', 'Admin'] as const)
-  const isFunded = r.bool()
-  const depositedTotal = r.u64()
-  r.take(32 + 32 + 4 + 1)
-  const surplusAmount = r.u64()
-  const totalWithdrawn = r.u64()
-  const closureClaimed = r.bool()
-  r.take(16 + 8)
-  const totalContributions = r.u64()
-  r.u64()
-  const fundedCycle = r.u64()
-  const isPaused = r.bool()
-  r.optionKey() // nextMember
-  const status = r.enum(['Active', 'Leaving', 'Exited', 'Evicted'] as const)
-  const claimableSurplusEscrow = r.u64()
-  const vouchedBy = r.optionKey()
-  const lineageDepth = r.u32()
-  const vouchedCount = r.u32()
-  const joinedCycle = r.u64()
-  const fundedCycleStreak = r.u64()
-  const isMaturedVoter = r.bool()
+  return describeMember(readPublishedMember(address, bytes, cycle))
+}
+
+function describeMember(record: ReturnType<typeof readPublishedMember>): DecodedMember {
+  const { address, pool, wallet, role, isFunded, depositedTotal, totalContributions, fundedCycle, isPaused, status,
+    fundedCycleStreak, isMaturedVoter, surplusAmount, totalWithdrawn, closureClaimed, claimableSurplusEscrow,
+    vouchedBy, lineageDepth, vouchedCount, joinedCycle } = record
 
   return {
     address,
@@ -730,7 +717,16 @@ export function createSolanaComfiClient(rawConfig: ComfiClientConfig): ComfiRpcC
       const proposals = proposalAccounts
         .map(a => decodeProposal(a.pubkey.toBase58(), a.account.data))
         .sort((a, b) => Number(BigInt(b.id) - BigInt(a.id)))
-      const members = memberAccounts.map(a => decodeMember(a.pubkey.toBase58(), a.account.data, BigInt(pool.currentCycle)))
+      const members = memberAccounts.map(a => {
+        const key = a.pubkey.toBase58(), cycle = BigInt(pool.currentCycle)
+        const record = readPublishedMember(key, a.account.data, cycle)
+        const member = describeMember(record)
+        if (!pool.metrics?.closureTally || !state.control) return member
+        const closure = closureWallet(record, {
+          ...pool.metrics, currentCycle: cycle, memberObligationAmount: poolInfo.data.readBigUInt64LE(128),
+        }, state.ballot, BigInt(blockTime), operator.closure.won)
+        return { ...member, closure: jsonFields(closure) }
+      })
 
       const progress = readProgress(programKey, pool.address, progressAccounts)
       const withdrawals = requestAccounts.map(a => decodeWithdrawal(a.pubkey.toBase58(), a.account.data))

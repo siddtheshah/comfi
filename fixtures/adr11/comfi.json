@@ -3742,6 +3742,176 @@
       ]
     },
     {
+      "name": "revise_closure",
+      "discriminator": [
+        97,
+        32,
+        176,
+        22,
+        97,
+        177,
+        27,
+        181
+      ],
+      "accounts": [
+        {
+          "name": "signer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "pool",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool.id",
+                "account": "Pool"
+              }
+            ]
+          },
+          "relations": [
+            "control",
+            "voter",
+            "ballot"
+          ]
+        },
+        {
+          "name": "control",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  116,
+                  114,
+                  111,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool"
+              }
+            ]
+          }
+        },
+        {
+          "name": "voter",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  109,
+                  101,
+                  109,
+                  98,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool"
+              },
+              {
+                "kind": "account",
+                "path": "signer"
+              }
+            ]
+          }
+        },
+        {
+          "name": "ballot",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  98,
+                  97,
+                  108,
+                  108,
+                  111,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool"
+              },
+              {
+                "kind": "account",
+                "path": "control.ballot_sequence",
+                "account": "Control"
+              }
+            ]
+          }
+        },
+        {
+          "name": "receipt",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  111,
+                  116,
+                  101
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool"
+              },
+              {
+                "kind": "account",
+                "path": "control.ballot_sequence",
+                "account": "Control"
+              },
+              {
+                "kind": "account",
+                "path": "signer"
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "approve",
+          "type": "bool"
+        },
+        {
+          "name": "revision",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "roll_cycle",
       "docs": [
         "Budget passes use the inventory page, proposal, and writable budget.",
@@ -4729,6 +4899,154 @@
       "args": []
     },
     {
+      "name": "tally_proposal_cycle",
+      "docs": [
+        "Supply the indexed proposal followed by up to eight member/receipt pairs."
+      ],
+      "discriminator": [
+        148,
+        60,
+        82,
+        222,
+        227,
+        244,
+        232,
+        239
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "writable": true,
+          "relations": [
+            "progress",
+            "control",
+            "inventory"
+          ]
+        },
+        {
+          "name": "vault",
+          "relations": [
+            "pool"
+          ]
+        },
+        {
+          "name": "progress",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  111,
+                  108,
+                  108,
+                  111,
+                  118,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool"
+              }
+            ]
+          }
+        },
+        {
+          "name": "control",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  116,
+                  114,
+                  111,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool"
+              }
+            ]
+          }
+        },
+        {
+          "name": "inventory",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  111,
+                  108,
+                  108,
+                  111,
+                  118,
+                  101,
+                  114,
+                  45,
+                  105,
+                  110,
+                  118,
+                  101,
+                  110,
+                  116,
+                  111,
+                  114,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool"
+              },
+              {
+                "kind": "arg",
+                "path": "page"
+              }
+            ]
+          }
+        },
+        {
+          "name": "cranker",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "page",
+          "type": "u64"
+        },
+        {
+          "name": "cursor",
+          "type": "u64"
+        },
+        {
+          "name": "expected",
+          "type": {
+            "defined": {
+              "name": "Checkpoint"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "test_advance_cycles",
       "discriminator": [
         234,
@@ -5257,6 +5575,7 @@
         },
         {
           "name": "voter",
+          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -6147,7 +6466,7 @@
     {
       "code": 6084,
       "name": "InvalidClosureBallot",
-      "msg": "Use the latest independent closure ballot and its pinned roster."
+      "msg": "Use the current independent closure ballot."
     },
     {
       "code": 6085,
@@ -6157,7 +6476,7 @@
     {
       "code": 6086,
       "name": "DuplicateClosureVote",
-      "msg": "This wallet already voted on this closure ballot."
+      "msg": "Duplicate choice or stale closure revision."
     },
     {
       "code": 6087,
@@ -6188,6 +6507,21 @@
       "code": 6092,
       "name": "ClosureJournalIncomplete",
       "msg": "Reconcile the sealed liability journal before distributing closure claims."
+    },
+    {
+      "code": 6093,
+      "name": "RepeatClosureNominator",
+      "msg": "A different wallet must nominate closure before this wallet can nominate again."
+    },
+    {
+      "code": 6094,
+      "name": "NoUnrealizedBenefit",
+      "msg": "Closure nomination requires positive unrealized benefit."
+    },
+    {
+      "code": 6095,
+      "name": "DuplicateProposalVote",
+      "msg": "This choice is already standing on the proposal."
     }
   ],
   "types": [
@@ -6564,8 +6898,8 @@
     {
       "name": "BallotGuard",
       "docs": [
-        "Monotonic yes counts make the first threshold crossing conclusive at W.",
-        "Mirror it in the pool to guard even writes without a ballot account."
+        "Mirror the deadline only when the projected final tally permits closure.",
+        "A revision or roster publication may restore it before expiry."
       ],
       "type": {
         "kind": "struct",
@@ -6765,6 +7099,30 @@
       }
     },
     {
+      "name": "Choices",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "funded_yes",
+            "type": "u32"
+          },
+          {
+            "name": "funded_no",
+            "type": "u32"
+          },
+          {
+            "name": "contributor_yes",
+            "type": "u32"
+          },
+          {
+            "name": "contributor_no",
+            "type": "u32"
+          }
+        ]
+      }
+    },
+    {
       "name": "ClosureBallot",
       "type": {
         "kind": "struct",
@@ -6828,6 +7186,14 @@
           {
             "name": "opened_at",
             "type": "i64"
+          },
+          {
+            "name": "nominator",
+            "type": "pubkey"
+          },
+          {
+            "name": "voting_cycles",
+            "type": "u64"
           }
         ]
       }
@@ -6848,6 +7214,73 @@
           {
             "name": "contributors",
             "type": "u32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ClosureSettings",
+      "docs": [
+        "Creation input. Pool keeps the cycle count and a seconds projection for readers."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "cycles",
+            "type": "u64"
+          },
+          {
+            "name": "notice",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ClosureTally",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "live",
+            "type": {
+              "defined": {
+                "name": "Choices"
+              }
+            }
+          },
+          {
+            "name": "staged",
+            "type": {
+              "defined": {
+                "name": "Choices"
+              }
+            }
+          },
+          {
+            "name": "available",
+            "type": "u64"
+          },
+          {
+            "name": "yes",
+            "type": "u64"
+          },
+          {
+            "name": "no",
+            "type": "u64"
+          },
+          {
+            "name": "start",
+            "type": "i64"
+          },
+          {
+            "name": "deadline",
+            "type": "i64"
+          },
+          {
+            "name": "duration",
+            "type": "i64"
           }
         ]
       }
@@ -6896,6 +7329,10 @@
           {
             "name": "approve",
             "type": "bool"
+          },
+          {
+            "name": "revision",
+            "type": "u64"
           }
         ]
       }
@@ -7196,7 +7633,7 @@
             "type": {
               "option": {
                 "defined": {
-                  "name": "ClosureTiming"
+                  "name": "ClosureSettings"
                 }
               }
             }
@@ -7224,6 +7661,32 @@
                 }
               }
             }
+          }
+        ]
+      }
+    },
+    {
+      "name": "CycleTally",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "available",
+            "type": "u64"
+          },
+          {
+            "name": "completed",
+            "type": "u16"
+          },
+          {
+            "name": "next_member",
+            "type": {
+              "option": "pubkey"
+            }
+          },
+          {
+            "name": "turnout_bps",
+            "type": "u16"
           }
         ]
       }
@@ -8285,6 +8748,14 @@
                 "name": "ClosureTiming"
               }
             }
+          },
+          {
+            "name": "closure_tally",
+            "type": {
+              "defined": {
+                "name": "ClosureTally"
+              }
+            }
           }
         ]
       }
@@ -8711,6 +9182,14 @@
             "type": {
               "defined": {
                 "name": "ExecutionRecord"
+              }
+            }
+          },
+          {
+            "name": "tally",
+            "type": {
+              "defined": {
+                "name": "CycleTally"
               }
             }
           }
@@ -9141,6 +9620,10 @@
           },
           {
             "name": "outstanding_requests",
+            "type": "u64"
+          },
+          {
+            "name": "tally_batches",
             "type": "u64"
           }
         ]

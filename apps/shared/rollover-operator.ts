@@ -1,5 +1,5 @@
 import { effectiveThreshold } from './rollover-governance.ts'
-import { closureVotes, fetchOperatorState } from '../../extensions/comfi-mcp/src/rollover.ts'
+import { readRefundPhase, closureWallet, readPublishedMember, closureVotes, fetchOperatorState } from '../../extensions/comfi-mcp/src/rollover.ts'
 import { readState, type RolloverProgram } from './rollover-state.ts'
 import BN from 'bn.js'
 import { PublicKey, type Keypair, type Connection, type AccountMeta } from '@solana/web3.js'
@@ -75,7 +75,7 @@ export function rolloverOperator(program: Client, pool: PublicKey, signer: Keypa
     const p: any = bank.current, c: any = bank.control
     const now = bank.now.toNumber()
     if (c.schema !== 1 || !c.pool.equals(pool)) throw new Error('Invalid pool control')
-    return { p, c, now, work: bank.progress, schedule: closureSchedule(p, c, now) }
+    return { p, c, now, poolBytes: bank.poolBytes, work: bank.progress, schedule: closureSchedule(p, c, now) }
   }
 
   async function ballotAction(action: 'open' | 'approve' | 'reject' | 'finalize') {
@@ -90,7 +90,8 @@ export function rolloverOperator(program: Client, pool: PublicKey, signer: Keypa
     if (action === 'open') {
       const previous = prev.isZero() ? null : ballotAt(prev)
       return confirmed(() => submit(program.methods.openClosureBallot(sequence).accounts({ ...keys, voter, previous })),
-        async () => (await state()).ballot.sequence.eq(sequence))
+        async () => (await state()).ballot.sequence.eq(sequence) &&
+          (await read('closureBallot', ballot)).nominator.equals(signerKey))
     }
     if (action === 'finalize') {
       return confirmed(() => submit(program.methods.finalizeClosureBallot().accounts(keys)),
@@ -189,24 +190,36 @@ export function rolloverOperator(program: Client, pool: PublicKey, signer: Keypa
 
   const journal = () => fetchOperatorState(program.provider.connection, id, pool.toBase58())
   async function status() {
-    const { p, c, now, work, schedule } = await snapshot()
-    const [records, proposals] = await Promise.all([journal(), scoped('proposal', 8)])
+    const { p, c, now, poolBytes, work, schedule } = await snapshot()
+    const key = address('member', signer.publicKey.toBuffer())
+    const [records, proposals, info] = await Promise.all([
+      journal(), scoped('proposal', 8), program.provider.connection.getAccountInfo(key, 'confirmed'),
+    ])
+    if (info && !info.owner.equals(id)) throw new Error('Invalid member account owner')
+    const member = info ? readPublishedMember(key.toBase58(), info.data, BigInt(p.currentCycle.toString())) : undefined
+    if (member && (member.pool !== pool.toBase58() || member.wallet !== signer.publicKey.toBase58())) {
+      throw new Error('Member does not match pool and wallet')
+    }
+    const wallet = closureWallet(member, p, records.ballot, BigInt(now), schedule.won)
     const staged = work?.stagedPool.length
       ? program.coder.accounts.decode<any>('pool', Buffer.from(work.stagedPool)) : null
     const settings = (s: any) => ({
       members: s.memberCount, funded: s.fundedMemberCount, threshold: s.voteThreshold,
       obligation: s.memberObligationAmount.toString(), duration: s.cycleDurationSeconds.toString(),
     })
-    const after = await guard()
-    if (!records.control || !after.batch.eq(c.batch) || !after.transition.eq(c.transition) ||
+    const [after, refreshed] = await Promise.all([guard(), program.provider.connection.getAccountInfo(pool, 'confirmed')])
+    if (!refreshed?.owner.equals(id) || !refreshed.data.equals(poolBytes) ||
+        !records.control || !after.batch.eq(c.batch) || !after.transition.eq(c.transition) ||
         !after.ballotSequence.eq(c.ballotSequence) || !after.owner[Object.keys(c.owner)[0]]) {
       throw new Error('Operator checkpoint changed. Refresh status.')
     }
     const detail = {
       pool: pool.toBase58(), now, cycle: p.currentCycle.toString(), committed: settings(p),
       staged: staged && { ...settings(staged), cycle: p.currentCycle.addn(1).toString() },
+      refundPhase: readRefundPhase(poolBytes),
+      wallet: { address: signer.publicKey.toBase58(), ...wallet },
       ...schedule, control: records.control, ballot: records.ballot && { ...records.ballot,
-        ...(p.closureTally && closureVotes(p.closureTally, p.electorate, BigInt(now))) }, budget: records.budget,
+        ...(p.closureTally && closureVotes({ ...p.closureTally, ...p.closureTally.live }, p.electorate, BigInt(now))) }, budget: records.budget,
       outstanding: records.liabilities.filter(l => !l.paid), rebates: records.rebates.filter(r => !r.paid),
       proposals: proposals.map(({ publicKey, account: q }) => ({
         address: publicKey.toBase58(), id: q.id.toString(),
