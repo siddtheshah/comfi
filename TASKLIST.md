@@ -64,3 +64,7 @@ The CLI replaces the planned Copilot browser extension. Move policy, authorizati
 - [x] [Completed: Codex-Backlog] Refresh TASKLIST for fresh deployments, outstanding findings, closure nominations, wallet, onboarding, rollover reports and the agent CLI.
 
 - [x] [Completed: Codex-Closure] Clarify that anyone with unrealized benefit can nominate closure.
+
+## 7. Proposal voting
+
+- [ ] [Claimed: Codex-Voting | Deadline: 2027-01-02T04:00:00Z] **V1 — Document per-cycle funded voting, standing choices, turnout and approval in an ADR, including current behavior and rationale.**
