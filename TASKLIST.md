@@ -6,6 +6,8 @@ Claim one unchecked item using the [task protocol](skills/comfi-task-management/
 
 ## 1. Auto-closure when quorum fails
 
+- [ ] [Claimed: Codex-Closure | Deadline: 2027-01-02T03:09:00Z] Clarify that anyone with unrealized benefit can nominate closure.
+
 A single member must be able to start fair closure even if everyone else is inactive. Silence allows closure. A small minority can stop it. The current [ADR 0011 ballot](programs/comfi/adrs/0011-rollover-liveness.md#independent-closure-vote-shared-settlement-lock) requires affirmative votes, so the rule below needs a new decision.
 
 - [ ] **C1 — Specify nomination and objection rules.** Cover locked, underfunded, stalled and unreachable-quorum pools. Define when this path applies, who counts as a member, the small fraction needed to block, rounding for tiny pools and a bounded objection window. Freeze the denominator at nomination. Specify how existing automatic triggers handle zero members or no possible next nominator without allowing consecutive nominations by the same member.
