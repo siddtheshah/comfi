@@ -516,6 +516,7 @@ fn fresh_vote(
     };
     let (voting_cycle, deadline_cycle, deadline) = pool.voting_window(first, cycles, start)?;
     let mut terms = previous.terms;
+    terms.tally = crate::CycleTally::new();
     terms.runtime = ExecutionRecord {
         predecessor: Some(previous.id),
         ..Default::default()

@@ -121,7 +121,7 @@ async function attempt(s: State, p: Proposal, result: Result) {
 function position(s: State) {
   const p = s.progress
   return [s.current.currentCycle, s.control.transition, Object.keys(s.control.phase)[0],
-    p?.nextUnindexed ?? 0, p?.scanCursor, p?.workCursor, p?.planNext, p?.plannedOperations, p?.pendingOperations, p?.nextFailure].join('/')
+    p?.nextUnindexed ?? 0, p?.scanCursor, p?.tallyBatches, p?.workCursor, p?.planNext, p?.plannedOperations, p?.pendingOperations, p?.nextFailure].join('/')
 }
 
 export async function runRollover(

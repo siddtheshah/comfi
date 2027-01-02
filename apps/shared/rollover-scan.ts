@@ -1,6 +1,7 @@
 import { effectiveThreshold } from './rollover-governance.ts'
 import BN from 'bn.js'
-import { type PublicKey, type AccountMeta } from '@solana/web3.js'
+import { selectMemberImage } from '../../extensions/comfi-mcp/src/rollover.ts'
+import { PublicKey, type AccountMeta } from '@solana/web3.js'
 import { DISCRIMINATORS } from '../../extensions/comfi-mcp/src/rollover.ts'
 import { automation, inventoryItem, meta, type Proposal, type Request, type State } from './rollover-state.ts'
 
@@ -19,6 +20,14 @@ async function immediatelyExecutable(s: State, p: Proposal, historical?: PublicK
     ? (await program.account.automationInstallation.fetch(governed.installation, 'confirmed')).governance.timelockSeconds
     : work?.timelockSeconds ?? current.timelockSeconds
   if (!delay.isZero()) return false
+  const tally = p.terms.tally
+  if (tally) {
+    const cast = new BN(p.yesVotes).add(new BN(p.noVotes))
+    if (!tally.available.gte(cast) || tally.turnoutBps < 1 || tally.turnoutBps > 10000) throw new Error('Invalid proposal tally')
+    return cycle.gte(p.deadlineCycle) && p.yesVotes > p.noVotes
+      && cast.muln(10000).gte(tally.available.muln(tally.turnoutBps))
+      && new BN(p.yesVotes).muln(10000).gte(cast.muln(effectiveThreshold(p)))
+  }
   const voters = historical
     ? (await program.account.cycleElectorate.fetchNullable(historical, 'confirmed'))?.electorate?.governanceVoters
     : work?.governanceVoters ?? (current.votingMaturationCycles.isZero() && !current.votingMemberCount
@@ -60,6 +69,27 @@ export async function scanBatch(s: State, cranker: PublicKey) {
   accounts.push(meta(key, true))
   const a = p.action
   const open = p.state.open || p.state.queued
+  const tally = p.terms.tally
+  if (open && tally && !a.closePool && current.currentCycle.gte(p.votingCycle)) {
+    const nextCycle = p.votingCycle.addn(tally.completed)
+    if (nextCycle.lt(BN.min(current.currentCycle, p.deadlineCycle))) throw new Error('Missing proposal voting cycle')
+    if (nextCycle.eq(current.currentCycle) && nextCycle.lte(p.deadlineCycle)) {
+      let next = tally.nextMember ?? current.headMember
+      for (let n = 0; n < 8 && next; n++) {
+        const member: PublicKey = next
+        const info = await program.provider.connection.getAccountInfo(member, 'confirmed')
+        if (!info?.owner.equals(program.programId)) throw new Error('Invalid voting member owner')
+        const image = selectMemberImage(info.data, BigInt(current.currentCycle.toString()))
+        const record = program.coder.accounts.decode<{ pool: PublicKey, nextMember: PublicKey | null }>('member', Buffer.from(image))
+        if (!record.pool.equals(s.pool)) throw new Error('Invalid voting member pool')
+        const [receipt] = PublicKey.findProgramAddressSync([Buffer.from('vote'), key.toBuffer(), member.toBuffer()], program.programId)
+        accounts.push(meta(member), meta(receipt))
+        next = record.nextMember
+      }
+      return program.methods.tallyProposalCycle(page, cursor, expected)
+        .accounts({ ...s.keys, cranker, inventory, vault: current.vault }).remainingAccounts(accounts)
+    }
+  }
   const governed = a.configureAutomation ?? a.invokeAutomation ?? a.uninstallAutomation
   if (open && governed) accounts.push(meta(governed.installation, true))
   const cycle = current.currentCycle

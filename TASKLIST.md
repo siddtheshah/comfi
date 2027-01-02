@@ -73,4 +73,4 @@ The CLI replaces the planned Copilot browser extension. Move policy, authorizati
 
 - [x] [Completed: Codex-Voting] **V3 — Amend ADR 0013 to apply ADR 0014 per-cycle voting to closure and align the documentation.**
 
-- [ ] [Claimed: Codex-VTC | Deadline: 2027-01-02T05:16:00Z] **V4 — Implement on-chain standing choices and per-cycle VTC for ordinary proposals and closure under ADR 0014 and ADR 0013.**
+- [x] [Completed: Codex-VTC] **V4 — Implement on-chain standing choices and per-cycle VTC for ordinary proposals and closure under ADR 0014 and ADR 0013.**

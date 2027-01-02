@@ -45,7 +45,12 @@ pub struct CreatePoolArgs {
 
 pub fn validate_create_pool(paused_new_pools: bool, args: &CreatePoolArgs) -> Result<()> {
     require!(!paused_new_pools, ComfiError::NewPoolsPaused);
-    require!(args.member_cap > 0, ComfiError::InvalidMemberCap);
+    // Keep the existing u32 YES/NO fields safe even at maximum duration.
+    require!(
+        args.member_cap > 0
+            && u64::from(args.member_cap) * crate::pool::MAX_DEADLINE_CYCLES <= u64::from(u32::MAX),
+        ComfiError::InvalidMemberCap
+    );
     require!(
         args.initial_deposit >= args.minimum_deposit,
         ComfiError::DepositBelowMinimum
@@ -467,6 +472,8 @@ mod tests {
     #[test]
     fn test_validate_create_pool_zero_member_cap() {
         let mut args = valid_args();
+        args.member_cap = u32::MAX;
+        assert_eq!(validate_create_pool(false, &args).unwrap_err(), ComfiError::InvalidMemberCap.into());
         args.member_cap = 0;
         let err = validate_create_pool(false, &args).unwrap_err();
         assert_eq!(err, ComfiError::InvalidMemberCap.into());

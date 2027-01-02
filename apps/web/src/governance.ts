@@ -174,11 +174,6 @@ export function decodeVotingMember(address: string, bytes: Uint8Array, committed
   const joinedCycle = r.u64()
   const fundedCycleStreak = r.u64(), isMaturedVoter = r.bool()
   return {
-    closureHistory: [642, 652].map(offset => {
-      const history = new Reader(bytes, 'Member')
-      history.offset = offset
-      return { version: history.u64(), funded: history.bool(), contributor: history.bool() }
-    }),
     address, pool, wallet, role, isFunded, depositedTotal, totalContributions, surplusCycle, fundedCycle, isPaused, nextMember, status, fundedCycleStreak, isMaturedVoter,
     surplusAmount, totalWithdrawn, lastBenefitIndex, cumulativeBenefitReceived, closureClaimed, claimableSurplusEscrow, vouchedBy, lineageDepth, vouchedCount, joinedCycle,
   }
@@ -358,6 +353,7 @@ function requiredVotesForElectorate(p: Proposal, electorate: VotingElectorate): 
   if (!Number.isInteger(p.voteThreshold) || p.voteThreshold < 100 || p.voteThreshold > 10_000) throw new Error('Invalid proposal vote threshold')
   const critical = ['SetSpenderLimit', 'ConfigurationModification', 'EvictMember', 'InstallAutomation'].includes(p.action.kind)
   const bps = Math.max(p.voteThreshold, critical ? 6667 : 5001)
+  if (p.terms.tally) return Math.ceil((p.yesVotes + p.noVotes) * bps / 10000)
   const count = p.action.kind === 'ClosePool' ? electorate.closureVoters
     : electorate.governanceVoters - (p.action.kind === 'EvictMember' && p.targetIsVoter ? 1 : 0)
   const duration = p.deadlineCycle < p.votingCycle ? 1n : p.deadlineCycle - p.votingCycle + 1n
@@ -385,13 +381,18 @@ export function proposalEligibility(pool: OnChainPool, p: Proposal, now: bigint,
   const m = metrics(pool)
   const deadlineReached = pool.currentCycle > p.deadlineCycle
   const electorate = deadlineReached ? deadlineElectorate : liveElectorate(pool)
-  const required = electorate && requiredVotesForElectorate(p, electorate)
+  const tally = p.terms.tally
+  const required = tally ? requiredVotes(pool, p) : electorate && requiredVotesForElectorate(p, electorate)
+  const complete = tally && !tally.nextMember && BigInt(tally.completed) === p.deadlineCycle - p.votingCycle + 1n
+  const cast = p.yesVotes + p.noVotes
+  if (tally && cast > tally.available) throw new Error('Invalid proposal tally')
   const hasElectorate = electorate !== undefined && (p.action.kind === 'ClosePool' || electorate.governanceVoters > 0)
-  const passed = hasElectorate && required !== undefined && p.yesVotes >= required && p.yesVotes > p.noVotes
+  const turnout = tally ? complete && tally.available > 0 && cast * 10000 >= tally.available * tally.turnoutBps : hasElectorate
+  const passed = !!turnout && required !== undefined && p.yesVotes >= required && p.yesVotes > p.noVotes
   const allowed = cycleCurrent && (!m.isLocked || p.action.kind === 'ClosePool')
   const pending = p.state === 'Queued' || p.state === 'Open'
   const legacy = p.action.kind === 'ClosePool'
-  const canFinalize = !legacy && !m.isClosing && allowed && !m.rolloverCursor && pending && (deadlineReached || (p.executionMode === 'threshold_met' && passed))
+  const canFinalize = !legacy && !m.isClosing && allowed && !m.rolloverCursor && pending && (tally ? !!complete && deadlineReached : deadlineReached || (p.executionMode === 'threshold_met' && passed))
   const canExecute = !m.isClosing && (legacy
     ? p.state === 'Executable' || (pending && (now >= p.deadline || (pool.currentCycle >= p.votingCycle && p.executionMode === 'threshold_met' && passed)))
     : !isBudgetProposal(p) && allowed && p.state === 'Executable' && pool.currentCycle >= p.executableCycle && now >= p.executableAfter)
@@ -624,7 +625,7 @@ export function buildGovernanceTransaction(programId: string, wallet: string, sn
       const power = votingPower(pool, own, p.action)
       if (!power.eligible) throw new Error(power.reason)
       if (!eligibility.canVote) throw new Error('Proposal is outside its voting window or the cycle requires rollover')
-      if (snapshot.receipts.some(r => r.proposal === p.address && r.voter === member)) throw new Error('You have already voted on this proposal')
+      if (snapshot.receipts.some(r => r.proposal === p.address && r.voter === member && (r.approve === undefined || r.approve === operation.approve))) throw new Error('You have already voted on this proposal')
       name = 'vote'; data = Buffer.from([+operation.approve])
       keys = [account(wallet,true,true),account(pool.address),account(p.address,true),account(member,true),account(pda('vote',keyBytes(p.address),keyBytes(member)),true),account(sys)]
     } else if (operation.kind === 'finalize') {

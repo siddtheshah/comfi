@@ -1,4 +1,4 @@
-import { closureStatus, fetchOperatorState, effectiveWithdrawalStatus, type OperatorState, AccountReader, readProposalTerms, selectMemberImage, DISCRIMINATORS, decodeWithdrawal, readProgress, fetchOutcomes, failureReasons, type RolloverProgress, type Withdrawal, type WithdrawalOutcome } from './rollover.js'
+import { closureVotes, closureStatus, fetchOperatorState, effectiveWithdrawalStatus, type OperatorState, AccountReader, readProposalTerms, selectMemberImage, DISCRIMINATORS, decodeWithdrawal, readProgress, fetchOutcomes, failureReasons, type RolloverProgress, type Withdrawal, type WithdrawalOutcome } from './rollover.js'
 import { Connection, PublicKey } from '@solana/web3.js'
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
@@ -54,6 +54,10 @@ export interface DecodedPoolMetrics {
   electorate: { version: string; funded: number; contributors: number }
   ballot: { sequence: string; rosterVersion: string; winningDeadline: string; noticeSeconds: string }
   closureTiming: { duration: string; notice: string }
+  closureTally?: {
+    fundedYes: number; fundedNo: number; contributorYes: number; contributorNo: number
+    available: string; yes: string; no: string; start: string; deadline: string; duration: string
+  }
 }
 
 export interface DecodedPoolSummary {
@@ -388,6 +392,12 @@ function decodePoolMetrics(bytes: Uint8Array): DecodedPoolMetrics | null {
       winningDeadline: i64().toString(), noticeSeconds: i64().toString(),
     },
     closureTiming: { duration: i64().toString(), notice: i64().toString() },
+    ...(bytes.length === 905 && { closureTally: (() => {
+      const fundedYes = u32(), fundedNo = u32(), contributorYes = u32(), contributorNo = u32()
+      take(16)
+      return { fundedYes, fundedNo, contributorYes, contributorNo, available: u64().toString(), yes: u64().toString(),
+        no: u64().toString(), start: i64().toString(), deadline: i64().toString(), duration: i64().toString() }
+    })() }),
   }
 }
 
@@ -397,8 +407,8 @@ export function decodePoolSummary(
   vaultBalanceAtomic: bigint,
   nowSeconds = Math.floor(Date.now() / 1000)
 ): DecodedPoolSummary {
-  if (dataBytes.length !== 825) {
-    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 825).`)
+  if (![825, 905].includes(dataBytes.length)) {
+    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 825 or 905).`)
   }
   assertValidPublicKey(address, 'poolAddress')
   if (toBase58(dataBytes.subarray(0, 8)) !== POOL_DISCRIMINATOR_BS58) {
@@ -609,7 +619,9 @@ export function describeOperator(state: OperatorState, pool: DecodedPoolSummary,
     BigInt(pool.cycleStartedAt) + (duration > 31622400n ? 31622400n : duration), now)
   return {
     chainTime: now.toString(), closure: jsonFields(closure),
-    control: control && jsonFields(control), ballot: ballot && jsonFields(ballot),
+    control: control && jsonFields(control),
+    ballot: ballot && jsonFields({ ...ballot, ...(pool.metrics?.closureTally &&
+      closureVotes(pool.metrics.closureTally, pool.metrics.electorate, now)) }),
     votes: state.votes.map(jsonFields), budget: budget && jsonFields(budget),
     budgets: state.budgets.map(jsonFields), liabilities: state.liabilities.map(jsonFields),
     stagedLiabilities: state.stagedLiabilities.map(jsonFields),

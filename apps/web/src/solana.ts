@@ -117,6 +117,7 @@ export type PoolMetrics = {
   editVersions: bigint[]
   electorate: { version: bigint; funded: number; contributors: number }
   ballot: { sequence: bigint; rosterVersion: bigint; winningDeadline: bigint; noticeSeconds: bigint }
+  closureTally?: { fundedYes: number; fundedNo: number; contributorYes: number; contributorNo: number; available: bigint; yes: bigint; no: bigint; start: bigint; deadline: bigint; duration: bigint }
   closureTiming: { duration: bigint; notice: bigint }
 }
 
@@ -167,17 +168,22 @@ function decodeMetrics(bytes: Uint8Array): PoolMetrics {
     pendingProposalExecutionDelayCycles: option(u64),
     rebateRate: u64(), rebateCap: u64(), pendingRebateRate: u64(), pendingRebateCap: u64(), scanningWithdrawals: bool(),
     withdrawalReserve: u64(), pendingApprovals: u64(),
-    firstUnresolved: view.getBigUint64(817, true),
-    editVersions: Array.from({ length: 11 }, (_, i) => view.getBigUint64(729 + i * 8, true)),
+    firstUnresolved: view.getBigUint64(bytes.length - 8, true),
+    editVersions: Array.from({ length: 11 }, (_, i) => view.getBigUint64(bytes.length - 96 + i * 8, true)),
     electorate: { version: u64(), funded: u32(), contributors: u32() },
     ballot: { sequence: u64(), rosterVersion: u64(), winningDeadline: i64(), noticeSeconds: i64() },
     closureTiming: { duration: i64(), notice: i64() },
+    ...(bytes.length === 905 && { closureTally: (() => {
+      const fundedYes = u32(), fundedNo = u32(), contributorYes = u32(), contributorNo = u32()
+      take(16) // provisional choices
+      return { fundedYes, fundedNo, contributorYes, contributorNo, available: u64(), yes: u64(), no: u64(), start: i64(), deadline: i64(), duration: i64() }
+    })() }),
   }
 }
 
 export function decodePoolAccountData(address: string, dataBytes: Uint8Array): Omit<OnChainPool, 'balanceUsdc' | 'vaultBalanceAtomic'> {
-  if (dataBytes.length !== 825) {
-    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 825 bytes)`)
+  if (![825, 905].includes(dataBytes.length)) {
+    throw new Error(`Invalid pool account data length: ${dataBytes.length} bytes (expected 825 or 905 bytes)`)
   }
 
   new PublicKey(address)

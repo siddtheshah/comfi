@@ -144,6 +144,8 @@ async function retime(f, { expired = false, notice = 0, active = false, owed = f
         p.autoCloseCyclesThreshold = new BN(1)
         p.cycleStartedAt = win.subn(3600).sub(p.cycleDurationSeconds)
       }
+      p.closureTally.start = win.subn(86400)
+      p.closureTally.deadline = win
       p.ballot.winningDeadline = win
       p.ballot.noticeSeconds = p.closureTiming.notice = new BN(notice)
     }],
@@ -523,7 +525,7 @@ async function verifyAutomaticNotice(f) {
     assert(state.ballot.winningDeadline.eq(vote.deadline))
   }
   if (stage === 3) {
-    await assert.rejects(rolloverOperator(program, pool, creator).ballotAction('reject'), /DuplicateClosureVote/)
+    await assert.rejects(rolloverOperator(program, pool, creator).ballotAction('reject'), /PoolIsClosing/)
     await assert.rejects(f.finalize(), /ClosureBallotLive/)
     // Advance the unfinalized ballot clock on a copy of this exact seal.
     const now = await rpc.getBlockTime(await rpc.getSlot())
@@ -531,6 +533,9 @@ async function verifyAutomaticNotice(f) {
     await saveGenesis(program, [...external, vault], [[ballot, 'closureBallot', b => {
       b.deadline = new BN(now - 300)
       b.openedAt = b.deadline.subn(86400)
+    }], [pool, 'pool', p => {
+      p.closureTally.deadline = new BN(now - 300)
+      p.closureTally.start = p.closureTally.deadline.subn(86400)
     }]], 6)
   } else {
     await f.finalize()

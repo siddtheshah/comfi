@@ -3,7 +3,7 @@ import { Buffer } from 'buffer'
 import { PublicKey, Transaction, TransactionInstruction, type Connection } from '@solana/web3.js'
 
 // Pool's fixed closure tally extension follows the maximum serialized Pool size.
-const TALLY_OFFSET = 672
+const tallyOffset = (size: number) => size === 905 ? 752 : 672
 const HISTORY_SIZE = 96
 const TALLY_SIZE = 57
 const TALLY_DISCRIMINATOR = Buffer.from([103, 240, 219, 167, 221, 24, 183, 153])
@@ -30,7 +30,7 @@ export async function reconcileClosureJournal(
   const meta = (pubkey: PublicKey, isWritable = false) => ({ pubkey, isWritable, isSigner: false })
   const control = key('control')
   const root = await connection.getAccountInfo(pool, 'confirmed')
-  if (!root?.owner.equals(programId) || root.data.length !== TALLY_OFFSET + TALLY_SIZE + HISTORY_SIZE ||
+  if (!root?.owner.equals(programId) || root.data.length !== tallyOffset(root.data.length) + TALLY_SIZE + HISTORY_SIZE ||
       !vault.equals(new PublicKey(root.data.subarray(80, 112)))) throw new Error('Invalid closure pool or vault')
   const requests = new DataView(root.data.buffer, root.data.byteOffset).getBigUint64(180, true)
   let previous = ''
@@ -85,6 +85,7 @@ export async function prepareClosureClaims(
   for (let start = 0; start <= members.size; start += CHUNK_SIZE) {
     const info = await connection.getAccountInfo(pool, 'confirmed')
     if (!info?.owner.equals(programId)) throw new Error('Pool account missing or owned by another program')
+    const TALLY_OFFSET = tallyOffset(info.data.length)
     if (info.data.length !== TALLY_OFFSET + TALLY_SIZE + HISTORY_SIZE) {
       throw new Error('Unsupported pool account size')
     }

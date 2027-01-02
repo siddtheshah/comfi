@@ -1,5 +1,5 @@
 import { effectiveThreshold } from './rollover-governance.ts'
-import { fetchOperatorState } from '../../extensions/comfi-mcp/src/rollover.ts'
+import { closureVotes, fetchOperatorState } from '../../extensions/comfi-mcp/src/rollover.ts'
 import { readState, type RolloverProgram } from './rollover-state.ts'
 import BN from 'bn.js'
 import { PublicKey, type Keypair, type Connection, type AccountMeta } from '@solana/web3.js'
@@ -99,7 +99,10 @@ export function rolloverOperator(program: Client, pool: PublicKey, signer: Keypa
     if (action !== 'approve' && action !== 'reject') throw new Error('Invalid ballot choice')
     const receipt = address('vote', u64(sequence), signerKey.toBuffer())
     const yes = action === 'approve'
-    return confirmed(() => submit(program.methods.voteClosure(yes).accounts({ ...keys, voter, receipt })),
+    const existing = await program.account.closureVote.fetchNullable(receipt, 'confirmed')
+    if (existing?.approve === yes) throw new Error('Closure choice already recorded')
+    const method = existing ? program.methods.reviseClosure(yes, existing.revision) : program.methods.voteClosure(yes)
+    return confirmed(() => submit(method.accounts({ ...keys, voter, receipt })),
       async () => (await program.account.closureVote.fetchNullable(receipt, 'confirmed'))?.approve === yes)
   }
 
@@ -202,7 +205,8 @@ export function rolloverOperator(program: Client, pool: PublicKey, signer: Keypa
     const detail = {
       pool: pool.toBase58(), now, cycle: p.currentCycle.toString(), committed: settings(p),
       staged: staged && { ...settings(staged), cycle: p.currentCycle.addn(1).toString() },
-      ...schedule, control: records.control, ballot: records.ballot, budget: records.budget,
+      ...schedule, control: records.control, ballot: records.ballot && { ...records.ballot,
+        ...(p.closureTally && closureVotes(p.closureTally, p.electorate, BigInt(now))) }, budget: records.budget,
       outstanding: records.liabilities.filter(l => !l.paid), rebates: records.rebates.filter(r => !r.paid),
       proposals: proposals.map(({ publicKey, account: q }) => ({
         address: publicKey.toBase58(), id: q.id.toString(),
@@ -210,6 +214,8 @@ export function rolloverOperator(program: Client, pool: PublicKey, signer: Keypa
           ? (q.action.approveWithdrawal && records.liabilities.some(l => l.request === q.action.approveWithdrawal.request.toBase58()
             && l.transition.toString() === q.terms.runtime.transition.toString())
             ? 'Accepted' : 'PoolClosed') : Object.keys(q.state)[0],
+        tally: q.terms.tally && { completed: q.terms.tally.completed, available: q.terms.tally.available.toString(),
+          yes: q.yesVotes, no: q.noVotes, turnoutBps: q.terms.tally.turnoutBps },
         terms: {
           threshold: effectiveThreshold(q), mode: Object.keys(q.executionMode)[0], group: Object.keys(q.terms.group)[0],
           policy: q.terms.policy, baseCycle: q.terms.baseCycle.toString(), targetVersion: q.terms.targetVersion.toString(),

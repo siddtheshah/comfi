@@ -1,7 +1,7 @@
 import test from 'node:test'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
-import { fetchOperatorState, closureStatus, effectiveWithdrawalStatus, decodeControl, decodeExecutionReceipt, decodeRebate, decodeRolloverProgress, decodeWithdrawal, DISCRIMINATORS } from '../src/rollover.js'
+import { closureVotes, fetchOperatorState, closureStatus, effectiveWithdrawalStatus, decodeControl, decodeExecutionReceipt, decodeRebate, decodeRolloverProgress, decodeWithdrawal, DISCRIMINATORS } from '../src/rollover.js'
 import type { AddressInfo } from 'node:net'
 import { Connection, PublicKey } from '@solana/web3.js'
 import {
@@ -238,7 +238,7 @@ test('pool metrics include active and staged rebates and reject the previous lay
   assert.equal(metrics?.withdrawalReserveAtomic, '2500000')
   assert.equal(metrics?.pendingApprovals, '4')
   assert.throws(() => decodePoolSummary(SAMPLE_POOL_ADDRESS, data.subarray(0, 649), 0n),
-    { message: 'Invalid pool account data length: 649 bytes (expected 825).' })
+    { message: 'Invalid pool account data length: 649 bytes (expected 825 or 905).' })
 })
 
 test('configuration rebates precede vote counts and require both complete amounts', () => {
@@ -514,4 +514,14 @@ test('ballot review links bind sequence and refuse stale votes or premature reco
   await assert.rejects(run(recover), { message: 'Closure recovery is not due at this transition.' })
   operator.closure.recoveryDue = true
   assert.match(JSON.stringify(await run(recover)), /transition=8/)
+})
+
+test('closure VTC projects completed intervals and rejects inconsistent totals', () => {
+  const t = { fundedYes: 1, fundedNo: 0, contributorYes: 0, contributorNo: 2,
+    available: 5n, yes: 0n, no: 1n, start: 10n, deadline: 30n, duration: 10n }
+  const roster = { funded: 3, contributors: 4 }
+  assert.deepEqual(closureVotes(t, roster, 100n), { denominator: 11n, yes: 2n, no: 1n, objectionsRequired: 2n })
+  assert.equal(closureVotes(t, { ...roster, funded: 0 }, 20n).no, 3n)
+  assert.throws(() => closureVotes(t, roster, 9n), /Invalid closure interval/)
+  assert.throws(() => closureVotes({ ...t, no: 7n }, roster, 10n), /Invalid closure totals/)
 })

@@ -13,7 +13,7 @@ shift
 if (( $# > 0 )); then
   case "$#:$script:$1" in
     1:verify-automation-localnet:--provider-failure) ;;
-    1:test-release-funding:shortfall|1:test-release-funding:exact|1:test-release-funding:conflict|1:test-release-funding:surplus|\
+    1:test-release-funding:vtc|1:test-release-funding:shortfall|1:test-release-funding:exact|1:test-release-funding:conflict|1:test-release-funding:surplus|\
     1:test-release-funding:defer|1:test-release-funding:unavailable|1:test-release-funding:pages|1:test-release-funding:terminal) ;;
     *) echo 'Unexpected scenario argument' >&2; exit 2 ;;
   esac

@@ -5,6 +5,8 @@ pub mod deployer;
 mod enrollment;
 pub mod pool;
 pub mod rollover;
+mod voting;
+pub use voting::*;
 mod ballot;
 pub use ballot::*;
 mod control;
@@ -87,7 +89,12 @@ pub mod comfi {
     }
 
     pub fn vote_closure(ctx: Context<VoteClosure>, approve: bool) -> Result<()> {
-        ballot::vote(ctx, approve)
+        ballot::vote(ctx, approve, 0)
+    }
+
+    pub fn revise_closure(ctx: Context<VoteClosure>, approve: bool, revision: u64) -> Result<()> {
+        require!(revision > 0, ComfiError::DuplicateClosureVote);
+        ballot::vote(ctx, approve, revision)
     }
 
     pub fn finalize_closure_ballot(ctx: Context<FinalizeClosureBallot>) -> Result<()> {
@@ -140,7 +147,12 @@ pub mod comfi {
     /// proposals with their governed installations or withdrawal requests.
     /// Include the canonical receipt after each eligible budget item.
     pub fn scan_rollover_withdrawals<'info>(ctx: Context<'info,ScanRolloverWithdrawals<'info>>, page: u64, cursor: u64, expected: Checkpoint) -> Result<()> {
-        rollover::scan_batch(ctx, page, cursor, expected)
+        rollover::scan_batch(ctx, page, cursor, expected, false)
+    }
+
+    /// Supply the indexed proposal followed by up to eight member/receipt pairs.
+    pub fn tally_proposal_cycle<'info>(ctx: Context<'info,ScanRolloverWithdrawals<'info>>, page: u64, cursor: u64, expected: Checkpoint) -> Result<()> {
+        rollover::scan_batch(ctx, page, cursor, expected, true)
     }
 
     /// Anyone may pay an earned rebate to the completing cranker.
@@ -503,11 +515,11 @@ pub enum ComfiError {
     SuccessorNotDue,
     #[msg("Invalid closure vote duration, notice or clock.")]
     InvalidClosureTiming,
-    #[msg("Use the latest independent closure ballot and its pinned roster.")]
+    #[msg("Use the current independent closure ballot.")]
     InvalidClosureBallot,
     #[msg("The current closure ballot has not expired.")]
     ClosureBallotLive,
-    #[msg("This wallet already voted on this closure ballot.")]
+    #[msg("Duplicate choice or stale closure revision.")]
     DuplicateClosureVote,
     #[msg("A winning closure ballot has priority.")]
     ClosurePending,
@@ -525,4 +537,6 @@ pub enum ComfiError {
     RepeatClosureNominator,
     #[msg("Closure nomination requires positive unrealized benefit.")]
     NoUnrealizedBenefit,
+    #[msg("This choice is already standing on the proposal.")]
+    DuplicateProposalVote,
 }

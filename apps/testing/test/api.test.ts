@@ -775,3 +775,16 @@ test('spend rejects manual withdrawal approvals before submitting a transaction'
     { message: 'Approved withdrawals settle only at rollover' },
   )
 })
+
+test('proposal turnout and approval use complete VTC totals independent of current membership', () => {
+  const p = { action: { evictMember: {} }, state: { open: {} }, voteThreshold: 5001,
+    votingCycle: new BN(1), deadlineCycle: new BN(3), yesVotes: 7, noVotes: 2,
+    terms: { tally: { completed: 3, turnoutBps: 6000, available: new BN(15), nextMember: null } } }
+  assert.equal(isProposalPassed({}, p), true)
+  assert.equal(isProposalPassed({}, { ...p, yesVotes: 6 }), false)
+  assert.equal(isProposalPassed({}, { ...p, yesVotes: 6, noVotes: 3 }), false)
+  assert.throws(() => isProposalPassed({}, { ...p, yesVotes: 16 }), /Invalid proposal tally/)
+  p.terms.tally.completed = 2
+  assert.equal(shouldResolveProposal({}, p, new BN(4)), false)
+  assert.equal(isProposalPassed({}, p), false)
+})

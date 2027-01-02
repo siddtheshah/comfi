@@ -2,7 +2,7 @@ import { PublicKey } from '@solana/web3.js'
 import { writer, memberAddress, proposalAddress, programId, withdrawalBytes } from './governance.ts'
 import { poolAddress, creator, poolBytes } from './pool.ts'
 
-export function operatorRecords(won = false) {
+export function operatorRecords(won = false, vtc = false) {
   const now = 1790000000n
   const deadline = now + (won ? -14400n : 3600n)
   const program = new PublicKey(programId)
@@ -23,7 +23,8 @@ export function operatorRecords(won = false) {
   })
   make('ClosureBallot', 'ballot', 256, 2, w => {
     for (const n of [2n,7n,3n,won ? 2n : 1n,0n,deadline,3600n]) w.u64(n)
-    w.byte(137); w.byte(19); w.byte(0); w.byte(0); w.u64(deadline - 86400n)
+    w.byte(vtc ? 232 : 137); w.byte(vtc ? 3 : 19); w.byte(0); w.byte(0); w.u64(deadline - 86400n)
+    if (vtc) { w.key(creator); w.u64(3n) }
   })
   make('Budget', 'budget', 256, 3, w => {
     for (const n of [3,9,1,1,1,0,1,5000000,0,5000000,0,0,0]) w.u64(BigInt(n))
@@ -45,7 +46,7 @@ export function operatorRecords(won = false) {
   const progress = records.pop()!
   poolBytes({ locked: false, pending: true }).copy(progress.bytes, 307)
   const rebate = records.pop()!
-  const pool = poolBytes({ locked: false, winningDeadline: won ? deadline : 0n, scanning: true })
+  const pool = poolBytes({ locked: false, winningDeadline: won || vtc ? deadline : 0n, scanning: true, vtc })
   const request = withdrawalBytes({status: 5})
   request[155] = 1; request.writeBigUInt64LE(9n, 156); request[168] = 1
   return { records, progress, rebate, pool, request, now }

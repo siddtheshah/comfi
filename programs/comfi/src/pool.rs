@@ -295,7 +295,7 @@ pub struct Vote<'info> {
     )]
     pub voter: Account<'info, Member>,
     #[account(
-        init,
+        init_if_needed,
         payer = voter_wallet,
         space = VoteReceipt::SPACE,
         seeds = [b"vote", proposal.key().as_ref(), voter.key().as_ref()],
@@ -790,6 +790,7 @@ pub struct Pool {
     pub electorate: crate::ClosureRoster,
     pub ballot: crate::BallotGuard,
     pub closure_timing: crate::ClosureTiming,
+    pub closure_tally: crate::ClosureTally,
 }
 
 #[event]
@@ -898,7 +899,7 @@ impl Pool {
             .ok_or_else(|| error!(ComfiError::MathOverflow))
     }
 
-    pub const BASE_SPACE: usize = 8 + 600 + 64;
+    pub const BASE_SPACE: usize = 8 + 600 + 64 + 80;
     pub(crate) const HISTORY_OFFSET: usize = Self::BASE_SPACE + ClosureClaims::SPACE;
     pub const SPACE: usize = Self::HISTORY_OFFSET + crate::terms::EditHistory::SPACE;
 
@@ -1354,20 +1355,6 @@ impl Member {
         self.conferred_contribution().saturating_sub(self.cumulative_benefit_received)
     }
 
-    /// Shared by ordinary proposals and independent closure ballots. A single
-    /// receipt represents at most one unit per voter per voting cycle.
-    pub(crate) fn cycle_vote_weight(&self, pool: &Pool, proposal_cycles: u64) -> u64 {
-        let surplus_cycles = if pool.member_obligation_amount > 0 {
-            self.surplus_amount / pool.member_obligation_amount
-        } else {
-            proposal_cycles
-        };
-        let funded_cycles_available = self
-            .funded_cycle_streak
-            .max(1u64.saturating_add(surplus_cycles));
-        funded_cycles_available.min(proposal_cycles).max(1)
-    }
-
     /// Evaluate the published image by value, without consuming accrual or surplus.
     pub(crate) fn can_nominate_closure(mut self, pool: &Pool) -> Result<bool> {
         require!(self.surplus_amount <= self.total_contributions, ComfiError::InvalidAmount);
@@ -1575,7 +1562,7 @@ impl Proposal {
         self.required_votes(pool.voting_electorate())
     }
 
-    fn required_votes(&self, electorate: VotingElectorate) -> Result<u32> {
+    pub(crate) fn approval_bps(&self) -> Result<u64> {
         require!(
             self.vote_threshold >= 100 && self.vote_threshold <= 10_000,
             ComfiError::InvalidVoteThreshold
@@ -1601,6 +1588,11 @@ impl Proposal {
             threshold_bps = threshold_bps.max(5001);
         }
 
+        Ok(threshold_bps)
+    }
+
+    fn required_votes(&self, electorate: VotingElectorate) -> Result<u32> {
+        let threshold_bps = self.approval_bps()?;
         let active_members = match self.action {
             ProposalAction::ClosePool => electorate.closure_voters,
             ProposalAction::EvictMember { .. } if self.target_is_voter => {
@@ -1625,21 +1617,19 @@ impl Proposal {
         Ok((required as u32).max(1))
     }
 
-    pub fn vote_weight_for_member(&self, pool: &Pool, member: &Member) -> u32 {
-        let proposal_cycles = self
-            .deadline_cycle
-            .saturating_sub(self.voting_cycle)
-            .saturating_add(1)
-            .max(1);
-        member.cycle_vote_weight(pool, proposal_cycles) as u32
-    }
-
     #[cfg(test)]
-    fn is_passed_for_pool(&self, pool: &Pool) -> Result<bool> {
-        self.is_passed(Some(pool.voting_electorate()))
+    fn legacy_passed_for_pool(&self, pool: &Pool) -> Result<bool> {
+        self.legacy_passed(Some(pool.voting_electorate()))
     }
 
     pub(crate) fn is_passed(&self, electorate: Option<VotingElectorate>) -> Result<bool> {
+        if self.action != ProposalAction::ClosePool {
+            return self.vtc_passed();
+        }
+        self.legacy_passed(electorate)
+    }
+
+    fn legacy_passed(&self, electorate: Option<VotingElectorate>) -> Result<bool> {
         let Some(electorate) = electorate else {
             return Ok(false);
         };
@@ -2741,20 +2731,12 @@ pub fn vote(ctx: Context<Vote>, approve: bool) -> Result<()> {
     // Enforce invariant: casting a vote always totals any accrued spend benefits against the voter!
     voter.sync_benefit(pool)?;
 
-    let vote_weight = proposal.vote_weight_for_member(pool, voter);
-
-    if approve {
-        proposal.yes_votes = proposal
-            .yes_votes
-            .checked_add(vote_weight)
-            .ok_or(ComfiError::MathOverflow)?;
-    } else {
-        proposal.no_votes = proposal
-            .no_votes
-            .checked_add(vote_weight)
-            .ok_or(ComfiError::MathOverflow)?;
-    }
     let receipt = &mut ctx.accounts.receipt;
+    if receipt.proposal != Pubkey::default() {
+        require!(receipt.proposal == proposal.key() && receipt.voter == voter.key()
+            && receipt.bump == ctx.bumps.receipt, ComfiError::Unauthorized);
+        require!(receipt.approve != approve, ComfiError::DuplicateProposalVote);
+    }
     receipt.proposal = proposal.key();
     receipt.voter = ctx.accounts.voter.key();
     receipt.approve = approve;
@@ -2812,17 +2794,10 @@ pub fn finalize_proposal(ctx: Context<FinalizeProposal>) -> Result<()> {
         proposal.state == ProposalState::Open || proposal.state == ProposalState::Queued,
         ComfiError::ProposalNotOpen
     );
+    require!(pool.current_cycle > proposal.deadline_cycle, ComfiError::VotingStillOpen);
     let electorate = finalization_electorate(pool.key(), pool, proposal, ctx.remaining_accounts)?;
     let passed = proposal.is_passed(electorate)?;
-    let deadline_reached = pool.current_cycle > proposal.deadline_cycle;
-    let can_finalize = match proposal.execution_mode {
-        ExecutionMode::OnDeadline => deadline_reached,
-        ExecutionMode::ThresholdMet => passed || deadline_reached,
-    };
-    require!(
-        can_finalize,
-        ComfiError::VotingStillOpen
-    );
+
     let timelock_seconds = if let Some(inst_key) = proposal.action.governed_installation() {
         crate::automation::on_finalize_installation_proposal(
             pool.key(),
@@ -3865,6 +3840,7 @@ pub(crate) mod tests {
             pending_approvals: 0,
             electorate: crate::ClosureRoster { version: 1, ..Default::default() },
             ballot: Default::default(),
+            closure_tally: Default::default(),
             closure_timing: crate::ClosureSettings::default().resolve(1000).unwrap(),
         }
     }
@@ -4132,7 +4108,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_account_space_constants() {
-        assert_eq!(Pool::BASE_SPACE, 8 + 600 + 64);
+        assert_eq!(Pool::BASE_SPACE, 8 + 600 + 64 + 80);
         assert_eq!(Pool::SPACE, Pool::BASE_SPACE + ClosureClaims::SPACE + 96);
         assert_eq!(
             Member::SPACE,
@@ -6467,15 +6443,15 @@ pub(crate) mod tests {
 
         proposal.yes_votes = 2;
         proposal.no_votes = 0;
-        assert!(!proposal.is_passed_for_pool(&pool).unwrap()); // 2 < 3 required
+        assert!(!proposal.legacy_passed_for_pool(&pool).unwrap()); // 2 < 3 required
 
         proposal.yes_votes = 3;
         proposal.no_votes = 3;
-        assert!(!proposal.is_passed_for_pool(&pool).unwrap()); // tied vote fails
+        assert!(!proposal.legacy_passed_for_pool(&pool).unwrap()); // tied vote fails
 
         proposal.yes_votes = 3;
         proposal.no_votes = 1;
-        assert!(proposal.is_passed_for_pool(&pool).unwrap()); // 3 >= 3 and 3 > 1 passes!
+        assert!(proposal.legacy_passed_for_pool(&pool).unwrap()); // 3 >= 3 and 3 > 1 passes!
     }
 
     #[test]
@@ -6605,7 +6581,7 @@ pub(crate) mod tests {
         };
 
         // When ClosePool proposal is executed in that transaction:
-        let passed = proposal.is_passed_for_pool(&pool).unwrap();
+        let passed = proposal.legacy_passed_for_pool(&pool).unwrap();
         assert!(passed);
         if proposal.action == ProposalAction::ClosePool {
             pool.enter_closure();
@@ -6690,7 +6666,7 @@ pub(crate) mod tests {
         // In a 2-member pool: ceil(2 * 0.5001) = 2 votes required.
         let required = proposal.required_votes_for_pool(&pool).unwrap();
         assert_eq!(required, 2);
-        assert!(!proposal.is_passed_for_pool(&pool).unwrap());
+        assert!(!proposal.legacy_passed_for_pool(&pool).unwrap());
 
         // Same for SetSpenderLimit
         proposal.action = ProposalAction::SetSpenderLimit {
@@ -6743,7 +6719,7 @@ pub(crate) mod tests {
 
         // In the rollover proposal scan, passed proposals must NOT
         // execute instantly. They must transition to Executable with a timelock window.
-        let passed = proposal.is_passed_for_pool(&pool).unwrap();
+        let passed = proposal.legacy_passed_for_pool(&pool).unwrap();
         assert!(passed);
 
         let now = 1_000_000i64;
@@ -7305,7 +7281,7 @@ pub(crate) mod tests {
         // In a 2-member pool: ceil(2 * 0.5001) = 2 votes required.
         let required = proposal.required_votes_for_pool(&pool).unwrap();
         assert_eq!(required, 2);
-        assert!(!proposal.is_passed_for_pool(&pool).unwrap());
+        assert!(!proposal.legacy_passed_for_pool(&pool).unwrap());
 
         // In a 10-member pool with threshold set to 1000 bps (10%):
         pool.funded_member_count = 10;
@@ -7315,10 +7291,10 @@ pub(crate) mod tests {
         assert_eq!(required_10, 6);
 
         proposal.yes_votes = 5;
-        assert!(!proposal.is_passed_for_pool(&pool).unwrap());
+        assert!(!proposal.legacy_passed_for_pool(&pool).unwrap());
 
         proposal.yes_votes = 6;
-        assert!(proposal.is_passed_for_pool(&pool).unwrap());
+        assert!(proposal.legacy_passed_for_pool(&pool).unwrap());
     }
 
     #[test]
@@ -7363,10 +7339,10 @@ pub(crate) mod tests {
         // In a 2-member pool: ceil(2 * 0.5001) = 2 votes required.
         let required = proposal.required_votes_for_pool(&pool).unwrap();
         assert_eq!(required, 2);
-        assert!(!proposal.is_passed_for_pool(&pool).unwrap());
+        assert!(!proposal.legacy_passed_for_pool(&pool).unwrap());
 
         proposal.yes_votes = 2;
-        assert!(proposal.is_passed_for_pool(&pool).unwrap());
+        assert!(proposal.legacy_passed_for_pool(&pool).unwrap());
     }
 
     #[test]
@@ -8199,7 +8175,7 @@ pub(crate) mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
-            terms: Default::default(),
+            terms: crate::ProposalTerms { tally: crate::CycleTally { completed: 1, available: 2, ..crate::CycleTally::new() }, ..Default::default() },
         };
         let p_close = Proposal {
             pool: pool_key,
@@ -8313,7 +8289,7 @@ pub(crate) mod tests {
         // ceil(5 * 5001 / 10000) = ceil(25005 / 10000) = 3
         let required = prop.required_votes_for_pool(&pool).unwrap();
         assert_eq!(required, 3);
-        assert!(prop.is_passed_for_pool(&pool).unwrap());
+        assert!(prop.legacy_passed_for_pool(&pool).unwrap());
 
         // For non-ClosePool proposal with 0 funded members:
         let prop_other = Proposal {
@@ -9438,19 +9414,19 @@ pub(crate) mod tests {
             action_binding: None,
             terms: Default::default(),
         };
-        assert!(!proposal.is_passed_for_pool(&pool).unwrap());
+        assert!(!proposal.legacy_passed_for_pool(&pool).unwrap());
         proposal.action = ProposalAction::ClosePool;
         assert_eq!(proposal.required_votes_for_pool(&pool).unwrap(), 2);
-        assert!(!proposal.is_passed_for_pool(&pool).unwrap());
+        assert!(!proposal.legacy_passed_for_pool(&pool).unwrap());
         proposal.yes_votes = 2;
-        assert!(proposal.is_passed_for_pool(&pool).unwrap());
+        assert!(proposal.legacy_passed_for_pool(&pool).unwrap());
 
         // One mature voter and two immature funded members can meet the funded closure majority.
         pool.funded_member_count = 3;
         pool.voting_member_count = 1;
         assert_eq!(proposal.required_votes_for_pool(&pool).unwrap(), 2);
         assert!(member.ensure_governance_eligibility(&pool, ProposalAction::ClosePool).is_ok());
-        assert!(proposal.is_passed_for_pool(&pool).unwrap());
+        assert!(proposal.legacy_passed_for_pool(&pool).unwrap());
         assert_eq!(
             member.ensure_governance_eligibility(&pool, withdrawal).unwrap_err(),
             ComfiError::MemberNotMatured.into()
@@ -10816,212 +10792,66 @@ pub(crate) mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    fn test_audit_01_user_spec_funded_cycles_integral_and_scaled_denominators() {
-        // User specification scenario:
-        // 5 members in pool, 3 funded 100% of the time, 2 funded 50% of the time.
-        // Proposal lives for 2 cycles.
-        // Effective quorum is 4.
-        // Scaled by 2 cycles = 8 total possible votes.
-        // Strict majority (5001 bps) required votes = ceil(8 * 0.5001) = 5.
-        // - The 3 fully funded members get 2 votes each (3 * 2 = 6 >= 5 -> passes).
-        // - The 2 partly unfunded members get 1 vote each (2 * 1 = 2 < 5 -> rejected).
-        // - 1 fully funded (2 votes) + 1 partly unfunded (1 vote) = 3 < 5 -> rejected.
-        // - 2 fully funded (4 votes) + 1 partly unfunded (1 vote) = 5 >= 5 -> passes.
-
-        let mut pool = create_test_pool();
-        pool.member_count = 5;
-        pool.member_obligation_amount = 50;
-        pool.funded_member_count = 4; // Effective quorum is 4
-        pool.voting_member_count = 4;
-        pool.vote_threshold = 5001;
-
-        let mut proposal = Proposal {
-            pool: pool.global,
-            id: 1,
-            proposer: Pubkey::new_unique(),
-            action: ProposalAction::ApproveWithdrawal {
-                request: Pubkey::new_unique(),
-            },
-            yes_votes: 0,
-            no_votes: 0,
-            voting_cycle: 1,
-            deadline_cycle: 2, // Proposal lives for 2 cycles
-            executable_cycle: 0,
-            deadline: 1000,
-            executable_after: 0,
-            state: ProposalState::Open,
-            bump: 255,
-            execution_mode: ExecutionMode::ThresholdMet,
-            vote_threshold: 5001,
-            target_is_voter: false,
-            action_binding: None,
-            terms: Default::default(),
-        };
-
-        // Proposal cycles = 2 - 1 + 1 = 2.
-        // Scaled active members = 4 * 2 = 8.
-        // Required votes = ceil(8 * 5001 / 10000) = 5 votes.
-        let required = proposal.required_votes_for_pool(&pool).unwrap();
-        assert_eq!(required, 5);
-
-        // Fully funded member (funded 100% of the time: streak >= 2 or streak = 1 + 1 cycle surplus)
-        let fully_funded_member_a = Member {
-            pool: pool.global,
-            wallet: Pubkey::new_unique(),
-            role: MemberRole::Member,
-            is_funded: true,
-            deposited_total: 100,
-            surplus_amount: 50, // 1 surplus cycle
-            total_withdrawn: 0,
-            closure_claimed: false,
-            last_benefit_index: 0,
-            cumulative_benefit_received: 0,
-            total_contributions: 100,
-            alias_hash: [0u8; 32],
-            encryption_public_key: [0u8; 32],
-            alias_version: 1,
-            bump: 255,
-            surplus_cycle: 1,
-            funded_cycle: 1,
-            is_paused: false,
-            next_member: None,
-            status: MemberStatus::Active,
-            claimable_surplus_escrow: 0,
-            vouched_by: None,
-            lineage_depth: 0,
-            vouched_count: 0,
-            joined_cycle: 1,
-            funded_cycle_streak: 2, // Streak of 2 cycles
-            is_matured_voter: true,
-        };
-
-        let fully_funded_member_b = Member {
-            funded_cycle_streak: 1,
-            surplus_amount: 50, // 50 / 50 = 1 surplus cycle => 1 + 1 = 2 available cycles
-            ..fully_funded_member_a
-        };
-
-        let fully_funded_member_c = Member {
-            funded_cycle_streak: 3,
-            surplus_amount: 0,
-            ..fully_funded_member_a
-        };
-
-        // Partly unfunded member (funded 50% of the time: only 1 cycle available)
-        let partly_funded_member_d = Member {
-            funded_cycle_streak: 1,
-            surplus_amount: 0,
-            ..fully_funded_member_a
-        };
-
-        let partly_funded_member_e = Member {
-            funded_cycle_streak: 1,
-            surplus_amount: 25, // Less than 1 full obligation (50), surplus_cycles = 0
-            ..fully_funded_member_a
-        };
-
-        // Verify vote weights
-        assert_eq!(proposal.vote_weight_for_member(&pool, &fully_funded_member_a), 2);
-        assert_eq!(proposal.vote_weight_for_member(&pool, &fully_funded_member_b), 2);
-        assert_eq!(proposal.vote_weight_for_member(&pool, &fully_funded_member_c), 2);
-        assert_eq!(proposal.vote_weight_for_member(&pool, &partly_funded_member_d), 1);
-        assert_eq!(proposal.vote_weight_for_member(&pool, &partly_funded_member_e), 1);
-
-        // Outcome 1: The 3 fully funded members vote YES (3 * 2 = 6 votes >= 5 -> passes)
-        proposal.yes_votes = 3 * 2;
-        proposal.no_votes = 0;
-        assert!(proposal.is_passed_for_pool(&pool).unwrap());
-
-        // Outcome 2: The 2 partly unfunded members vote YES (2 * 1 = 2 votes < 5 -> rejected)
-        proposal.yes_votes = 2 * 1;
-        proposal.no_votes = 0;
-        assert!(!proposal.is_passed_for_pool(&pool).unwrap());
-
-        // Outcome 3: 1 fully funded (2 votes) + 1 partly unfunded (1 vote) = 3 votes (< 5 -> rejected)
-        proposal.yes_votes = 2 + 1;
-        proposal.no_votes = 0;
-        assert!(!proposal.is_passed_for_pool(&pool).unwrap());
-
-        // Outcome 4: 2 fully funded (4 votes) + 1 partly unfunded (1 vote) = 5 votes (>= 5 -> passes)
-        proposal.yes_votes = 4 + 1;
-        proposal.no_votes = 0;
-        assert!(proposal.is_passed_for_pool(&pool).unwrap());
-
-        // Also verify opposing NO votes: 5 YES vs 5 NO fails (must be strictly greater)
-        proposal.no_votes = 5;
-        assert!(!proposal.is_passed_for_pool(&pool).unwrap());
+    fn voting_requires_complete_cycles_turnout_majority_and_approval() -> Result<()> {
+        let mut p = deadline_proposal(Pubkey::new_unique(), 1, 8);
+        p.deadline_cycle = 3;
+        p.vote_threshold = 6667;
+        p.no_votes = 2;
+        p.terms.tally.available = 15;
+        assert_eq!(p.vtc_passed().unwrap_err(), ComfiError::InvalidCycleElectorate.into());
+        p.terms.tally.completed = 3;
+        assert!(p.vtc_passed()?);
+        for (y,n,passed) in [(7,2,true),(6,3,false),(5,0,false),(0,0,false),(5,5,false)] {
+            p.yes_votes = y;
+            p.no_votes = n;
+            assert_eq!(p.vtc_passed()?, passed);
+        }
+        p.terms.tally.available = 0;
+        assert_eq!(p.vtc_passed().unwrap_err(), ComfiError::InvalidCycleElectorate.into());
+        p.yes_votes = 0;
+        p.no_votes = 0;
+        assert!(!p.vtc_passed()?);
+        Ok(())
     }
 
     #[test]
-    fn test_audit_01_one_cycle_proposal_preserves_single_vote_and_unscaled_denominator() {
+    fn tally_authenticates_silence_and_standing_choices_across_funding_gaps() -> Result<()> {
         let mut pool = create_test_pool();
-        pool.member_count = 5;
-        pool.funded_member_count = 5;
-        pool.voting_member_count = 5;
-        pool.member_obligation_amount = 50;
-        pool.vote_threshold = 5001;
-
-        let proposal = Proposal {
-            pool: pool.global,
-            id: 1,
-            proposer: Pubkey::new_unique(),
-            action: ProposalAction::ApproveWithdrawal {
-                request: Pubkey::new_unique(),
-            },
-            yes_votes: 0,
-            no_votes: 0,
-            voting_cycle: 1,
-            deadline_cycle: 1, // 1-cycle proposal
-            executable_cycle: 0,
-            deadline: 1000,
-            executable_after: 0,
-            state: ProposalState::Open,
-            bump: 255,
-            execution_mode: ExecutionMode::ThresholdMet,
-            vote_threshold: 5001,
-            target_is_voter: false,
-            action_binding: None,
-            terms: Default::default(),
-        };
-
-        // For 1-cycle proposal: proposal_cycles = 1.
-        // Scaled active members = 5 * 1 = 5.
-        // Required votes = ceil(5 * 5001 / 10000) = 3 votes.
-        assert_eq!(proposal.required_votes_for_pool(&pool).unwrap(), 3);
-
-        // Even with huge streak and huge surplus, 1-cycle proposal caps voter weight at exactly 1
-        let whale_voter = Member {
-            pool: pool.global,
-            wallet: Pubkey::new_unique(),
-            role: MemberRole::Member,
-            is_funded: true,
-            deposited_total: 100_000,
-            surplus_amount: 50_000, // 1000 surplus cycles
-            total_withdrawn: 0,
-            closure_claimed: false,
-            last_benefit_index: 0,
-            cumulative_benefit_received: 0,
-            total_contributions: 100_000,
-            alias_hash: [0u8; 32],
-            encryption_public_key: [0u8; 32],
-            alias_version: 1,
-            bump: 255,
-            surplus_cycle: 1,
-            funded_cycle: 1,
-            is_paused: false,
-            next_member: None,
-            status: MemberStatus::Active,
-            claimable_surplus_escrow: 0,
-            vouched_by: None,
-            lineage_depth: 0,
-            vouched_count: 0,
-            joined_cycle: 1,
-            funded_cycle_streak: 100, // 100 streak cycles
-            is_matured_voter: true,
-        };
-
-        let weight = proposal.vote_weight_for_member(&pool, &whale_voter);
-        assert_eq!(weight, 1);
+        pool.member_obligation_amount = 1;
+        pool.voting_maturation_cycles = 0;
+        let root = Pubkey::new_unique();
+        let wallet = Pubkey::new_unique();
+        let (key,bump) = Pubkey::find_program_address(&[b"member",root.as_ref(),wallet.as_ref()],&crate::ID);
+        pool.head_member = Some(key);
+        let mut p = deadline_proposal(root,1,0);
+        p.deadline_cycle = 4;
+        p.terms.tally = crate::CycleTally::new();
+        let proposal = Pubkey::new_unique();
+        let (receipt,rb) = Pubkey::find_program_address(&[b"vote",proposal.as_ref(),key.as_ref()],&crate::ID);
+        for cycle in 1..=4 {
+            pool.current_cycle = cycle;
+            let mut data = create_test_member_data(root,wallet,None,MemberStatus::Active,10,true);
+            let mut m = Member::read_at(&data,cycle)?;
+            m.bump = bump;
+            m.is_funded = cycle != 3;
+            m.deposited_total = 10;
+            m.funded_cycle = cycle;
+            m.try_serialize(&mut &mut data[..])?;
+            let mut bytes = Vec::new();
+            let owner = if cycle == 1 { anchor_lang::system_program::ID } else {
+                VoteReceipt { proposal, voter:key, approve:true, bump:rb }.try_serialize(&mut bytes)?;
+                crate::ID
+            };
+            let (mut l,mut r) = (1,1);
+            let member = AccountInfo::new(&key,false,false,&mut l,&mut data,&crate::ID,false);
+            let vote = AccountInfo::new(&receipt,false,false,&mut r,&mut bytes,&owner,false);
+            assert_eq!(p.tally_batch(proposal,&pool,&[member.clone(),member.clone()]).unwrap_err(),ComfiError::Unauthorized.into());
+            p.tally_batch(proposal,&pool,&[member,vote])?;
+            assert_eq!(p.tally_batch(proposal,&pool,&[]).unwrap_err(),ComfiError::InvalidCycleElectorate.into());
+        }
+        assert_eq!((p.yes_votes,p.terms.tally.available),(2,3));
+        assert!(p.vtc_passed()?);
+        Ok(())
     }
 
     fn deadline_proposal(pool: Pubkey, voting_cycle: u64, yes_votes: u32) -> Proposal {
@@ -11045,7 +10875,14 @@ pub(crate) mod tests {
             vote_threshold: 5001,
             target_is_voter: false,
             action_binding: None,
-            terms: Default::default(),
+            terms: crate::ProposalTerms {
+                tally: crate::CycleTally {
+                    completed: 3u64.saturating_sub(voting_cycle) as u16,
+                    available: 3 * 3u64.saturating_sub(voting_cycle),
+                    ..crate::CycleTally::new()
+                },
+                ..Default::default()
+            },
         }
     }
 
@@ -12033,7 +11870,7 @@ pub(crate) mod tests {
             &deadline_key, false, false, &mut uninitialized_lamports, &mut uninitialized_data, &system, false,
         );
         let electorate = pool_handlers::finalization_electorate(pool_key, &pool, &proposal, &[uninitialized]).unwrap();
-        assert!(!proposal.is_passed(electorate).unwrap());
+        assert!(proposal.is_passed(electorate).unwrap()); // committed VTC is independent of the snapshot
     }
 
     #[test]

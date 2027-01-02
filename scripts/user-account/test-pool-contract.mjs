@@ -215,11 +215,12 @@ const finalizeManually = () => program.methods.finalizeProposal().accounts({ poo
 await assert.rejects(() => finalizeManually().rpc(), /ProposalNotOpen/);
 await assert.rejects(() => finalizeManually().remainingAccounts([{ pubkey: deadlineElectorate, isSigner: false, isWritable: false }]).rpc(), /ProposalNotOpen/);
 assert.deepEqual((await program.account.proposal.fetch(manualProposal)).state, { executable: {} });
-// Real closure votes take at least one hour. Verify that cycle rolls have
+// Verify that two cycle rolls have
 // not shortened the ballot. The expiry/refund cases use localnet snapshots.
 await assert.rejects(closure.ballotAction('finalize'), /ClosureBallotLive/);
 const pending = await closure.status();
-assert.equal(pending.ballot.yes, '1');
+assert.equal(pending.ballot.yes, pending.ballot.denominator);
+assert.equal(pending.ballot.no, '0');
 assert.equal(pending.sealed, false);
 assert.equal((await connection.getTokenAccountBalance(partial.vault)).value.amount, '40000000');
 await assert.rejects(program.methods.claimClosureRefund().accounts({

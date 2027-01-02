@@ -3,11 +3,15 @@
 **Proposed amendment for fresh deployments · 2027-01-02.** This replaces the opening,
 voting and timing rules in [ADR 0011](0011-rollover-liveness.md#independent-closure-vote-shared-settlement-lock)
 and its [bounds](0011-bounds.md). The shared settlement lock remains in force.
-C2 implemented the earlier frozen electorate and one-time vote weight in
-[ballot.rs](../src/ballot.rs). The per-cycle rules below still require
-implementation. They supersede the original C1 and C2 counting rules.
-Settlement verification and client updates remain in C3 and C4. Regenerate
-the IDL and update clients before deployment.
+V4 replaces C2’s frozen roster in [ballot.rs](../src/ballot.rs). The pool
+settles elapsed intervals before any choice, eligibility or publication
+change. Separate provisional counts become live only at publication.
+The ballot account mirrors settled totals on vote and finalization.
+During voting, use the pool tally and its interval clock for current totals.
+The first signature uses `vote_closure`. Changes use `revise_closure`
+with the current receipt revision. Pool, proposal, progress and member
+layouts require a fresh deployment and a regenerated IDL. C3 and C4
+track broader settlement and client verification.
 
 ## Who can nominate
 

@@ -17,7 +17,7 @@ async function setup(page: Page, signing = false, operator?: ReturnType<typeof o
   let broadcasts=0
   const pool = operator?.pool ?? poolBytes({locked:false})
   pool.writeUInt32LE(5001,136)
-  let proposals = operator ? [proposalBytes(0,2)] : [proposalBytes(3,0)]
+  let proposals = operator ? [proposalBytes(0, 2, 0, false, pool.length === 905)] : [proposalBytes(3,0)]
   const outcomes = new Map<string, Buffer>()
   await page.addInitScript(({ address, secret }) => {
     Object.assign(window, { solana: { isPhantom:true, connect:async()=>({publicKey:{toBase58:()=>address}}), disconnect:async()=>{}, on:()=>{}, removeListener:()=>{}, signTransaction:async()=>{throw new Error('User rejected governance transaction.')} } })
@@ -203,4 +203,15 @@ for (const won of [false, true]) test(`independent closure ${won ? 'recovery' : 
   await page.getByRole('button', { name: 'Approve action' }).click()
   await expect(page.getByRole('alert')).toContainText('User rejected governance transaction.')
   expect(fixture.getBroadcasts()).toBe(0)
+})
+
+test('closure shows cumulative objection capacity during an unfinished rollover', async ({page}) => {
+  await setup(page, false, operatorRecords(false, true))
+  await connect(page)
+  const ballot = page.getByRole('region', { name: 'Closure ballot' })
+  await expect(page.locator('#proposal-0')).toContainText('2 of 3 available VTC cast')
+  await expect(ballot).toContainText('2 available VTC')
+  await expect(ballot).toContainText('1 NO would block')
+  await expect(ballot.getByRole('button', { name: 'Vote NO to closure' })).toBeEnabled()
+  await page.screenshot({path:'/private/tmp/comfi-governance-verification/vtc.png', fullPage:true})
 })

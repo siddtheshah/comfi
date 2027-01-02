@@ -35,7 +35,8 @@ export class AccountReader {
       throw new Error(`Invalid ${name} discriminator`)
     }
     const size = ACCOUNT_SIZES[name]
-    if (size && bytes.length !== size) throw new Error(`Truncated or unsupported ${name} account`)
+    const extended = (name === 'Proposal' && bytes.length === 359) || (name === 'RolloverProgress' && bytes.length === 1460)
+    if (size && bytes.length !== size && !extended) throw new Error(`Truncated or unsupported ${name} account`)
     this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   }
 
@@ -156,7 +157,7 @@ export function decodeRolloverProgress(bytes: Uint8Array, pool: string) {
   const planNext = r.optionKey(), planActive = r.u32(), planFunded = r.u32()
   const votedClose = r.bool(), plannedClose = r.bool()
   const stagedLength = r.u32()
-  if (stagedLength !== 0 && stagedLength !== 825) throw new Error('Invalid staged pool size')
+  if (stagedLength !== 0 && stagedLength !== 825 && stagedLength !== 905) throw new Error('Invalid staged pool size')
   const stagedPool = bytes.subarray(r.take(stagedLength), r.offset)
   const paidRequests = r.u64(), paidAmount = r.u64(), committedAutomations = r.u64()
   const executionTransition = r.u64(), budgetExpected = r.u64(), outstandingAmount = r.u64(), outstandingRequests = r.u64()
@@ -220,7 +221,7 @@ export async function fetchOutcomes(
 }
 
 // Mirrors Member::select. Exited members can retain older published images.
-// The final 20 bytes contain two eligibility snapshots for closure votes.
+// The final 20 bytes hold closure choice and staging metadata.
 export function selectMemberImage(bytes: Uint8Array, cycle: bigint): Uint8Array {
   if (typeof cycle !== 'bigint' || cycle < 0n || cycle >= (1n << 64n)) {
     throw new Error('Expected a committed pool cycle in the u64 range')
@@ -242,6 +243,13 @@ export function selectMemberImage(bytes: Uint8Array, cycle: bigint): Uint8Array 
 const dispositions = ['Pending', 'Executed', 'Superseded', 'Deferred', 'Failed'] as const
 const reasons = ['None', 'WindowElapsed', 'StaleAuthority', 'Unavailable', 'Shortfall', 'InvalidChange'] as const
 
+function readTally(r: AccountReader): { tally?: { available: number; completed: number; nextMember: string | null; turnoutBps: number } } {
+  if (r.bytes.length !== 359) return {}
+  const available = Number(r.u64()), completed = r.u16(), nextMember = r.optionKey(), turnoutBps = r.u16()
+  if (available > 0xffffffff || completed > 366 || !turnoutBps || turnoutBps > 10000) throw new Error('Invalid proposal tally')
+  return { tally: { available, completed, nextMember, turnoutBps } }
+}
+
 export function readProposalTerms(r: AccountReader) {
   return {
     group: r.enum(['Independent', 'Budget', 'Closure'] as const),
@@ -256,6 +264,7 @@ export function readProposalTerms(r: AccountReader) {
       disposition: r.enum(dispositions), reason: r.enum(reasons),
       successorDue: r.optionU64(), predecessor: r.optionU64(), successor: r.optionU64(),
     },
+    ...readTally(r),
   }
 }
 
@@ -301,14 +310,25 @@ export function decodeClosureBallot(bytes: Uint8Array, pool: string) {
   return { ...header,
     sequence: r.u64(), rosterVersion: r.u64(), denominator: r.u64(), yes: r.u64(), no: r.u64(),
     deadline: r.i64(), noticeSeconds: r.i64(), thresholdBps: r.u16(),
-    result: r.enum(['Voting', 'Lost', 'Won'] as const), fallback: r.bool(), openedAt: r.i64(),
+    result: r.enum(['Voting', 'Lost', 'Won'] as const), fallback: r.bool(), openedAt: r.i64(), ...readNomination(r),
   }
+}
+
+function readNomination(r: AccountReader): { nominator?: string; votingCycles?: bigint } {
+  const nominator = r.key(), votingCycles = r.u64()
+  return votingCycles ? { nominator, votingCycles } : {}
+}
+
+function readRevision(r: AccountReader): { revision?: bigint } {
+  const revision = r.u64()
+  return revision ? { revision } : {}
 }
 
 export function decodeClosureVote(bytes: Uint8Array, pool: string) {
   const { r, header } = scopedReader(bytes, 'ClosureVote', pool)
   return { ...header,
     sequence: r.u64(), wallet: r.key(), approve: r.bool(),
+    ...readRevision(r),
   }
 }
 
@@ -447,11 +467,31 @@ export function effectiveWithdrawalStatus(request: Withdrawal, state: OperatorSt
   return request.status
 }
 
+type Integer = bigint | string | { toString(): string }
+type LiveTally = {
+  fundedYes: number; fundedNo: number; contributorYes: number; contributorNo: number
+  available: Integer; yes: Integer; no: Integer; start: Integer; deadline: Integer; duration: Integer
+}
+
+// Include elapsed intervals even if nobody has signed since the last cutoff.
+export function closureVotes(t: LiveTally, roster: { funded: number; contributors: number }, now: bigint) {
+  const start = BigInt(t.start.toString()), deadline = BigInt(t.deadline.toString()), duration = BigInt(t.duration.toString())
+  if (duration <= 0n || start > now || start > deadline || (deadline - start) % duration !== 0n) {
+    throw new Error('Invalid closure interval')
+  }
+  const n = ((now < deadline ? now : deadline) - start) / duration
+  const denominator = BigInt(t.available.toString()) + n * BigInt(roster.funded || roster.contributors)
+  const yes = BigInt(t.yes.toString()) + n * BigInt(roster.funded ? t.fundedYes : t.contributorYes)
+  const no = BigInt(t.no.toString()) + n * BigInt(roster.funded ? t.fundedNo : t.contributorNo)
+  if (yes < 0n || no < 0n || yes + no > denominator) throw new Error('Invalid closure totals')
+  return { denominator, yes, no, objectionsRequired: denominator ? (denominator + 9n) / 10n : 1n }
+}
+
 // Mirrors Control::queue, including a winning mirror that has not yet been
 // finalized. A sealed pool may retain the old queue as historical evidence.
 export function closureStatus(state: OperatorState, winningDeadline: bigint, nextCycleStart: bigint, now: bigint) {
   const { control, ballot } = state
-  const requiredYes = ballot ? (ballot.denominator * BigInt(ballot.thresholdBps) + 9999n) / 10000n : null
+  const requiredYes = ballot && !ballot.votingCycles ? (ballot.denominator * BigInt(ballot.thresholdBps) + 9999n) / 10000n : null
   const won = winningDeadline > 0n && now >= winningDeadline
   let queuedBoundary = 0n, recoveryAt = 0n
   if (control && control.owner !== 'Closure') {

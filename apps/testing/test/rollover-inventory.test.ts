@@ -132,6 +132,7 @@ function boundary(phase: string) {
     methods: {
       rollCycle: (expected: any) => method('roll', expected),
       attemptAutomation: (expected: any) => method('attempt', expected),
+      tallyProposalCycle: (_page: BN, _cursor: BN, expected: any) => method('tally', expected),
       scanRolloverWithdrawals: (_page: BN, _cursor: BN, expected: any) => method('scan', expected),
       recordWithdrawalFailure: (expected: any) => method('outcome', expected),
     },
@@ -335,4 +336,22 @@ test('closure tally resumes from the next staged link after an uncertain confirm
   const result = await b.run(cranker, { chunkSize: 1, maxBatches: 2 })
   assert.equal(result.reconciled, 1)
   assert.deepEqual(result.txs, ['roll'])
+})
+
+test('tally precedes resolution and refuses missing cycles or invalid member evidence', async () => {
+  const b = boundary('proposals')
+  const tally = { completed: 0, nextMember: null, available: zero, turnoutBps: 6000 }
+  const p = b.proposals[0]
+  Object.assign(p, { state: { open: {} }, votingCycle: cycle.subn(1), deadlineCycle: cycle, terms: { ...p.terms, tally } })
+  await assert.rejects(b.run(), /Missing proposal voting cycle/)
+  tally.completed = 1
+  Object.assign(b.current, { headMember: requester })
+  await assert.rejects(b.run(), /Invalid voting member owner/)
+  b.current.headMember = null
+  b.handler.send = async tx => {
+    assert.equal(tx.name, 'tally')
+    assert.deepEqual(tx.metas.map((m: AccountMeta) => m.pubkey), [proposalKey(0)])
+    Object.assign(b.progress, { tallyBatches: new BN(1) })
+  }
+  await b.run(cranker, { maxBatches: 1 })
 })

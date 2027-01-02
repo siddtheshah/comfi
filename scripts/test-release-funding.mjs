@@ -16,7 +16,7 @@ import { scanBatch } from '../apps/shared/rollover-scan.ts'
 
 const modes = ['shortfall', 'exact', 'conflict', 'surplus', 'defer', 'unavailable', 'pages', 'terminal']
 const mode = process.argv[3]
-assert(process.argv.length <= 4 && (mode === undefined || modes.includes(mode)), 'Unknown funding case')
+assert(process.argv.length <= 4 && (mode === undefined || modes.includes(mode) || mode === 'vtc'), 'Unknown funding case')
 assert(['0', '1'].includes(process.env.COMFI_RELEASE_STAGE), 'Run via adr11-localnet.sh funding')
 const rpc = new Connection(requireLocalnet(process.argv[2]), 'confirmed')
 const dir = process.env.COMFI_LOCALNET_STATE_DIR
@@ -38,6 +38,7 @@ const terminalFile = join(dir, 'terminal.json')
 
 async function scenario(name) {
   console.log('Creating', name)
+  const voting = name === 'vtc'
   const cash = { shortfall: 100, exact: 110, conflict: 111, terminal: 100 }[name] ?? 112
   const obligation = units(cash / 4)
   const { nextPoolId } = await program.account.globalConfig.fetch(global)
@@ -60,15 +61,49 @@ async function scenario(name) {
   await program.methods.createPool({
     memberCap: 3, minimumDeposit: units(1), memberObligationAmount: obligation, initialDeposit: obligation,
     enrollmentFee: units(1), voteThreshold: 5001, votingPeriodSeconds: new BN(60), timelockSeconds: new BN(0),
-    cycleDurationSeconds: new BN(86400), creatorAliasHash: zeros, creatorEncryptionPublicKey: zeros,
-    closureTiming: { cycles: new BN(1), notice: new BN(0) }, testingEnabled: true,
-    spenderLimitDeadlineCycles: new BN(1), withdrawalDeadlineCycles: new BN(1), configModificationDeadlineCycles: new BN(1),
+    cycleDurationSeconds: new BN(voting ? 8 : 86400), creatorAliasHash: zeros, creatorEncryptionPublicKey: zeros,
+    closureTiming: { cycles: new BN(voting ? 3 : 1), notice: new BN(0) }, testingEnabled: true,
+    spenderLimitDeadlineCycles: new BN(voting ? 3 : 1), withdrawalDeadlineCycles: new BN(1), configModificationDeadlineCycles: new BN(1),
     spenderLimitExecutionMode: { onDeadline: {} }, withdrawalExecutionMode: { onDeadline: {} },
     configModificationExecutionMode: { onDeadline: {} },
   }).accounts({ global, pool, vault, usdcMint: mint, creator: wallet, creatorMember: member,
     creatorUsdc: source, treasuryUsdc }).rpc()
   return async () => {
     const proposer = proposal => ({ pool, proposer: member, proposerWallet: wallet, proposal })
+    if (voting) {
+      const proposal = pda('proposal', pool, 0)
+      await program.methods.createProposal({ setSpenderLimit: { member, cap: units(1) } })
+        .accounts(proposer(proposal)).remainingAccounts([meta(member)]).rpc()
+      const vote = approve => program.methods.vote(approve).accounts({
+        pool, proposal, voter: member, voterWallet: wallet, receipt: pda('vote', proposal, member),
+      }).rpc()
+      for (let i = 0; i <= 3; i++) {
+        if (i === 1) await vote(true)
+        if (i === 2) await vote(false)
+        await deposit()
+        await roll()
+        const p = await program.account.proposal.fetch(proposal)
+        assert.deepEqual([p.terms.tally.completed, p.terms.tally.available.toNumber(), p.yesVotes, p.noVotes],
+          [i, i, Number(i > 0), Math.max(0, i - 1)])
+      }
+      assert((await program.account.proposal.fetch(proposal)).state.rejected)
+      await operator.ballotAction('open')
+      await operator.ballotAction('reject')
+      await assert.rejects(operator.ballotAction('reject'), /Closure choice already recorded/)
+      await operator.ballotAction('approve')
+      const ballot = pda('ballot', pool, 1), control = pda('control', pool)
+      const receipt = pda('vote', pool, 1, wallet)
+      await assert.rejects(program.methods.reviseClosure(false, new BN(1))
+        .accounts({ signer: wallet, voter: member, pool, control, ballot, receipt }).rpc(), /DuplicateClosureVote/)
+      const deadline = (await program.account.closureBallot.fetch(ballot)).deadline.toNumber()
+      while (await rpc.getBlockTime(await rpc.getSlot()) < deadline + 1) await new Promise(resolve => setTimeout(resolve, 500))
+      const other = Keypair.generate()
+      await program.methods.finalizeClosureBallot().accounts({ pool, control, ballot, signer: other.publicKey }).signers([other]).rpc()
+      const result = await program.account.closureBallot.fetch(ballot)
+      assert(result.result.won && result.denominator.eqn(3) && result.yes.eqn(3) && result.no.isZero())
+      console.log('Ordinary 1 YES / 2 NO, closure 3 YES, stale revision rejected, permissionless finalization')
+      return
+    }
     if (name === 'pages') {
       for (let base = 0; base < 64; base += 8) {
         const tx = new Transaction()
@@ -130,7 +165,7 @@ async function scenario(name) {
       const ballot = pda('ballot', pool, 1)
       const w = new BN(await rpc.getBlockTime(await rpc.getSlot()))
       await saveGenesis(program, [wallet, treasuryUsdc, mint, vault, destination], [
-        [pool, 'pool', p => { p.ballot.winningDeadline = w; p.cycleStartedAt = w.sub(p.cycleDurationSeconds); p.autoCloseCyclesThreshold = new BN(1) }],
+        [pool, 'pool', p => { p.ballot.winningDeadline = p.closureTally.deadline = w; p.closureTally.start = w.subn(86400); p.cycleStartedAt = w.sub(p.cycleDurationSeconds); p.autoCloseCyclesThreshold = new BN(1) }],
         [ballot, 'closureBallot', b => { b.deadline = w; b.openedAt = w.subn(86400) }],
       ])
       await writeFile(terminalFile, JSON.stringify({ pool, vault, member, approvals, delayed }))

@@ -9,7 +9,7 @@ export function writer(name: string) {
   const parts: Buffer[] = [createHash('sha256').update(`account:${name}`).digest().subarray(0,8)]
   return { byte(v: number) { parts.push(Buffer.from([v])) }, u32(v: number) { const b=Buffer.alloc(4);b.writeUInt32LE(v);parts.push(b) }, u64(v: bigint) { const b=Buffer.alloc(8);b.writeBigUInt64LE(v);parts.push(b) }, key(v: string) { parts.push(new PublicKey(v).toBuffer()) }, zeros(n:number) { parts.push(Buffer.alloc(n)) }, result() { return Buffer.concat(parts) } }
 }
-export function proposalBytes(kind = 3, state = 0, mode = 0, targetIsVoter?: boolean) {
+export function proposalBytes(kind = 3, state = 0, mode = 0, targetIsVoter?: boolean, vtc = false) {
   const w=writer('Proposal');w.key(poolAddress);w.u64(0n);w.key(memberAddress);w.byte(kind)
   switch(kind) {
     case 0: w.key(memberAddress);w.u64(9_007_199_254_740_993n);break
@@ -31,7 +31,11 @@ export function proposalBytes(kind = 3, state = 0, mode = 0, targetIsVoter?: boo
   w.byte(targetIsVoter ? 1 : 0); w.byte(0)
   w.byte(kind === 0 || kind === 1 ? 1 : kind === 3 ? 2 : 0)
   w.zeros(3); w.u64(8n); w.u64(0n); w.zeros(2)
-  return Buffer.concat([w.result()], 314)
+  if (vtc) {
+    w.zeros(22) // empty execution record
+    w.u64(3n); w.byte(2); w.byte(0); w.byte(0); w.byte(112); w.byte(23)
+  }
+  return Buffer.concat([w.result()], vtc ? 359 : 314)
 }
 export function memberBytes({ next = false, vouch = false, lastBenefitIndex = 0n, cumulativeBenefitReceived = 0n, depositedTotal = 25_000_000n, paused = false, status = 0 } = {}) {
   const w=writer('Member');w.key(poolAddress);w.key(creator);w.byte(2);w.byte(1);w.u64(depositedTotal)

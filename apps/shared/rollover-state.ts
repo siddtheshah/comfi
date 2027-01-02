@@ -15,7 +15,7 @@ export type Progress = {
   pool: PublicKey, active: boolean, endingCycle: BN, phase: Variant, plannedOperations: BN | null,
   planNext: PublicKey | null, workCursor: BN, unresolvedCount: BN, locked: boolean, cutoff: BN,
   pendingOperations: BN, reservedRebate: BN, nextFailure: BN | null, nextUnindexed: BN, stagedPool: Uint8Array,
-  scanCursor: BN, scanBound: BN, retainedCount: BN, upperBound: BN, governanceVoters: number,
+  tallyBatches?: BN, scanCursor: BN, scanBound: BN, retainedCount: BN, upperBound: BN, governanceVoters: number,
   timelockSeconds: BN, executionDelay: BN,
 }
 type Checkpoint = { owner: Variant, phase: Variant, transition: BN, batch: BN, cycle: BN }
@@ -25,6 +25,7 @@ export type Proposal = GovernanceProposal & {
   deadlineCycle: BN, votingCycle: BN, executionMode: Variant, yesVotes: number, noVotes: number,
   voteThreshold: number, targetIsVoter: boolean,
   terms: {
+    tally?: { completed: number, available: BN, nextMember: PublicKey | null, turnoutBps: number },
     group: Variant, policy: { deferCycles: number | null },
     runtime: { firstEligible: BN | null, transition: BN, expiry: BN, disposition: Variant },
   },
@@ -59,6 +60,7 @@ export type RolloverProgram = {
     testRollCycle(expected: Checkpoint): Method
     attemptAutomation(expected: Checkpoint): Method
     indexRolloverProposals(page: BN): Method
+    tallyProposalCycle(page: BN, cursor: BN, expected: Checkpoint): Method
     scanRolloverWithdrawals(page: BN, cursor: BN, expected: Checkpoint): Method
     recordWithdrawalFailure(expected: Checkpoint): Method
   }

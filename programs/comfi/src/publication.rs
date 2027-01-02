@@ -133,6 +133,7 @@ impl Published {
             );
             // Ballots are committed independently while the successor is in flight.
             staged.ballot = pool.ballot;
+            staged.closure_tally = pool.closure_tally;
             pool.set_inner(staged);
             tail.copy_from_slice(&p.staged_pool[Pool::BASE_SPACE..]);
         }
@@ -162,6 +163,7 @@ impl Published {
                 self.root.cumulative_benefit_per_member = pool.cumulative_benefit_per_member;
             }
             self.root.ballot = pool.ballot;
+            self.root.closure_tally = pool.closure_tally;
             self.root.next_proposal_id = pool.next_proposal_id;
             self.root.pending_approvals = pool.pending_approvals;
             let info = pool.to_account_info();
@@ -175,6 +177,9 @@ impl Published {
             return Ok(());
         }
         self.verify(pool, p, c)?;
+        if pool.closure_tally.duration != 0 {
+            pool.publish_choices(self.root.electorate, Clock::get()?.unix_timestamp)?;
+        }
         // Automatic closure already tallied the staged roster. Count it
         // only on publication so recovery cannot inherit a partial cursor.
         if pool.is_closing {

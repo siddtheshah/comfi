@@ -131,7 +131,25 @@ choices and per-cycle counting. Closure uses its own timed intervals and
 eligibility rules. A 10% veto against cumulative available VTC replaces
 the ordinary quorum and approval tests. Silence permits closure.
 
-## Open policy decisions before implementation
+## Fresh deployment implementation (V4)
+
+The provisional policy uses 6,000 bps turnout with no separate absolute
+minimum. Each proposal stores this rate and its approval rate at creation.
+A strict YES majority and the action floors still apply. Changes to policy
+need governance review before deployment.
+
+The keeper calls `tally_proposal_cycle` before resolving each active
+proposal. Each transaction follows at most eight published member links
+and supplies the matching receipt PDA even for abstentions. A missing
+cycle or incomplete cursor prevents resolution. This costs up to
+ceil(members / 8) additional transactions per voting proposal per cycle
+(one for an empty roster). The pool creation cap is floor((2³² − 1) / 366)
+to keep existing YES and NO fields representable.
+
+Run `bash scripts/adr11-localnet.sh funding vtc` after the testing build to
+exercise revisions, carry-forward and closure finalization.
+
+## Policy questions for deployment
 
 - Specify where proposal turnout is configured, whether an absolute member
   minimum also applies, and whether rates freeze at opening or follow each

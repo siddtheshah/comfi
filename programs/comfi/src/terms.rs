@@ -30,6 +30,7 @@ pub struct ProposalTerms {
     pub target_version: u64,
     pub config_mask: u16,
     pub runtime: crate::ExecutionRecord,
+    pub tally: crate::CycleTally,
 }
 
 impl ExecutionPolicy {
@@ -43,7 +44,7 @@ impl ExecutionPolicy {
 }
 
 impl ProposalTerms {
-    pub(crate) const SPACE: usize = 1 + 1 + 3 + 3 + 8 + 8 + 2 + crate::ExecutionRecord::SPACE;
+    pub(crate) const SPACE: usize = 1 + 1 + 3 + 3 + 8 + 8 + 2 + crate::ExecutionRecord::SPACE + crate::CycleTally::SPACE;
 
     pub(crate) fn bind(
         pool: &Pool,
@@ -104,6 +105,7 @@ impl ProposalTerms {
             target_version,
             config_mask,
             runtime: Default::default(),
+            tally: crate::CycleTally::new(),
         })
     }
 
@@ -476,7 +478,7 @@ mod tests {
         p.action_binding = Some(Pubkey::new_unique());
         let mut data = vec![];
         p.try_serialize(&mut data)?;
-        assert_eq!(data.len() + 4 * 8, Proposal::SPACE); // four empty Option<u64> links
+        assert_eq!(data.len() + 4 * 8 + 32, Proposal::SPACE); // empty runtime links and tally cursor
         assert_eq!(Proposal::try_deserialize(&mut &data[..])?.terms, terms);
         Ok(())
     }

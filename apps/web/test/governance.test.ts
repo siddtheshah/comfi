@@ -562,3 +562,20 @@ test('proposal and withdrawal decoders require current allocations and retain AD
   assert.throws(() => decodeProposal(proposalAddress, bytes.subarray(0, 234)), { message: 'Truncated or unsupported Proposal account' })
   assert.throws(() => decodeWithdrawal(proposalAddress, withdrawalBytes().subarray(0, 217)), { message: 'Truncated or unsupported WithdrawalRequest account' })
 })
+
+test('standing votes can change sides and cannot finalize on incomplete VTC', () => {
+  const s = snapshot()
+  const p = s.proposals[0]
+  p.terms.tally = { available: 3, completed: 1, nextMember: null, turnoutBps: 6000 }
+  p.executionMode = 'threshold_met'
+  s.receipts = [{ proposal: p.address, voter: memberAddress, approve: true }]
+  const vote = (approve: boolean) => buildGovernanceTransaction(programId, creator, s, { kind: 'vote', proposal: p, approve })
+  assert.throws(() => vote(true), /already voted/)
+  assert.equal(vote(false).instructions[0].data[8], 0)
+  s.pool.currentCycle = 11n
+  assert.equal(proposalEligibility(s.pool, p, s.now).canFinalize, false)
+  p.terms.tally.completed = 2
+  assert.equal(proposalEligibility(s.pool, p, s.now).passed, true)
+  p.terms.tally.available = 1
+  assert.throws(() => proposalEligibility(s.pool, p, s.now), /Invalid proposal tally/)
+})

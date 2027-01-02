@@ -157,6 +157,14 @@ export function calculateRequiredVotes(pool: any, proposal: any): number {
     thresholdBps = Math.max(thresholdBps, 5001)
   }
 
+  if (proposal.terms?.tally) {
+    const cast = proposal.yesVotes + proposal.noVotes
+    const { available, turnoutBps } = proposal.terms.tally
+    if (!Number.isSafeInteger(cast) || cast < 0 || !BN.isBN(available) || available.lt(new BN(cast)) ||
+        !Number.isInteger(turnoutBps) || turnoutBps < 1 || turnoutBps > 10000) throw new Error('Invalid proposal tally')
+    return Math.ceil(cast * thresholdBps / 10000)
+  }
+
   const fundedMemberCount = Number(pool.fundedMemberCount ?? pool.funded_member_count ?? 0)
   const memberCount = Number(pool.memberCount ?? pool.member_count ?? 0)
 
@@ -192,6 +200,12 @@ export function isProposalPassed(pool: any, proposal: any): boolean {
   const hasElectorate = isClosePoolAction(proposal.action) || governanceVoterCount(pool) > 0
   const yesVotes = Number(proposal.yesVotes ?? proposal.yes_votes ?? 0)
   const noVotes = Number(proposal.noVotes ?? proposal.no_votes ?? 0)
+  const tally = proposal.terms?.tally
+  if (tally) {
+    return !tally.nextMember && proposal.votingCycle.addn(tally.completed).eq(proposal.deadlineCycle.addn(1))
+      && new BN(yesVotes + noVotes).muln(10000).gte(tally.available.muln(tally.turnoutBps))
+      && yesVotes >= required && yesVotes > noVotes
+  }
   return hasElectorate && yesVotes >= required && yesVotes > noVotes
 }
 
@@ -210,6 +224,10 @@ export function shouldResolveProposal(pool: any, proposal: any, currentCycle: BN
   if (!isVotingActive) return false
 
   const isDeadline = currentCycle.gte(new BN(deadlineCycle.toString()))
+  if (proposal.terms?.tally) {
+    const t = proposal.terms.tally
+    return isDeadline && !t.nextMember && proposal.votingCycle.addn(t.completed).eq(proposal.deadlineCycle.addn(1))
+  }
   const mode = parseExecutionMode(proposal.executionMode ?? proposal.execution_mode)
   const passed = isProposalPassed(pool, proposal)
 
@@ -490,8 +508,8 @@ export async function crankBoundary(
 async function earlierProposals(proposal: any) {
   if (proposal.terms.group.budget) throw new Error('Budget changes require collective acceptance at rollover')
   const info = await connection.getAccountInfo(proposal.pool, 'confirmed')
-  if (!info?.owner.equals(programId) || info.data.length !== 825) throw new Error('Missing pool edit history')
-  const first = info.data.readBigUInt64LE(817)
+  if (!info?.owner.equals(programId) || ![825, 905].includes(info.data.length)) throw new Error('Missing pool edit history')
+  const first = info.data.readBigUInt64LE(info.data.length - 8)
   const count = BigInt(proposal.id.toString()) - first
   if (count < 0n || count > 18n) throw new Error('Proposal requires ordered rollover execution')
   return Array.from({ length: Number(count) }, (_, i) => ({

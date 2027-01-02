@@ -187,13 +187,14 @@ export function GovernanceView({ address }: { address: string }) {
               {blocked && !isBudgetProposal(p) && p.state === 'Executable' && <p>{proof}</p>}
               {isAutomationProposalKind(p.action.kind) && <AutomationProposalDetails pool={address} action={p.action} />}
               <p>Proposal <CopyAddress address={p.address} label="proposal address" /></p>
+              {p.terms.tally && <p>{p.yesVotes + p.noVotes} of {p.terms.tally.available} available VTC cast · {p.terms.tally.turnoutBps / 100}% turnout required · {p.terms.tally.completed} cycles counted</p>}
               <p>YES {p.yesVotes} · NO {p.noVotes}{eligibility.required !== undefined && ` · ${eligibility.required} YES required, with more YES than NO`}</p>
               {eligibility.required === undefined && eligibility.status === 'Open' && <p>The deadline cycle’s electorate was unavailable.</p>}
-              <p>Voting cycles {p.votingCycle.toString()}–{p.deadlineCycle.toString()} · Current cycle {snapshot.pool.currentCycle.toString()} · {p.executionMode === 'threshold_met' ? 'Finalize when threshold is met or after deadline' : 'Finalize after deadline cycle'}</p>
+              <p>Voting cycles {p.votingCycle.toString()}–{p.deadlineCycle.toString()} · Current cycle {snapshot.pool.currentCycle.toString()} · {!p.terms.tally && p.executionMode === 'threshold_met' ? 'Finalize when threshold is met or after deadline' : 'Finalize after deadline cycle'}</p>
               {!isBudgetProposal(p) && action.kind !== 'ClosePool' && p.state === 'Executable' && <p>Execution from cycle {p.executableCycle.toString()} and {new Date(Number(p.executableAfter) * 1000).toLocaleString()} · {eligibility.canExecute && !blocked ? 'Ready' : 'Waiting for delay or pool eligibility'}</p>}
               {!eligibility.cycleCurrent && <p className="pool-warning">Cycle rollover is required before governance transactions.</p>}
               <div className="governance-actions">
-                <button className="outline" disabled={busy || !canSign || !eligibility.canVote || !power.eligible || voted} onClick={() => setVote(p)}>{voted ? 'Already voted' : 'Vote'}</button>
+                <button className="outline" disabled={busy || !canSign || !eligibility.canVote || !power.eligible || (voted && !p.terms.tally)} onClick={() => setVote(p)}>{voted ? (p.terms.tally ? 'Change vote' : 'Already voted') : 'Vote'}</button>
                 {action.kind !== 'ClosePool' && <button className="outline" disabled={busy || !canSign || !eligibility.canFinalize} onClick={() => void transact({ kind: 'finalize', proposal: p })}>Finalize result</button>}
                 {!isBudgetProposal(p) && <button className="primary" disabled={busy || !canSign || blocked || !eligibility.canExecute} onClick={() => void transact({ kind: 'execute', proposal: p })}>{action.kind === 'ClosePool' ? 'Resolve legacy closure' : 'Execute proposal'}</button>}
               </div>

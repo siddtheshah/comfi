@@ -93,6 +93,7 @@ pub struct RolloverProgress {
     pub budget_expected: u64,
     pub outstanding_amount: u64,
     pub outstanding_requests: u64,
+    pub tally_batches: u64,
 }
 
 impl RolloverProgress {
@@ -203,6 +204,7 @@ impl RolloverProgress {
             RolloverPhase::Proposals
         };
         self.scan_cursor = 0;
+        self.tally_batches = 0;
         self.withdrawal_reserve = 0;
         self.failed_requests = 0;
         self.failed_amount = 0;
@@ -512,6 +514,7 @@ pub(crate) fn scan_batch<'info>(
     page: u64,
     cursor: u64,
     expected: crate::Checkpoint,
+    tally: bool,
 ) -> Result<()> {
     let phase = RolloverPhase::Proposals;
     let pool = &mut ctx.accounts.pool;
@@ -586,6 +589,15 @@ pub(crate) fn scan_batch<'info>(
             .ids
             .get((index % RolloverInventory::CAPACITY) as usize)
             .ok_or(ComfiError::InvalidRolloverProgress)?;
+        if tally {
+            let mut proposal = read_proposal(info, pool.key())?;
+            require!(proposal.id == expected && matches!(proposal.state, ProposalState::Open | ProposalState::Queued),
+                ComfiError::InvalidRolloverProposal);
+            proposal.tally_batch(*info.key, pool, accounts.as_slice())?;
+            proposal.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
+            progress.tally_batches = progress.tally_batches.checked_add(1).ok_or(ComfiError::MathOverflow)?;
+            return ctx.accounts.control.checkpoint(pool, progress);
+        }
         let (mut proposal, open) = progress.scan_vote(info, expected, &mut accounts)?;
         if proposal.action == ProposalAction::ClosePool && proposal.state == ProposalState::Executable {
             // Legacy approval queues immediately. Its delay governs refunds,
@@ -688,6 +700,9 @@ impl RolloverProgress {
             ComfiError::InvalidRolloverProposal
         );
         let open = matches!(proposal.state, ProposalState::Open | ProposalState::Queued);
+        if open && proposal.action != ProposalAction::ClosePool {
+            require!(proposal.counted_through(self.ending_cycle)?, ComfiError::InvalidCycleElectorate);
+        }
         let installation = if open {
             if let Some(key) = proposal.action.governed_installation() {
                 let inst = accounts
@@ -701,8 +716,8 @@ impl RolloverProgress {
         } else {
             None
         };
-        // A lock can outlast the voting window. Once unlocked, use the
-        // saved deadline electorate rather than today's membership.
+        // Preserve the historical account suffix for legacy close proposals.
+        // Ordinary proposals use only their own completed tally.
         let electorate = if open && proposal.deadline_cycle < self.ending_cycle {
             let history = accounts.next().ok_or(ComfiError::InvalidCycleElectorate)?;
             crate::pool::pool_handlers::deadline_electorate(
@@ -762,6 +777,7 @@ impl RolloverProgress {
         electorate: Option<VotingElectorate>,
     ) -> Result<bool> {
         if self.ending_cycle < proposal.voting_cycle
+            || (proposal.action != ProposalAction::ClosePool && self.ending_cycle < proposal.deadline_cycle)
             || (self.locked && proposal.action != ProposalAction::ClosePool)
         {
             return Ok(false);

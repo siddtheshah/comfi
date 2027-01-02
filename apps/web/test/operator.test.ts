@@ -106,3 +106,25 @@ test('proposal creation binds the request and finite execution terms and supplie
   s.proposals[0] = {...later, id:0n}
   assert.equal(standaloneProof(s, later), 'Resolve earlier proposal #0 first')
 })
+
+test('closure revisions sign the receipt revision and use current published eligibility', async () => {
+  const s = await snapshot()
+  const pool = operatorRecords(false, true).pool
+  s.pool = poolFromAccount(poolAddress, pool.toString('base64'), '100000000')
+  const action = { kind: 'vote_closure', sequence: 2n, approve: false } as const
+  const prior = { ...s.operator.ballot!, wallet: creator, approve: true, revision: 2n }
+  s.operator.votes.push(prior)
+  const ix = buildOperatorTransaction(programId, creator, s, action).instructions[0]
+  assert.deepEqual(ix.data.subarray(0, 8), createHash('sha256').update('global:revise_closure').digest().subarray(0, 8))
+  assert.equal(ix.data.readBigUInt64LE(9), 2n)
+  assert(ix.keys[3].isWritable)
+  prior.revision = 0n
+  assert.throws(() => buildOperatorTransaction(programId, creator, s, action), /Missing closure revision/)
+  s.members[0].status = 'Exited'
+  assert.equal(closureState(s, creator).canVote, false)
+  s.operator.ballot!.result = 'Lost'
+  s.operator.ballot!.nominator = creator
+  assert.equal(closureState(s, creator).canOpen, false)
+  s.operator.ballot!.nominator = proposalAddress
+  assert.equal(closureState(s, creator).canOpen, true)
+})
