@@ -85,6 +85,27 @@ rates these are exactly turnout over available VTC and agreement over cast
 VTC. Preserve action-specific approval floors and the existing strict
 yes majority as additional safeguards pending the policy decisions below.
 
+### Early rejection (V5)
+
+After a complete ordinary proposal tally at an unlocked rollover, let
+R = (deadline cycle − ending cycle) × pool member cap. Before the deadline,
+test the same passage rules with R added to available, cast and YES votes.
+Keep NO unchanged. Reject immediately if this projection fails. Otherwise
+leave the proposal open, even in threshold-met mode. Never write projected
+votes to the tally. Locked pools defer resolution as before. Closure ballots
+retain their separate rules.
+
+This is a conservative upper bound. Turning a future abstention or NO into
+YES cannot hurt any test. Adding another eligible YES increases both
+numerators and denominators equally, so neither ratio can decrease.
+The fixed cap covers new members and restored eligibility. Using today's
+funded count could reject a winning proposal. Some pools may never fill
+all seats, so rejection may come later than the first practical obstacle.
+
+For example, with one seat and four cycles, two silent cycles leave at
+most 2/4 turnout, below 60%. Two NO votes leave at most 2/4 approval.
+One NO can still recover to 3/4 YES and pass a 66.67% floor.
+
 ### Worked examples
 
 With five eligible members throughout, 60% turnout requires nine of 15 VTC.
@@ -146,8 +167,11 @@ ceil(members / 8) additional transactions per voting proposal per cycle
 (one for an empty roster). The pool creation cap is floor((2³² − 1) / 366)
 to keep existing YES and NO fields representable.
 
-Run `bash scripts/adr11-localnet.sh funding vtc` after the testing build to
-exercise revisions, carry-forward and closure finalization.
+Run `npm run test:voting` for the Rust suite (including exhaustive small-pool
+continuations), fresh testing builds and an isolated validator. The scenario
+checks early turnout and approval rejection, frozen tallies, refusal of a
+late revision, recovery through standing votes and closure finalization.
+With fresh binaries, rerun just `bash scripts/adr11-localnet.sh funding vtc`.
 
 ## Policy questions for deployment
 

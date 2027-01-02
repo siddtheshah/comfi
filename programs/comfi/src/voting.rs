@@ -39,18 +39,34 @@ impl Proposal {
             self.counted_through(self.deadline_cycle)?,
             ComfiError::InvalidCycleElectorate
         );
+        self.passes_with_future_yes(0)
+    }
+
+    // Every remaining seat voting YES maximizes both turnout and approval.
+    // Use the immutable cap: funding, membership and eligibility can all change.
+    pub(crate) fn can_still_pass(&self, cycle: u64, member_cap: u32) -> Result<bool> {
+        require!(
+            self.voting_cycle <= cycle && cycle < self.deadline_cycle
+                && self.counted_through(cycle)?,
+            ComfiError::InvalidCycleElectorate
+        );
+        let remaining = u128::from(self.deadline_cycle - cycle) * u128::from(member_cap);
+        self.passes_with_future_yes(remaining)
+    }
+
+    fn passes_with_future_yes(&self, future: u128) -> Result<bool> {
         let t = self.terms.tally;
         require!(
             (1..=10000).contains(&t.turnout_bps),
             ComfiError::InvalidVoteThreshold
         );
-        let yes = u128::from(self.yes_votes);
+        let yes = u128::from(self.yes_votes) + future;
         let cast = yes + u128::from(self.no_votes);
-        let available = u128::from(t.available);
+        let available = u128::from(t.available) + future;
         require!(cast <= available, ComfiError::InvalidCycleElectorate);
-        // u64 capacity, u32 votes and bounded bps fit exactly in u128.
+        // Even u64 cycles × u32 seats plus u64 capacity times 10,000 fits u128.
         Ok(available > 0
-            && self.yes_votes > self.no_votes
+            && yes > u128::from(self.no_votes)
             && cast * 10000 >= available * u128::from(t.turnout_bps)
             && yes * 10000 >= cast * u128::from(self.approval_bps()?))
     }

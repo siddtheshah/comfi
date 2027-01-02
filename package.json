@@ -12,6 +12,7 @@
     "build": "npm run build --workspace=@comfi/web",
     "test": "npm run test:user-account && npm run test:localnet-tools && npm run test:localnet-authority && npm run test --workspaces --if-present && node --test scripts/adr11-compatibility.test.mjs scripts/adr12-inventory.test.mjs",
     "check:idl": "cmp target/idl/comfi.json fixtures/adr11/comfi.json",
+    "test:voting": "bash scripts/test-voting.sh",
     "test:localnet:upgrades": "bash scripts/localnet-upgrades/run.sh",
     "test:localnet-tools": "bash scripts/test-localnet-tools.sh",
     "test:localnet-authority": "node --test scripts/localnet-authority.test.mjs",

@@ -59,11 +59,11 @@ async function scenario(name) {
     global, pool, member, vault, memberWallet: wallet, sourceUsdc: source,
   }).rpc()
   await program.methods.createPool({
-    memberCap: 3, minimumDeposit: units(1), memberObligationAmount: obligation, initialDeposit: obligation,
+    memberCap: voting ? 1 : 3, minimumDeposit: units(1), memberObligationAmount: obligation, initialDeposit: obligation,
     enrollmentFee: units(1), voteThreshold: 5001, votingPeriodSeconds: new BN(60), timelockSeconds: new BN(0),
     cycleDurationSeconds: new BN(voting ? 8 : 86400), creatorAliasHash: zeros, creatorEncryptionPublicKey: zeros,
     closureTiming: { cycles: new BN(voting ? 3 : 1), notice: new BN(0) }, testingEnabled: true,
-    spenderLimitDeadlineCycles: new BN(voting ? 3 : 1), withdrawalDeadlineCycles: new BN(1), configModificationDeadlineCycles: new BN(1),
+    spenderLimitDeadlineCycles: new BN(voting ? 4 : 1), withdrawalDeadlineCycles: new BN(1), configModificationDeadlineCycles: new BN(1),
     spenderLimitExecutionMode: { onDeadline: {} }, withdrawalExecutionMode: { onDeadline: {} },
     configModificationExecutionMode: { onDeadline: {} },
   }).accounts({ global, pool, vault, usdcMint: mint, creator: wallet, creatorMember: member,
@@ -71,22 +71,34 @@ async function scenario(name) {
   return async () => {
     const proposer = proposal => ({ pool, proposer: member, proposerWallet: wallet, proposal })
     if (voting) {
-      const proposal = pda('proposal', pool, 0)
-      await program.methods.createProposal({ setSpenderLimit: { member, cap: units(1) } })
-        .accounts(proposer(proposal)).remainingAccounts([meta(member)]).rpc()
-      const vote = approve => program.methods.vote(approve).accounts({
+      const proposals = [0, 1, 2].map(id => pda('proposal', pool, id))
+      const [opposed, silent, revised] = proposals
+      for (const [i, proposal] of proposals.entries()) {
+        await program.methods.createProposal({ setSpenderLimit: { member, cap: units(i + 1) } })
+          .accounts(proposer(proposal)).remainingAccounts([meta(member)]).rpc()
+      }
+      const vote = (proposal, approve) => program.methods.vote(approve).accounts({
         pool, proposal, voter: member, voterWallet: wallet, receipt: pda('vote', proposal, member),
       }).rpc()
-      for (let i = 0; i <= 3; i++) {
-        if (i === 1) await vote(true)
-        if (i === 2) await vote(false)
+      for (let i = 0; i <= 4; i++) {
+        if (i === 1) {
+          await vote(opposed, false)
+          await vote(revised, false)
+        }
+        if (i === 2) await vote(revised, true)
+        if (i === 3) await assert.rejects(vote(opposed, true), /ProposalNotOpen/)
         await deposit()
         await roll()
-        const p = await program.account.proposal.fetch(proposal)
-        assert.deepEqual([p.terms.tally.completed, p.terms.tally.available.toNumber(), p.yesVotes, p.noVotes],
-          [i, i, Number(i > 0), Math.max(0, i - 1)])
+        const [no, abstain, recover] = await program.account.proposal.fetchMultiple(proposals)
+        const totals = p => [p.terms.tally.completed, p.terms.tally.available.toNumber(), p.yesVotes, p.noVotes]
+        // At halfway even two future YES cannot fix 0/2 approval or 0/2 turnout.
+        const settled = Math.min(i, 2)
+        assert.deepEqual(totals(no), [settled, settled, 0, settled])
+        assert.deepEqual(totals(abstain), [settled, settled, 0, 0])
+        for (const p of [no, abstain]) assert.equal(variant(p.state) === 'rejected', i >= 2)
+        assert.deepEqual(totals(recover), [i, i, Math.max(0, i - 1), Number(i > 0)])
+        if (i > 0) assert.equal(variant(recover.state), i === 4 ? 'executable' : 'open')
       }
-      assert((await program.account.proposal.fetch(proposal)).state.rejected)
       await operator.ballotAction('open')
       await operator.ballotAction('reject')
       await assert.rejects(operator.ballotAction('reject'), /Closure choice already recorded/)
@@ -101,7 +113,7 @@ async function scenario(name) {
       await program.methods.finalizeClosureBallot().accounts({ pool, control, ballot, signer: other.publicKey }).signers([other]).rpc()
       const result = await program.account.closureBallot.fetch(ballot)
       assert(result.result.won && result.denominator.eqn(3) && result.yes.eqn(3) && result.no.isZero())
-      console.log('Ordinary 1 YES / 2 NO, closure 3 YES, stale revision rejected, permissionless finalization')
+      console.log('Early rejection on approval and turnout, revised 3 YES / 1 NO passed at deadline, closure 3 YES, stale revision rejected, permissionless finalization')
       return
     }
     if (name === 'pages') {

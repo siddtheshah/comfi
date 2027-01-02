@@ -8214,8 +8214,8 @@ pub(crate) mod tests {
         let mut progress = RolloverProgress { next_unindexed: 3, ..Default::default() };
         progress.begin_or_resume(pool_key, &pool, 0, 1000).unwrap();
         for _ in 0..2 {
-            progress.scan_vote(&acc_spend, 1, &mut [].iter()).unwrap();
-            progress.scan_vote(&acc_close, 2, &mut [].iter()).unwrap();
+            progress.scan_vote(&acc_spend, 1, 10, &mut [].iter()).unwrap();
+            progress.scan_vote(&acc_close, 2, 10, &mut [].iter()).unwrap();
             assert_eq!(progress.pending_operations, 1);
         }
 
@@ -8251,7 +8251,7 @@ pub(crate) mod tests {
             proposal.try_serialize(&mut &mut data[..]).unwrap();
             let mut lamports = 0;
             let account = AccountInfo::new(key, false, true, &mut lamports, &mut data, owner, false);
-            let result = progress.scan_vote(&account, 1, &mut [].iter()).map(|_| ());
+            let result = progress.scan_vote(&account, 1, 10, &mut [].iter()).map(|_| ());
             assert_eq!(result.unwrap_err(), ComfiError::InvalidRolloverProposal.into());
             assert_eq!(Proposal::try_deserialize(&mut &data[..]).unwrap().state, ProposalState::Open);
         }
@@ -10792,6 +10792,67 @@ pub(crate) mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
+    fn early_rejection_matches_exhaustive_small_pool_completions() -> Result<()> {
+        let mut p = deadline_proposal(Pubkey::new_unique(), 7, 0);
+        p.terms.tally.completed = 2;
+        for cap in 1..=4u32 {
+            for remaining in 1..=3u32 {
+                p.deadline_cycle = 8 + u64::from(remaining);
+                for (turnout, approval) in [(6000, 5001), (6000, 6667), (10000, 10000), (5000, 7500)] {
+                    p.vote_threshold = approval;
+                    p.terms.tally.turnout_bps = turnout;
+                    for available in 0..=2 * cap {
+                        p.terms.tally.available = available.into();
+                        for yes in 0..=available {
+                            for no in 0..=available - yes {
+                                p.yes_votes = yes;
+                                p.no_votes = no;
+                                // Enumerate every aggregate future electorate, turnout and split.
+                                let possible = (0..=remaining * cap).any(|extra| {
+                                    (0..=extra).any(|cast| {
+                                        (0..=cast).any(|agree| {
+                                            let y = yes + agree;
+                                            let n = no + cast - agree;
+                                            y > n
+                                                && (y + n) * 10000 >= (available + extra) * u32::from(turnout)
+                                                && y * 10000 >= (y + n) * u32::from(approval)
+                                        })
+                                    })
+                                });
+                                assert_eq!(p.can_still_pass(8, cap)?, possible,
+                                    "cap={cap} remaining={remaining} available={available} yes={yes} no={no} turnout={turnout} approval={approval}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn early_rejection_requires_complete_tallies_and_respects_floors_and_growth() -> Result<()> {
+        let mut p = deadline_proposal(Pubkey::new_unique(), 1, 0);
+        p.deadline_cycle = 3;
+        p.terms.tally.available = 1;
+        p.no_votes = 1;
+        p.action = ProposalAction::SetSpenderLimit { member: Pubkey::new_unique(), cap: 1 };
+        // Two YES out of three falls just short of the 6667 bps action floor.
+        assert!(!p.can_still_pass(2, 2)?);
+        assert!(p.can_still_pass(2, 3)?);
+        assert_eq!(p.can_still_pass(1, 3).unwrap_err(), ComfiError::InvalidCycleElectorate.into());
+        p.terms.tally.next_member = Some(Pubkey::new_unique());
+        assert_eq!(p.can_still_pass(2, 3).unwrap_err(), ComfiError::InvalidCycleElectorate.into());
+        p.terms.tally.next_member = None;
+        p.terms.tally.available = 0;
+        assert_eq!(p.can_still_pass(2, 3).unwrap_err(), ComfiError::InvalidCycleElectorate.into());
+        p.terms.tally.available = 1;
+        p.terms.tally.turnout_bps = 0;
+        assert_eq!(p.can_still_pass(2, 3).unwrap_err(), ComfiError::InvalidVoteThreshold.into());
+        Ok(())
+    }
+
+    #[test]
     fn voting_requires_complete_cycles_turnout_majority_and_approval() -> Result<()> {
         let mut p = deadline_proposal(Pubkey::new_unique(), 1, 8);
         p.deadline_cycle = 3;
@@ -10934,7 +10995,7 @@ pub(crate) mod tests {
         let account = AccountInfo::new(&key, false, true, &mut lamports, &mut data, &crate::ID, false);
         let mut progress = RolloverProgress { pool, upper_bound: 2, ending_cycle: 2, ..Default::default() };
         for extras in [&[][..], std::slice::from_ref(&account)] {
-            let result = progress.scan_vote(&account, 1, &mut extras.iter()).map(|_| ());
+            let result = progress.scan_vote(&account, 1, 10, &mut extras.iter()).map(|_| ());
             assert_eq!(result.unwrap_err(), ComfiError::InvalidAutomationInstallation.into());
             assert_eq!(progress.pending_operations, 0);
         }
@@ -11371,7 +11432,7 @@ pub(crate) mod tests {
                 pool.next_proposal_id = 2;
                 let mut progress = RolloverProgress { next_unindexed: 2, ..Default::default() };
                 progress.begin_or_resume(pool_key, &pool, 0, 1000).unwrap();
-                progress.scan_vote(&proposal_account, proposal.id, &mut [].iter()).unwrap();
+                progress.scan_vote(&proposal_account, proposal.id, 10, &mut [].iter()).unwrap();
                 pool_handlers::start_cycle_rollover(&mut pool, &mut snapshot, &progress, 1, 1000).unwrap();
                 if split {
                     pool_handlers::finish_cycle_rollover(
@@ -11803,7 +11864,7 @@ pub(crate) mod tests {
         let mut progress = RolloverProgress {
             pool, ending_cycle: 5, upper_bound: 2, governance_voters: 1, ..Default::default()
         };
-        assert_eq!(progress.scan_vote(&account, 1, &mut [].iter()).err().unwrap(),
+        assert_eq!(progress.scan_vote(&account, 1, 10, &mut [].iter()).err().unwrap(),
             ComfiError::InvalidCycleElectorate.into());
         let (address, _) = Pubkey::find_program_address(
             &[CycleElectorate::SEED, pool.as_ref(), &2u64.to_le_bytes()], &crate::ID,
@@ -11815,7 +11876,7 @@ pub(crate) mod tests {
         snapshot.try_serialize(&mut data)?;
         let mut lamports = 1;
         let history = AccountInfo::new(&address, false, false, &mut lamports, &mut data, &crate::ID, false);
-        let (resolved, _) = progress.scan_vote(&account, 1, &mut [history].iter())?;
+        let (resolved, _) = progress.scan_vote(&account, 1, 10, &mut [history].iter())?;
         assert_eq!(resolved.state, ProposalState::Rejected);
         assert_eq!(progress.pending_operations, 1);
         Ok(())

@@ -598,7 +598,7 @@ pub(crate) fn scan_batch<'info>(
             progress.tally_batches = progress.tally_batches.checked_add(1).ok_or(ComfiError::MathOverflow)?;
             return ctx.accounts.control.checkpoint(pool, progress);
         }
-        let (mut proposal, open) = progress.scan_vote(info, expected, &mut accounts)?;
+        let (mut proposal, open) = progress.scan_vote(info, expected, pool.member_cap, &mut accounts)?;
         if proposal.action == ProposalAction::ClosePool && proposal.state == ProposalState::Executable {
             // Legacy approval queues immediately. Its delay governs refunds,
             // never whether the winning request can acquire the lock.
@@ -692,6 +692,7 @@ impl RolloverProgress {
         &mut self,
         info: &AccountInfo<'info>,
         expected: u64,
+        member_cap: u32,
         accounts: &mut std::slice::Iter<'_, AccountInfo<'info>>,
     ) -> Result<(Proposal, bool)> {
         let mut proposal = read_proposal(info, self.pool)?;
@@ -729,7 +730,7 @@ impl RolloverProgress {
                 closure_voters: self.closure_voters,
             })
         };
-        if open && self.resolve(&mut proposal, installation, electorate)? {
+        if open && self.resolve(&mut proposal, installation, electorate, member_cap)? {
             proposal.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])?;
             self.pending_operations = self
                 .pending_operations
@@ -775,21 +776,28 @@ impl RolloverProgress {
         proposal: &mut Proposal,
         installation: Option<&AccountInfo>,
         electorate: Option<VotingElectorate>,
+        member_cap: u32,
     ) -> Result<bool> {
-        if self.ending_cycle < proposal.voting_cycle
-            || (proposal.action != ProposalAction::ClosePool && self.ending_cycle < proposal.deadline_cycle)
-            || (self.locked && proposal.action != ProposalAction::ClosePool)
-        {
-            return Ok(false);
-        }
-        let passed = proposal.is_passed(electorate)?;
         let legacy = proposal.action == ProposalAction::ClosePool;
-        if self.ending_cycle < proposal.deadline_cycle
-            && !(legacy && self.cutoff >= proposal.deadline)
-            && !(proposal.execution_mode == ExecutionMode::ThresholdMet && passed)
-        {
+        if self.ending_cycle < proposal.voting_cycle || (self.locked && !legacy) {
             return Ok(false);
         }
+        let early = self.ending_cycle < proposal.deadline_cycle;
+        let passed = if early && !legacy {
+            if proposal.can_still_pass(self.ending_cycle, member_cap)? {
+                return Ok(false);
+            }
+            // Use normal rejection cleanup, including installation bookkeeping.
+            false
+        } else {
+            let passed = proposal.is_passed(electorate)?;
+            if early && self.cutoff < proposal.deadline
+                && !(proposal.execution_mode == ExecutionMode::ThresholdMet && passed)
+            {
+                return Ok(false);
+            }
+            passed
+        };
         let delay = if let Some(key) = proposal.action.governed_installation() {
             crate::automation::on_finalize_installation_proposal(
                 self.pool,
