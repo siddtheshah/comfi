@@ -1,5 +1,7 @@
 # ComFi task list
 
+- [ ] [Claimed: Codex-Backlog | Deadline: 2027-01-02T03:05:00Z] Refresh TASKLIST for fresh deployments, outstanding findings, closure nominations, wallet, onboarding, rollover reports and the agent CLI.
+
 ## ADR 0012 implementation scope
 
 - [x] [Completed: Codex-ADR12] **12.00 — Wallet onboarding decision and cleanup plan**. Record ADR 0012, the sponsored enrollment retirement backlog and the fund safety findings from the ADR 0011 review.
