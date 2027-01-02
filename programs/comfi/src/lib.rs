@@ -521,4 +521,8 @@ pub enum ComfiError {
     ClosureNoticePending,
     #[msg("Reconcile the sealed liability journal before distributing closure claims.")]
     ClosureJournalIncomplete,
+    #[msg("A different wallet must nominate closure before this wallet can nominate again.")]
+    RepeatClosureNominator,
+    #[msg("Closure nomination requires positive unrealized benefit.")]
+    NoUnrealizedBenefit,
 }

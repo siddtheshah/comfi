@@ -1,11 +1,11 @@
 # ADR 0013 — Closure nominations and cycle-weighted objections
 
-**Proposed for fresh deployments, 2027-01-02.** This replaces the opening,
+**On-chain rules for fresh deployments, 2027-01-02.** This replaces the opening,
 voting and timing rules in [ADR 0011](0011-rollover-liveness.md#independent-closure-vote-shared-settlement-lock)
 and its [bounds](0011-bounds.md). The shared settlement lock remains in force.
-C1 defines the rules and supplies timing and arithmetic. C2 must still
-replace the affirmative tally and publish weighted voter history. C3 verifies
-settlement and C4 delivers the client flows. Do not deploy the intermediate ballot.
+C2 implements the ballot in [ballot.rs](../src/ballot.rs).
+Settlement verification and client updates remain in C3 and C4. Regenerate
+the IDL and update clients before deployment.
 
 ## Who can nominate
 
@@ -50,23 +50,30 @@ The existing post-decision notice is separate. Creation accepts
 `closureTiming: { cycles, notice }` with notice in seconds. The stored
 duration in seconds is a derived value for readers.
 
-Pin the committed roster version, obligation, weights, total and threshold
-at nomination. Active funded members may object regardless of maturation.
-Count the funded cycle plus whole additional cycles covered by committed
-surplus, capped at N. With positive obligation P, each weight is
-`1 + min(N − 1, floor(S / P))`. Exclude past streaks and future promises.
-For N = 3 and P = 10, surpluses of 9, 10 and 50 give weights 1, 2 and 3.
-This gives prepaid members more influence, bounded by the window.
-When nobody is funded, each active contributor with positive remaining
-contributions gets one recovery vote. Everyone else has zero weight.
+Pin the committed roster version at nomination. Active funded members
+may vote regardless of maturation. When nobody is funded, use active
+contributors with positive remaining contributions. Freeze W as the number
+of eligible people multiplied by N, the maximum number of person-cycle
+votes. Later changes to funding, membership or cycle length cannot change
+this denominator or who can vote.
 
-Maintain the checked u64 sum W of eligible weights alongside the roster
-on every committed change. Build successor weights under successor terms
-during bounded rollover batches and publish atomically. Retain pinned and
-ending weights independently. No roster scan at nomination. Later deposits,
-exits, consumption or changes to funding cannot alter either side of the
-tally. One signed objection per eligible wallet, pool and sequence credits
-its full pinned weight once. Reject duplicates, wrong versions and late votes.
+Use the ordinary [proposal calculation](../src/pool.rs) at the time of voting.
+Each wallet signs once. Its receipt records the accumulated cycle weight
+
+`min(N, max(funded_cycle_streak, 1 + floor(surplus_amount / member_obligation_amount)))`.
+
+Read the published member and pool terms when the vote is cast. In a
+three-cycle ballot a two-cycle streak gives two units even without surplus.
+One prepaid cycle alongside that streak still gives two. Two prepaid cycles
+give three. Streak and prepayment overlap, so adding them would double
+count cycles. A longer streak is capped at three. Funding changes before
+voting may affect weight, while a recorded receipt is final. There is no
+second signature per cycle or automatic increase after casting.
+
+Preserve pinned and ending eligibility independently through rollover.
+Reject duplicate receipts, unauthorized wallets, wrong versions and late
+votes. The NO tally records weighted objections. YES is optional support
+and cannot override objections. Opening alone creates no voting receipt.
 
 ## Decision and liveness
 
@@ -86,8 +93,8 @@ sole claimant.
 Zero members triggers automatic closure. Otherwise preserve the existing
 consecutive locked-cycle trigger at its configured positive limit, resetting
 on quorum recovery. Neither route needs a nominator or can be vetoed.
-Supersede any live ballot on automatic closure and deduplicate competing
-requests. If no different claimant exists and the trigger is disabled,
+Automatic closure takes priority. Tallying a prior ballot after the seal
+cannot change settlement or restart notice. If no different claimant exists and the trigger is disabled,
 quorum recovers or cycles stall before the limit, the pool can remain open
 until another qualified claimant appears or an automatic condition is met.
 Absence of a second claimant alone cannot override a successful objection.

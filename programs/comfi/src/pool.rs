@@ -1354,6 +1354,33 @@ impl Member {
         self.conferred_contribution().saturating_sub(self.cumulative_benefit_received)
     }
 
+    /// Shared by ordinary proposals and independent closure ballots. A single
+    /// receipt represents at most one unit per voter per voting cycle.
+    pub(crate) fn cycle_vote_weight(&self, pool: &Pool, proposal_cycles: u64) -> u64 {
+        let surplus_cycles = if pool.member_obligation_amount > 0 {
+            self.surplus_amount / pool.member_obligation_amount
+        } else {
+            proposal_cycles
+        };
+        let funded_cycles_available = self
+            .funded_cycle_streak
+            .max(1u64.saturating_add(surplus_cycles));
+        funded_cycles_available.min(proposal_cycles).max(1)
+    }
+
+    /// Evaluate the published image by value, without consuming accrual or surplus.
+    pub(crate) fn can_nominate_closure(mut self, pool: &Pool) -> Result<bool> {
+        require!(self.surplus_amount <= self.total_contributions, ComfiError::InvalidAmount);
+        if self.claimable_surplus_escrow > 0 {
+            return Ok(true);
+        }
+        if self.closure_claimed {
+            return Ok(false);
+        }
+        self.settle_closure_benefit(pool)?;
+        Ok(self.surplus_amount > 0 || self.positive_conferred_claim() > 0)
+    }
+
     fn settle_closure_benefit(&mut self, pool: &Pool) -> Result<()> {
         if pool.current_cycle > self.surplus_cycle {
             let ending_funded = self.is_funded && self.funded_cycle == self.surplus_cycle;
@@ -1604,15 +1631,7 @@ impl Proposal {
             .saturating_sub(self.voting_cycle)
             .saturating_add(1)
             .max(1);
-        let surplus_cycles = if pool.member_obligation_amount > 0 {
-            member.surplus_amount / pool.member_obligation_amount
-        } else {
-            proposal_cycles
-        };
-        let funded_cycles_available = member
-            .funded_cycle_streak
-            .max(1u64.saturating_add(surplus_cycles));
-        funded_cycles_available.min(proposal_cycles).max(1) as u32
+        member.cycle_vote_weight(pool, proposal_cycles) as u32
     }
 
     #[cfg(test)]
@@ -2687,6 +2706,7 @@ pub fn vote(ctx: Context<Vote>, approve: bool) -> Result<()> {
     pool.ensure_cycle_current()?;
     let proposal = &mut ctx.accounts.proposal;
     if proposal.action == ProposalAction::ClosePool {
+        require!(pool.ballot.sequence == 0, ComfiError::InvalidClosureBallot);
         require!(Clock::get()?.unix_timestamp < proposal.deadline, ComfiError::VotingClosed);
     }
     let voter = &mut ctx.accounts.voter;
@@ -2721,20 +2741,7 @@ pub fn vote(ctx: Context<Vote>, approve: bool) -> Result<()> {
     // Enforce invariant: casting a vote always totals any accrued spend benefits against the voter!
     voter.sync_benefit(pool)?;
 
-    let proposal_cycles = proposal
-        .deadline_cycle
-        .saturating_sub(proposal.voting_cycle)
-        .saturating_add(1)
-        .max(1);
-    let surplus_cycles = if pool.member_obligation_amount > 0 {
-        voter.surplus_amount / pool.member_obligation_amount
-    } else {
-        proposal_cycles
-    };
-    let funded_cycles_available = voter
-        .funded_cycle_streak
-        .max(1u64.saturating_add(surplus_cycles));
-    let vote_weight = funded_cycles_available.min(proposal_cycles).max(1) as u32;
+    let vote_weight = proposal.vote_weight_for_member(pool, voter);
 
     if approve {
         proposal.yes_votes = proposal
@@ -2865,6 +2872,7 @@ pub(super) fn execute_close_proposal(
 ) -> Result<()> {
     pool.ensure_not_closing()?;
     require!(proposal.action == ProposalAction::ClosePool, ComfiError::WrongProposalAction);
+    require!(pool.ballot.sequence == 0, ComfiError::InvalidClosureBallot);
     let unfinished = matches!(proposal.state, ProposalState::Open | ProposalState::Queued);
     if unfinished {
         let electorate = finalization_electorate(control.pool, pool, proposal, history)?;

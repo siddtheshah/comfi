@@ -47,13 +47,6 @@ impl ClosureSettings {
         timing.deadline(0)?;
         Ok(timing)
     }
-
-    /// ADR 0013. Only the current funded cycle and fully prepaid cycles count.
-    pub fn funded_objection_weight(self, obligation: u64, surplus: u64) -> Result<u64> {
-        self.validate_cycles()?;
-        require!(obligation > 0, ComfiError::InvalidAmount);
-        Ok(1 + (surplus / obligation).min(self.cycles - 1))
-    }
 }
 
 impl ClosureTiming {
@@ -72,9 +65,13 @@ impl ClosureTiming {
     }
 }
 
+const OBJECTION_BPS: u16 = 1_000;
+
 /// ADR 0013 requires at least one objection, even for an empty electorate.
 pub fn objections_required(total_weight: u64) -> u64 {
-    total_weight.div_ceil(10).max(1)
+    total_weight
+        .div_ceil(10_000 / u64::from(OBJECTION_BPS))
+        .max(1)
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Default)]
@@ -212,8 +209,8 @@ impl Pool {
     }
 }
 
-/// Monotonic yes counts make the first threshold crossing conclusive at W.
-/// Mirror it in the pool to guard even writes without a ballot account.
+/// An unopposed ballot wins at expiry even without a finalizer. Clear the
+/// prospective deadline as soon as objections irrevocably block closure.
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Default)]
 pub struct BallotGuard {
     pub sequence: u64,
@@ -259,6 +256,8 @@ pub struct ClosureBallot {
     pub result: BallotResult,
     pub fallback: bool,
     pub opened_at: i64,
+    pub nominator: Pubkey,
+    pub voting_cycles: u64,
 }
 
 #[account]
@@ -270,6 +269,7 @@ pub struct ClosureVote {
     pub sequence: u64,
     pub wallet: Pubkey,
     pub approve: bool,
+    pub weight: u64,
 }
 
 #[derive(Accounts)]
@@ -343,9 +343,7 @@ impl ClosureBallot {
     }
 
     fn passed(&self) -> bool {
-        let required =
-            (u128::from(self.denominator) * u128::from(self.threshold_bps)).div_ceil(10_000);
-        u128::from(self.yes) >= required
+        self.no < objections_required(self.denominator)
     }
 
     fn finalize(&mut self, now: i64) -> Result<()> {
@@ -369,28 +367,29 @@ impl ClosureBallot {
         bump: u8,
         approve: bool,
         now: i64,
-        eligible: bool,
+        weight: u64,
         pool: &mut Pool,
     ) -> Result<()> {
         require!(
             self.result == BallotResult::Voting && now >= self.opened_at && now < self.deadline,
             ComfiError::VotingClosed
         );
-        require!(eligible, ComfiError::Unauthorized);
+        require!(weight > 0, ComfiError::Unauthorized);
         require!(receipt.schema == 0, ComfiError::DuplicateClosureVote);
         require!(
-            self.yes
-                .checked_add(self.no)
-                .ok_or(ComfiError::MathOverflow)?
-                < self.denominator,
+            weight <= self.voting_cycles
+                && self
+                    .yes
+                    .checked_add(self.no)
+                    .and_then(|total| total.checked_add(weight))
+                    .ok_or(ComfiError::MathOverflow)?
+                    <= self.denominator,
             ComfiError::InvalidClosureBallot
         );
         let count = if approve { &mut self.yes } else { &mut self.no };
-        *count = count.checked_add(1).ok_or(ComfiError::MathOverflow)?;
-        // An outstanding ballot may finish voting after an automatic seal.
-        // Its historical result cannot change the governing closure notice.
-        if !pool.is_closing && self.passed() {
-            pool.ballot.winning_deadline = self.deadline;
+        *count = count.checked_add(weight).ok_or(ComfiError::MathOverflow)?;
+        if !pool.is_closing && !self.passed() {
+            pool.ballot.winning_deadline = 0;
         }
         *receipt = ClosureVote {
             schema: 1,
@@ -399,12 +398,17 @@ impl ClosureBallot {
             sequence: self.sequence,
             wallet,
             approve,
+            weight,
         };
         Ok(())
     }
 }
 
-fn eligibility(voter: &Account<Member>, pool: &Pool, version: u64) -> Result<Eligibility> {
+fn published_voter(
+    voter: &Account<Member>,
+    pool: &Pool,
+    version: u64,
+) -> Result<(Member, Eligibility)> {
     let info = voter.to_account_info();
     let data = info.try_borrow_data()?;
     let published = Member::read_at(&data, pool.current_cycle)?;
@@ -414,18 +418,23 @@ fn eligibility(voter: &Account<Member>, pool: &Pool, version: u64) -> Result<Eli
             && published.bump == voter.bump,
         ComfiError::Unauthorized
     );
-    Ok(VoterHistory::load(&data)?.at(version, Eligibility::of(&published)))
+    let eligibility = VoterHistory::load(&data)?.at(version, Eligibility::of(&published));
+    Ok((published, eligibility))
 }
 
 pub(crate) fn open(ctx: Context<OpenClosureBallot>, sequence: u64) -> Result<()> {
     let a = ctx.accounts;
     let now = Clock::get()?.unix_timestamp;
-    let opener = eligibility(&a.voter, &a.pool, a.pool.electorate.version)?;
+    let (member, _) = published_voter(&a.voter, &a.pool, a.pool.electorate.version)?;
+    require!(
+        member.can_nominate_closure(&a.pool)?,
+        ComfiError::NoUnrealizedBenefit
+    );
     let ballot = open_at(
         &mut a.pool,
         &mut a.control,
         a.previous.as_mut().map(|old| &mut ***old),
-        opener,
+        a.signer.key(),
         sequence,
         ctx.bumps.ballot,
         now,
@@ -438,7 +447,7 @@ fn open_at(
     pool: &mut Pool,
     control: &mut Control,
     previous: Option<&mut ClosureBallot>,
-    opener: Eligibility,
+    opener: Pubkey,
     sequence: u64,
     bump: u8,
     now: i64,
@@ -463,6 +472,10 @@ fn open_at(
             previous.result == BallotResult::Lost,
             ComfiError::ClosurePending
         );
+        require!(
+            previous.nominator != opener,
+            ComfiError::RepeatClosureNominator
+        );
     } else {
         require!(
             control.ballot_sequence == 0,
@@ -476,14 +489,7 @@ fn open_at(
     } else {
         roster.funded
     };
-    require!(
-        roster.version > 0 && denominator > 0 && opener.eligible(fallback),
-        ComfiError::Unauthorized
-    );
-    require!(
-        pool.vote_threshold <= 10_000,
-        ComfiError::InvalidVoteThreshold
-    );
+    require!(roster.version > 0, ComfiError::InvalidClosureBallot);
     let deadline = ClosureSettings {
         cycles: pool.close_deadline_cycles,
         notice: pool.closure_timing.notice,
@@ -496,21 +502,25 @@ fn open_at(
         pool: control.pool,
         sequence,
         roster_version: roster.version,
-        denominator: u64::from(denominator),
+        denominator: u64::from(denominator)
+            .checked_mul(pool.close_deadline_cycles)
+            .ok_or(ComfiError::MathOverflow)?,
         yes: 0,
         no: 0,
         deadline,
         notice_seconds: pool.closure_timing.notice,
-        threshold_bps: pool.vote_threshold.max(5001) as u16,
+        threshold_bps: OBJECTION_BPS,
         result: BallotResult::Voting,
         fallback,
         opened_at: now,
+        nominator: opener,
+        voting_cycles: pool.close_deadline_cycles,
     };
     control.ballot_sequence = sequence;
     pool.ballot = BallotGuard {
         sequence,
         roster_version: roster.version,
-        winning_deadline: 0,
+        winning_deadline: deadline,
         notice_seconds: pool.closure_timing.notice,
     };
     Ok(ballot)
@@ -519,27 +529,45 @@ fn open_at(
 pub(crate) fn vote(ctx: Context<VoteClosure>, approve: bool) -> Result<()> {
     let a = ctx.accounts;
     a.ballot.validate(&a.pool, &a.control)?;
-    a.pool.ballot.check(Clock::get()?.unix_timestamp)?;
-    let eligible =
-        eligibility(&a.voter, &a.pool, a.ballot.roster_version)?.eligible(a.ballot.fallback);
+    let now = Clock::get()?.unix_timestamp;
+    a.pool.ballot.check(now)?;
+    let (member, eligibility) = published_voter(&a.voter, &a.pool, a.ballot.roster_version)?;
+    require!(
+        eligibility.eligible(a.ballot.fallback),
+        ComfiError::Unauthorized
+    );
+    let weight = member.cycle_vote_weight(&a.pool, a.ballot.voting_cycles);
     a.ballot.cast(
         &mut a.receipt,
         a.signer.key(),
         ctx.bumps.receipt,
         approve,
-        Clock::get()?.unix_timestamp,
-        eligible,
+        now,
+        weight,
         &mut a.pool,
     )
 }
 
 pub(crate) fn finalize(ctx: Context<FinalizeClosureBallot>) -> Result<()> {
     let a = ctx.accounts;
-    a.ballot.validate(&a.pool, &a.control)?;
-    let now = Clock::get()?.unix_timestamp;
-    a.ballot.finalize(now)?;
-    if a.ballot.result == BallotResult::Won {
-        a.control.request_closure(&mut a.pool, now)?;
+    finalize_at(
+        &mut a.ballot,
+        &mut a.pool,
+        &mut a.control,
+        Clock::get()?.unix_timestamp,
+    )
+}
+
+fn finalize_at(
+    ballot: &mut ClosureBallot,
+    pool: &mut Pool,
+    control: &mut Control,
+    now: i64,
+) -> Result<()> {
+    ballot.validate(pool, control)?;
+    ballot.finalize(now)?;
+    if ballot.result == BallotResult::Won {
+        control.request_closure(pool, now)?;
     }
     Ok(())
 }
@@ -549,7 +577,11 @@ mod tests {
     use super::*;
     use crate::pool::tests::{create_test_member_data, create_test_pool};
 
-    fn fixture(funded: u32, contributors: u32) -> (Pool, Control, Eligibility) {
+    fn eligibility(voter: &Account<Member>, pool: &Pool, version: u64) -> Result<Eligibility> {
+        Ok(published_voter(voter, pool, version)?.1)
+    }
+
+    fn fixture(funded: u32, contributors: u32) -> (Pool, Control, Pubkey) {
         let mut pool = create_test_pool();
         pool.is_locked = true;
         pool.scanning_withdrawals = true;
@@ -562,26 +594,100 @@ mod tests {
         let mut c = Control::default();
         c.initialize(Pubkey::new_unique(), 3);
         c.owner = crate::TransitionOwner::Rollover;
-        (
-            pool,
-            c,
-            Eligibility {
-                funded: funded != 0,
-                contributor: true,
-            },
-        )
+        (pool, c, Pubkey::new_unique())
     }
 
     #[test]
-    fn closure_objections_count_only_cycles_covered_in_the_window() -> Result<()> {
-        let settings = ClosureSettings::default();
-        assert_eq!(settings.funded_objection_weight(10, 9)?, 1);
-        assert_eq!(settings.funded_objection_weight(10, 10)?, 2);
-        assert_eq!(settings.funded_objection_weight(1, u64::MAX)?, 3);
+    fn nomination_uses_only_outstanding_benefit_in_the_published_record() -> Result<()> {
+        let (mut pool, c, wallet) = fixture(0, 0);
+        let mut member = Member::read_at(
+            &create_test_member_data(c.pool, wallet, None, MemberStatus::Exited, 50, false),
+            0,
+        )?;
+        assert!(!Eligibility::of(&member).eligible(true));
+        assert!(member.clone().can_nominate_closure(&pool)?);
+        member.surplus_amount = 0;
+        member.cumulative_benefit_received = 49;
+        assert!(member.clone().can_nominate_closure(&pool)?);
+        member.is_funded = true;
+        pool.cumulative_benefit_per_member = crate::pool::BENEFIT_SCALE;
+        assert!(!member.clone().can_nominate_closure(&pool)?);
+        member.claimable_surplus_escrow = 1;
+        assert!(member.clone().can_nominate_closure(&pool)?);
+        member.claimable_surplus_escrow = 0;
+        member.closure_claimed = true;
+        member.cumulative_benefit_received = 0;
+        assert!(!member.clone().can_nominate_closure(&pool)?);
+        member.surplus_amount = 51;
         assert_eq!(
-            settings.funded_objection_weight(0, 1).unwrap_err(),
+            member.can_nominate_closure(&pool).unwrap_err(),
             ComfiError::InvalidAmount.into()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn silence_queues_the_stalled_boundary_once_even_without_voters() -> Result<()> {
+        for funded in [0, 1, 10] {
+            let (mut pool, mut c, opener) = fixture(funded, funded);
+            c.transition = 7;
+            let mut ballot = open_at(&mut pool, &mut c, None, opener, 1, 2, 30)?;
+            let w = ballot.deadline;
+            assert_eq!(ballot.denominator, u64::from(funded) * 3);
+            assert!(pool.ballot.won(w));
+            finalize_at(&mut ballot, &mut pool, &mut c, w + 999)?;
+            assert_eq!(ballot.result, BallotResult::Won);
+            assert_eq!((c.queued_boundary, c.recovery_at), (7, w + 14_400));
+            assert_eq!(
+                finalize_at(&mut ballot, &mut pool, &mut c, w + 1000).unwrap_err(),
+                ComfiError::InvalidClosureBallot.into()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn objections_use_the_proposal_cycle_weight() -> Result<()> {
+        let (mut pool, mut c, opener) = fixture(10, 10);
+        pool.member_obligation_amount = 10;
+        let mut voter = Member::read_at(
+            &create_test_member_data(c.pool, opener, None, MemberStatus::Active, 0, true),
+            0,
+        )?;
+        let mut ballot = open_at(&mut pool, &mut c, None, opener, 1, 2, 30)?;
+        assert_eq!(ballot.denominator, 30);
+        voter.funded_cycle_streak = 2;
+        let weight = voter.cycle_vote_weight(&pool, ballot.voting_cycles);
+        assert_eq!(weight, 2);
+        voter.surplus_amount = 10;
+        assert_eq!(voter.cycle_vote_weight(&pool, 3), 2);
+        voter.surplus_amount = u64::MAX;
+        assert_eq!(voter.cycle_vote_weight(&pool, 3), 3);
+        let mut receipt = ClosureVote::default();
+        ballot.cast(&mut receipt, opener, 1, false, 31, weight, &mut pool)?;
+        assert_eq!((receipt.weight, ballot.no), (2, 2));
+        assert!(ballot.passed());
+        assert_eq!(
+            ballot
+                .cast(&mut receipt, opener, 1, false, 32, 3, &mut pool)
+                .unwrap_err(),
+            ComfiError::DuplicateClosureVote.into()
+        );
+        ballot.cast(
+            &mut ClosureVote::default(),
+            Pubkey::new_unique(),
+            1,
+            false,
+            33,
+            1,
+            &mut pool,
+        )?;
+        assert!(!ballot.passed());
+        assert_eq!(pool.ballot.winning_deadline, 0);
+        let w = ballot.deadline;
+        finalize_at(&mut ballot, &mut pool, &mut c, w)?;
+        assert_eq!(ballot.result, BallotResult::Lost);
+        assert!(!pool.is_closing && c.queued_boundary == 0);
         assert_eq!(
             [0, 1, 10, 11, 30, 31].map(objections_required),
             [1, 1, 1, 2, 3, 4]
@@ -644,8 +750,17 @@ mod tests {
                 a.threshold_bps,
                 pool.next_proposal_id
             ),
-            (true, 2, 5001, 9)
+            (true, 6, 1000, 9)
         );
+        a.cast(
+            &mut ClosureVote::default(),
+            Pubkey::new_unique(),
+            1,
+            false,
+            31,
+            1,
+            &mut pool,
+        )?;
         let w = a.deadline;
         assert_eq!(
             a.finalize(w - 1).unwrap_err(),
@@ -669,18 +784,23 @@ mod tests {
                 .unwrap(),
             ComfiError::InvalidClosureBallot.into()
         );
-        a.cast(
-            &mut ClosureVote::default(),
-            Pubkey::new_unique(),
-            1,
-            true,
-            w - 1,
-            true,
-            &mut pool,
-        )?;
         assert!(!a.passed());
-        pool.vote_threshold = 9000;
-        let b = open_at(&mut pool, &mut c, Some(&mut a), opener, 2, 3, w)?;
+        pool.current_cycle += 1;
+        assert_eq!(
+            open_at(&mut pool, &mut c, Some(&mut a), opener, 2, 3, w)
+                .err()
+                .unwrap(),
+            ComfiError::RepeatClosureNominator.into()
+        );
+        let mut b = open_at(
+            &mut pool,
+            &mut c,
+            Some(&mut a),
+            Pubkey::new_unique(),
+            2,
+            3,
+            w,
+        )?;
         assert_eq!(a.result, BallotResult::Lost);
         assert_eq!(
             a.finalize(w).unwrap_err(),
@@ -691,7 +811,19 @@ mod tests {
             ComfiError::InvalidClosureBallot.into()
         );
         b.validate(&pool, &c)?;
-        assert_eq!((b.sequence, b.threshold_bps, b.opened_at), (2, 9000, w));
+        assert_eq!((b.sequence, b.threshold_bps, b.opened_at), (2, 1000, w));
+        b.cast(
+            &mut ClosureVote::default(),
+            opener,
+            1,
+            false,
+            w,
+            1,
+            &mut pool,
+        )?;
+        let expiry = b.deadline;
+        let third = open_at(&mut pool, &mut c, Some(&mut b), opener, 3, 3, expiry)?;
+        assert_eq!(third.nominator, opener);
         assert_eq!(c.notice_end, 0);
         Ok(())
     }
@@ -701,12 +833,13 @@ mod tests {
         let (mut pool, mut c, opener) = fixture(1, 1);
         let mut ballot = open_at(&mut pool, &mut c, None, opener, 1, 2, 0)?;
         pool.enter_closure();
+        pool.ballot.winning_deadline = 0; // automatic publication
         let mut receipt = ClosureVote::default();
         let wallet = Pubkey::new_unique();
-        ballot.cast(&mut receipt, wallet, 3, true, 1, true, &mut pool)?;
+        ballot.cast(&mut receipt, wallet, 3, true, 1, 1, &mut pool)?;
         assert_eq!(
             ballot
-                .cast(&mut receipt, wallet, 3, true, 2, true, &mut pool)
+                .cast(&mut receipt, wallet, 3, true, 2, 1, &mut pool)
                 .unwrap_err(),
             ComfiError::DuplicateClosureVote.into()
         );
@@ -719,28 +852,18 @@ mod tests {
     #[test]
     fn locked_vote_is_unique_and_protects_even_an_unfinalized_win() -> Result<()> {
         let (mut pool, mut c, opener) = fixture(3, 5);
-        let other = Eligibility {
-            funded: false,
-            contributor: true,
-        };
-        assert_eq!(
-            open_at(&mut pool, &mut c, None, other, 1, 1, 0)
-                .err()
-                .unwrap(),
-            ComfiError::Unauthorized.into()
-        );
         let mut a = open_at(&mut pool, &mut c, None, opener, 1, 1, 0)?;
         let w = a.deadline;
         let wallet = Pubkey::new_unique();
         let mut receipt = ClosureVote::default();
         assert_eq!(
-            a.cast(&mut receipt, wallet, 3, true, 0, false, &mut pool)
+            a.cast(&mut receipt, wallet, 3, true, 0, 0, &mut pool)
                 .unwrap_err(),
             ComfiError::Unauthorized.into()
         );
-        a.cast(&mut receipt, wallet, 3, true, 0, true, &mut pool)?;
+        a.cast(&mut receipt, wallet, 3, true, 0, 1, &mut pool)?;
         assert_eq!(
-            a.cast(&mut receipt, wallet, 3, false, 1, true, &mut pool)
+            a.cast(&mut receipt, wallet, 3, false, 1, 1, &mut pool)
                 .unwrap_err(),
             ComfiError::DuplicateClosureVote.into()
         );
@@ -757,12 +880,12 @@ mod tests {
             1,
             true,
             w - 1,
-            true,
+            1,
             &mut pool,
         )?;
         assert_eq!(
             (a.yes, a.no, a.denominator, a.notice_seconds),
-            (2, 0, 3, 86_400)
+            (2, 0, 9, 86_400)
         );
         assert_eq!(
             a.cast(
@@ -771,7 +894,7 @@ mod tests {
                 1,
                 false,
                 w,
-                true,
+                1,
                 &mut pool
             )
             .unwrap_err(),
@@ -835,7 +958,7 @@ mod tests {
         staged.electorate.contributors = 0;
         staged.stage_voter(&info, 0, &successor)?;
         successor.stage(&info, 1)?;
-        let opener = eligibility(&voter, &pool, 1)?;
+        let opener = voter.wallet;
         let ballot = open_at(&mut pool, &mut c, None, opener, 1, 1, 0)?;
         pool.current_cycle = 1;
         pool.electorate = staged.electorate;
@@ -892,7 +1015,7 @@ mod tests {
         assert_eq!(pool.electorate.contributors, 1);
         assert!(!eligibility(&voter, &pool, ballot.roster_version)?.eligible(true));
         assert_eq!(
-            open_at(&mut pool, &mut c, None, Eligibility::default(), 2, 1, 1)
+            open_at(&mut pool, &mut c, None, opener, 2, 1, 1)
                 .err()
                 .unwrap(),
             ComfiError::InvalidClosureBallot.into()
