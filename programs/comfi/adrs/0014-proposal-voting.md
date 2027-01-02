@@ -63,7 +63,9 @@ cycle's committed records before applying successor membership or funding.
    AGREE or DISAGREE. Silence before the first vote contributes capacity
    only. A choice stands until changed. Changes within a cycle replace
    the pending choice. Closed cycles are immutable.
-3. Ineligible cycles add nothing on either side. Prepayment earns no
+3. A funding lapse preserves the standing choice. It resumes automatically
+   without a new signature when the member is funded and eligible again.
+   Ineligible cycles add neither capacity nor votes. Prepayment earns no
    advance credit. Joining or regaining eligibility cannot fill past gaps.
 4. Accumulate the counts and threshold requirements together. Evaluate
    passage only after the final cycle is recorded.
@@ -90,6 +92,10 @@ If all five first agree in C3, approval is 100% but turnout is only 5/15.
 A first AGREE in C2 counts twice if still eligible in C3. AGREE in C1
 followed by DISAGREE in C2 and no further change yields one agree and two
 disagree VTC.
+
+If a member agrees in C1, loses funding in C2 and is funded and eligible
+again in C3, their contribution is two available VTC and two agree VTC
+without signing again. C2 contributes zero to both totals.
 
 With changing membership, 60% turnout and 66.67% approval give the following
 result. The last two columns show exact requirements before rounding.
@@ -128,6 +134,5 @@ frozen denominator and ballot rules even though the code shares a weight helper.
 - Specify where proposal turnout is configured, whether an absolute member
   minimum also applies, and whether rates freeze at opening or follow each
   cycle's effective configuration. Never reprice closed cycles.
-- Confirm whether a standing vote resumes after a funding gap or requires
-  a fresh signature, and whether a configured approval rate at or below
-  50% may override the existing strict majority.
+- Confirm whether a configured approval rate at or below 50% may override
+  the existing strict majority.

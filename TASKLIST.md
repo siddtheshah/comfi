@@ -69,4 +69,4 @@ The CLI replaces the planned Copilot browser extension. Move policy, authorizati
 
 - [x] [Completed: Codex-Voting] **V1 — Document per-cycle funded voting, standing choices, turnout and approval in an ADR, including current behavior and rationale.**
 
-- [ ] [Claimed: Codex-Voting | Deadline: 2027-01-02T04:00:00Z] **V2 — Specify that vote intent survives a funding lapse in ADR 0014.**
+- [x] [Completed: Codex-Voting] **V2 — Specify that vote intent survives a funding lapse in ADR 0014.**
