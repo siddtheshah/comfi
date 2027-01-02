@@ -127,6 +127,41 @@ Autonomous agents contributing to this repository operate under the **Two-Commit
 - **Audit & Remediation**: See the [Security Vulnerability & Audit Tracker](programs/comfi/README.md#security-vulnerability--audit-tracker) in `programs/comfi` for resolved and tracked findings.
 - **On-Chain Transparency**: While all transactions and justifications are immutably recorded on-chain, community members must actively review spending history and exercise their voting rights. ComFi is a transparent financial companion to community chats, not a substitute for human communication.
 
+### ComFi browser wallet
+
+On localnet, open **User account** to create a wallet. Choose a unique password
+of at least 12 characters, separate from the profile passcode. Download the
+encrypted wallet before funding it. Verify the backup in a fresh browser
+profile by opening **ComFi Wallet → In-Browser Wallet**, pasting the file's
+JSON in **Private key**, entering its password twice and checking the address.
+Keep the wallet backup, its password and the separate profile backup safe.
+Losing all copies or forgetting the password can permanently prevent access.
+
+- A pre-existing plaintext key stays untouched until you choose **Encrypt wallet**.
+  A legacy Base58 key or JSON byte array can also be imported. Encryption
+  cannot revoke earlier copies. Treat previously exposed keys as compromised.
+- Reloading, leaving the page, disconnecting or five minutes without a key press
+  or pointer press locks the signer. Use **Lock wallet** before stepping away.
+  Each tab unlocks separately. A changed wallet record invalidates other sessions.
+- Verify the network, payer and action at each signing prompt. Unlocking and
+  importing grant no agent authority. Only public addresses and signed
+  transactions belong in RPC requests. Never share keys, backups or passwords
+  with an agent, support chat or analytics service.
+
+The v1 record uses Web Crypto PBKDF2-SHA-256 with 600,000 iterations and a
+random 16-byte salt, then AES-256-GCM with a fresh 12-byte IV per encryption.
+See [OWASP on PBKDF2](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#pbkdf2)
+and [Web Crypto IV requirements](https://developer.mozilla.org/en-US/docs/Web/API/AesGcmParams).
+Pending setup details are encrypted locally. The portable backup contains
+the wallet key only. Resume interrupted setup in the original browser profile.
+
+Anyone who copies the record can try passwords offline. A compromised origin,
+injected script, privileged extension, hostile clipboard manager or malware
+can capture typed secrets or manipulate signing prompts. Use a trusted browser
+profile with minimal extensions and verify the site origin. Locking releases
+application references to keys. JavaScript cannot guarantee memory erasure
+or protect against an already compromised device.
+
 ### Phantom browser wallet
 
 Open **ComFi Wallet → Phantom → Connect Phantom** and approve the extension's

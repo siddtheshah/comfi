@@ -1,14 +1,20 @@
+import { readFile } from 'node:fs/promises'
+import { testPassword, walletPassword } from '../e2e/wallet-password'
 import { expect, test } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { Connection, Keypair, PublicKey, Transaction } from '@solana/web3.js'
 import { authenticator, accountAddresses, credentialStorageKey, newCredential, openCredential, sealCredential, USER_ACCOUNT_PROGRAM } from '../src/user-account'
 
-test('create, reload, and update a passcode-authenticated UserAccount on the real localnet', async ({ page }) => {
+test('create, reload, and update a passcode-authenticated UserAccount on the real localnet', async ({ page, browser }, testInfo) => {
   await page.goto('/?dev=true')
   await page.getByRole('button', { name: 'User account', exact: true }).click()
   await expect(page.getByRole('alert')).toContainText('Connect a base wallet')
+  await page.screenshot({ path: testInfo.outputPath('create-wallet.png'), fullPage: true })
+  await walletPassword(page)
   await page.getByRole('button', { name: 'Create ComFi wallet' }).click()
+  const download = page.waitForEvent('download')
   await page.getByRole('button', { name: 'Download wallet key' }).click()
+  const backup = await readFile(await (await download).path(), 'utf8')
   await expect(page.getByRole('button', { name: 'Create UserAccount', exact: true })).toBeEnabled()
 
   // Only test SOL is provided externally; creation/signing/confirmation/readback
@@ -37,6 +43,21 @@ test('create, reload, and update a passcode-authenticated UserAccount on the rea
   expect(saved).toBeDefined()
   expect(saved![1]).not.toContain(passcode)
   expect(saved![1]).not.toContain('privateKey')
+  const profile = await openCredential(JSON.parse(saved![1]), passcode, saved![0])
+  expect(Object.keys(profile).sort()).toEqual(['creationNonce', 'credentialId', 'privateKey', 'userId'])
+  expect(profile.privateKey.crv).toBe('P-256')
+  expect(JSON.stringify(profile)).not.toContain(testPassword)
+
+  // A portable backup must work after the original wallet has completed setup.
+  const fresh = await browser.newPage()
+  await fresh.goto(page.url())
+  await fresh.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
+  await fresh.getByRole('button', { name: /In-Browser Wallet/ }).click()
+  await fresh.getByLabel('Private key').fill(backup)
+  await walletPassword(fresh)
+  await fresh.getByRole('button', { name: 'Import Key' }).click()
+  await expect(fresh.locator('.wallet-pubkey-display')).toHaveText(address)
+  await fresh.close()
 
   // Log out of the loaded UserAccount and verify state resets
   await expect(page.getByRole('button', { name: 'Log out', exact: true })).toBeVisible()
@@ -59,7 +80,8 @@ test('create, reload, and update a passcode-authenticated UserAccount on the rea
 
   await page.reload()
   await page.getByRole('button', { name: 'User account', exact: true }).click()
-  await page.getByRole('button', { name: 'Use ComFi base wallet' }).click()
+  await walletPassword(page, false)
+  await page.getByRole('button', { name: 'Unlock ComFi wallet' }).click()
   await page.getByLabel('Browser passcode', { exact: true }).fill(passcode)
   await page.getByRole('button', { name: 'Load account', exact: true }).click()
   await expect(page.getByTestId('user-account-address')).toHaveText(user)
@@ -102,6 +124,7 @@ test('create, reload, and update a passcode-authenticated UserAccount on the rea
 test('a legacy creation conflict can be recovered with the original encrypted key', async ({ page }) => {
   await page.goto('/?dev=true')
   await page.getByRole('button', { name: 'User account', exact: true }).click()
+  await walletPassword(page)
   await page.getByRole('button', { name: 'Create ComFi wallet' }).click()
   await page.getByRole('button', { name: 'Download wallet key' }).click()
   await expect(page.getByRole('button', { name: 'Create UserAccount', exact: true })).toBeEnabled()
@@ -223,6 +246,7 @@ test('external consent and interrupted app wallet linking preserve both signers 
   const profile = await page.getByTestId('user-account-address').innerText()
   expect(signed).toHaveLength(1)
 
+  await walletPassword(page)
   await click('Create ComFi wallet')
   await expect(page.getByRole('button', { name: 'Review wallet link' })).toBeDisabled()
   const target = await page.locator('.account-base').last().locator('code').innerText()
@@ -260,7 +284,8 @@ test('external consent and interrupted app wallet linking preserve both signers 
   await unlock()
   await click('Load account')
   await expect(page.getByTestId('user-account-address')).toHaveText(profile)
-  await click('Resume ComFi wallet')
+  await walletPassword(page, false)
+  await click('Unlock ComFi wallet')
   await expect(page.locator('.account-base').last()).toContainText(target)
   await review()
   await expect(page.getByRole('status')).toContainText('Wallet link verified')
@@ -284,6 +309,7 @@ test('simultaneous starts in two tabs create only one recoverable app wallet', a
   await Promise.all(tabs.map(async tab => {
     await tab.goto('/?dev=true')
     await tab.getByRole('button', { name: 'User account', exact: true }).click()
+    await walletPassword(tab)
     await expect(tab.getByRole('button', { name: 'Create ComFi wallet' })).toBeEnabled()
   }))
 
@@ -307,7 +333,8 @@ test('simultaneous starts in two tabs create only one recoverable app wallet', a
   await expect(loser.locator('.account-error')).toHaveText('A wallet is already saved. Reopen it to continue.')
   await loser.reload()
   await loser.getByRole('button', { name: 'User account', exact: true }).click()
-  await loser.getByRole('button', { name: 'Use ComFi base wallet' }).click()
+  await walletPassword(loser, false)
+  await loser.getByRole('button', { name: 'Unlock ComFi wallet' }).click()
   await expect(loser.locator('.account-base code')).toHaveText(address)
   await expect(loser.getByTestId('start-pool')).toBeDisabled()
 })

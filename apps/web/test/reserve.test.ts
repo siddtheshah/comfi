@@ -487,3 +487,13 @@ test('profile linking budgets rent for one wallet link and rejects a missing acc
   tx.instructions[0].keys.pop()
   await assert.rejects(() => estimateAction(rpc, tx), { message: 'Malformed transaction instruction accounts.' })
 })
+
+test('approval cannot authorize a changed contribution', async () => {
+  const tx = joinTransaction()
+  const { rpc } = mockRpc({ balance: 10_000_000 })
+  await assert.rejects(reviewAction(rpc, tx, 'localnet', review => {
+    if (!review) return
+    tx.instructions[0].data[8] ^= 1
+    review.resolve('approve')
+  }, () => {}), { message: 'Transaction changed during wallet review.' })
+})

@@ -80,16 +80,8 @@
 .btn-subtle:hover{background:#f1f5ef;border-color:#b4c2b4}
 .btn-subtle.btn-danger{background:#ffefea;color:#a0321f;border-color:#f5b8aa}
 
-.wallet-export-panel{background:#ffffff;border:1px solid #dce4dc;border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:10px}
-.export-field{display:flex;flex-direction:column;gap:4px}
-.export-field-head{display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:600;color:#506255}
-.copy-btn-mini{font-size:10px;color:#2a633a;background:#edf5ee;padding:2px 6px;border-radius:4px}
-.export-secret-code{font:10px 'DM Mono',monospace;background:#f5f7f3;border:1px solid #e1e7de;padding:6px;border-radius:6px;word-break:break-all;color:#233328;max-height:55px;overflow-y:auto}
-.export-warning{font-size:10px;color:#a6512e}
-
-.wallet-import-panel{display:flex;flex-direction:column;gap:6px}
-.wallet-sublabel{font-size:11px;font-weight:600;color:#506255}
-.import-row{display:flex;gap:8px}
+.wallet-management-card label{display:grid;gap:6px;font-size:13px;font-weight:600;color:#35463a}
+.wallet-management-card .import-input{width:100%;min-width:0}
 .import-input{flex:1;border:1px solid #ccd6cc;border-radius:7px;padding:8px 10px;font-size:12px;background:#ffffff}
 .import-btn{background:#304335;color:#ffffff;border-radius:7px;padding:8px 13px;font-size:11px;font-weight:600;white-space:nowrap}
 .import-btn:hover{background:#415847}

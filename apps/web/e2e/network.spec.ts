@@ -1,3 +1,4 @@
+import { encryptLegacy } from './wallet-password'
 import { STORAGE_KEY_WALLET_SECRET } from '../src/in-browser-wallet'
 import { expect, test } from '@playwright/test'
 import assert from 'node:assert/strict'
@@ -180,6 +181,7 @@ test('balance refresh uses the selected RPC and ignores a late previous-network 
   await page.goto('/?dev=true')
   await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
   await page.getByRole('button', { name: '⚡ In-Browser Wallet', exact: true }).click()
+  await encryptLegacy(page)
   await expect(page.getByText('5.0000 SOL', { exact: true })).toBeVisible()
   await expect(page.getByText('$5.00', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Done', exact: true }).click()

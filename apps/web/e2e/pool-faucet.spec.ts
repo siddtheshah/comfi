@@ -1,3 +1,4 @@
+import { encryptLegacy } from './wallet-password'
 import { STORAGE_KEY_WALLET_SECRET } from '../src/in-browser-wallet'
 import { Keypair } from '@solana/web3.js'
 import { expect, test } from '@playwright/test'
@@ -27,6 +28,7 @@ for (const scenario of ['server error', 'wrong recipient'] as const) {
     await page.goto('/?dev=true')
     await page.getByRole('button', { name: '⚡ ComFi Wallet', exact: true }).click()
     await page.getByRole('button', { name: /In-Browser Wallet/ }).click()
+    await encryptLegacy(page)
     const address = (await page.locator('.wallet-pubkey-display').innerText()).trim()
     await page.getByRole('button', { name: '💵 Mint 100 USDC', exact: true }).click()
     await expect(page.getByRole('alert')).toContainText(scenario === 'server error' ? 'mint authority unavailable' : 'not confirmed for the selected wallet')

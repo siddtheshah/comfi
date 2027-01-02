@@ -31,6 +31,7 @@ export async function reviewAction(
         throw new Error('Invalid blockhash from RPC.')
       }
       tx.recentBlockhash = latest.blockhash
+      const reviewed = tx.serializeMessage()
       const action = await estimateAction(connection, tx)
       assertCurrent()
       if (cancelled) throw new Error('Wallet review cancelled.')
@@ -57,6 +58,7 @@ export async function reviewAction(
         continue
       }
       if (choice === 'approve') {
+        if (!reviewed.equals(tx.serializeMessage())) throw new Error('Transaction changed during wallet review.')
         if (action.shortfall > 0n || action.balance < action.required) {
           throw new Error('Insufficient SOL for transaction fees and account creation. Deposit SOL and recheck balance.')
         }

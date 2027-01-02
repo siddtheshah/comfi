@@ -1,3 +1,4 @@
+import { encryptLegacy } from './wallet-password'
 import { STORAGE_KEY_WALLET_SECRET } from '../src/in-browser-wallet'
 import { expect, test, type Page } from '@playwright/test'
 
@@ -226,6 +227,7 @@ test('user can open ComFi in-browser wallet manager, switch modes, and manage ke
 
   // Switch to in-browser wallet tab
   await page.getByRole('button', { name: /In-Browser Wallet/i }).click()
+  await encryptLegacy(page)
   await expect(page.getByText('Active Wallet Address')).toBeVisible()
   await expect(page.getByText('SOL Balance')).toBeVisible()
   await expect(page.getByText('USDC Balance')).toBeVisible()
@@ -239,11 +241,10 @@ test('user can open ComFi in-browser wallet manager, switch modes, and manage ke
   await expect(walletModal.getByRole('button', { name: /Copied/i })).toBeVisible()
   await expect(walletModal.getByText('Could not copy to the clipboard.')).toHaveCount(0)
 
-  // Test export secret key
-  await page.getByRole('button', { name: /Export Secret Key/i }).click()
-  await expect(page.getByText('Base58 Private Key')).toBeVisible()
-  await expect(page.getByText('JSON Array Format')).toBeVisible()
-
+  const downloaded = page.waitForEvent('download')
+  await walletModal.getByRole('button', { name: 'Download encrypted wallet' }).click()
+  expect((await downloaded).suggestedFilename()).toBe('comfi-wallet-encrypted.json')
+  await expect(walletModal.locator('.export-secret-code')).toHaveCount(0)
   await expect(walletModal.getByRole('button', { name: /Overwrite|New Keypair|Import Key/ })).toHaveCount(0)
 
   // Close modal

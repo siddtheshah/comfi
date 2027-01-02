@@ -37,6 +37,8 @@ export function toBase58(buffer: Uint8Array): string {
   return digits.reverse().map(d => BASE58_ALPHABET[d]).join('')
 }
 
+export class InvalidKeyFormat extends Error {}
+
 const BASE58_MAP = new Map<string, number>()
 for (let i = 0; i < BASE58_ALPHABET.length; i++) {
   BASE58_MAP.set(BASE58_ALPHABET[i], i)
@@ -48,7 +50,7 @@ for (let i = 0; i < BASE58_ALPHABET.length; i++) {
  */
 export function fromBase58(str: string): Uint8Array {
   if (typeof str !== 'string' || str.trim().length === 0) {
-    throw new Error('Invalid base58 string: input must be a non-empty string.')
+    throw new InvalidKeyFormat('Invalid base58 string: input must be a non-empty string.')
   }
   const clean = str.trim()
   const bytes = [0]
@@ -56,7 +58,7 @@ export function fromBase58(str: string): Uint8Array {
     const c = clean[i]
     const val = BASE58_MAP.get(c)
     if (val === undefined) {
-      throw new Error(`Invalid base58 character '${c}' at index ${i}.`)
+      throw new InvalidKeyFormat(`Invalid base58 character '${c}' at index ${i}.`)
     }
     for (let j = 0; j < bytes.length; j++) {
       bytes[j] *= 58
@@ -121,7 +123,7 @@ export function generateNewKeypair(): { keypair: Keypair; exportData: KeypairExp
  */
 export function importKeypairFromSecret(input: string): Keypair {
   if (typeof input !== 'string' || input.trim().length === 0) {
-    throw new Error('Secret key input cannot be empty.')
+    throw new InvalidKeyFormat('Secret key input cannot be empty.')
   }
 
   const trimmed = input.trim()
@@ -132,17 +134,17 @@ export function importKeypairFromSecret(input: string): Keypair {
     try {
       parsed = JSON.parse(trimmed)
     } catch {
-      throw new Error('Invalid JSON format for secret key array.')
+      throw new InvalidKeyFormat('Invalid JSON format for secret key array.')
     }
 
     if (!Array.isArray(parsed)) {
-      throw new Error('Invalid secret key JSON: expected an array of byte integers.')
+      throw new InvalidKeyFormat('Invalid secret key JSON: expected an array of byte integers.')
     }
 
     for (let i = 0; i < parsed.length; i++) {
       const val = parsed[i]
       if (typeof val !== 'number' || !Number.isInteger(val) || val < 0 || val > 255) {
-        throw new Error(`Invalid byte at index ${i}: must be an integer between 0 and 255.`)
+        throw new InvalidKeyFormat(`Invalid byte at index ${i}: must be an integer between 0 and 255.`)
       }
     }
     bytes = new Uint8Array(parsed)
@@ -156,7 +158,7 @@ export function importKeypairFromSecret(input: string): Keypair {
   } else if (bytes.length === 32) {
     return Keypair.fromSeed(bytes)
   } else {
-    throw new Error(`Invalid secret key byte length: expected 32-byte seed or 64-byte secret key, got ${bytes.length} bytes.`)
+    throw new InvalidKeyFormat(`Invalid secret key byte length: expected 32-byte seed or 64-byte secret key, got ${bytes.length} bytes.`)
   }
 }
 
@@ -167,39 +169,6 @@ export function getStoredWalletSecret(storage?: Storage): string | null {
   const targetStorage = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined)
   if (!targetStorage) return null
   return targetStorage.getItem(STORAGE_KEY_WALLET_SECRET)
-}
-
-/**
- * Persists a secret key string (Base58) to storage.
- */
-export function storeWalletSecret(secretBase58: string, storage?: Storage): void {
-  if (!secretBase58 || typeof secretBase58 !== 'string') {
-    throw new Error('Invalid secret key to store: must be non-empty string.')
-  }
-  const targetStorage = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined)
-  if (!targetStorage) return
-  targetStorage.setItem(STORAGE_KEY_WALLET_SECRET, secretBase58)
-}
-
-/**
- * Clears the stored secret key from storage.
- */
-export function clearStoredWalletSecret(storage?: Storage): void {
-  const targetStorage = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined)
-  if (!targetStorage) return
-  targetStorage.removeItem(STORAGE_KEY_WALLET_SECRET)
-}
-
-/**
- * Loads an existing keypair from localStorage or creates and persists a new one.
- */
-export function getOrCreateInBrowserKeypair(storage?: Storage): Keypair {
-  const stored = getStoredWalletSecret(storage)
-  if (stored !== null) return importKeypairFromSecret(stored)
-
-  const { keypair, exportData } = generateNewKeypair()
-  storeWalletSecret(exportData.secretKeyBase58, storage)
-  return keypair
 }
 
 /**

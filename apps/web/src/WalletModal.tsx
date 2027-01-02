@@ -1,3 +1,4 @@
+import { WalletPassword, downloadWalletBackup } from './WalletPassword'
 import React, { useRef, useState } from 'react'
 import { useWallet } from './wallet'
 import { NETWORK_LABELS } from './network'
@@ -10,13 +11,14 @@ interface WalletModalProps {
 
 export function WalletModal({ isOpen, onClose, onSetup }: WalletModalProps) {
   const wallet = useWallet()
+  const password = useRef<() => string>(null)
   const { inBrowserWallet, walletMode, setWalletMode } = wallet
 
   const [copiedField, setCopiedField] = useState<string | null>(null)
   const [copyError, setCopyError] = useState<string | null>(null)
   const copyAttempt = useRef(0)
-  const [showExport, setShowExport] = useState(false)
-  const [importInput, setImportInput] = useState('')
+  const importInput = useRef<HTMLInputElement>(null)
+  const saved = inBrowserWallet.status === 'locked' || inBrowserWallet.status === 'legacy'
   const [importError, setImportError] = useState<string | null>(null)
   const [faucetError, setFaucetError] = useState('')
   const activeMode = useRef({ mode: walletMode, revision: 0 })
@@ -45,11 +47,14 @@ export function WalletModal({ isOpen, onClose, onSetup }: WalletModalProps) {
   const handleImport = async () => {
     setImportError(null)
     try {
-      if (!importInput.trim()) {
-        throw new Error('Please enter a secret key (Base58 or JSON byte array).')
+      if (saved) {
+        await inBrowserWallet.unlock(password.current!())
+      } else {
+        const backup = importInput.current!.value
+        importInput.current!.value = ''
+        if (!backup.trim()) throw new Error('Please enter a secret key or encrypted backup.')
+        await inBrowserWallet.importSecret(backup, password.current!())
       }
-      await inBrowserWallet.importSecret(importInput)
-      setImportInput('')
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
       setImportError(msg)
@@ -60,7 +65,7 @@ export function WalletModal({ isOpen, onClose, onSetup }: WalletModalProps) {
     copyAttempt.current++
     setCopiedField(null)
     setCopyError(null)
-    setShowExport(false); setImportInput('')
+    setImportError(null)
     onClose()
   }
   const activePubkey = wallet.publicKey
@@ -148,7 +153,7 @@ export function WalletModal({ isOpen, onClose, onSetup }: WalletModalProps) {
           <div className="wallet-management-card">
             <p className="wallet-card-desc">Connecting alone changes no profile. To add a wallet to an existing profile, first load it with your linked wallet.</p>
             <button className="primary" onClick={() => { closeModal(); onSetup() }}>
-              {walletMode !== 'in-browser' ? 'Set up or load profile' : inBrowserWallet.pending ? 'Resume wallet setup' : browserWalletAvailable ? 'Manage profile' : 'Set up ComFi wallet'}
+              {walletMode !== 'in-browser' ? 'Set up or load profile' : inBrowserWallet.pending ? 'Resume wallet setup' : browserWalletAvailable || saved ? 'Manage profile' : 'Set up ComFi wallet'}
             </button>
           </div>}
         {walletMode === 'in-browser' && wallet.network !== 'localnet' && !wallet.connected && <p>New ComFi wallet setup is available on localnet only. Connect an external wallet or restore a saved ComFi wallet.</p>}
@@ -172,7 +177,7 @@ export function WalletModal({ isOpen, onClose, onSetup }: WalletModalProps) {
                 <div className="wallet-balance-col">
                   <span className="balance-token-label">USDC Balance</span>
                   <div className="balance-token-value">
-                    {inBrowserWallet.usdcBalance ?? (inBrowserWallet.isLoadingBalance ? 'Loading…' : 'Unavailable')}
+                    {browserWalletAvailable ? inBrowserWallet.usdcBalance ?? (inBrowserWallet.isLoadingBalance ? 'Loading…' : 'Unavailable') : 'Unavailable'}
                   </div>
                 </div>
                 <button
@@ -188,13 +193,13 @@ export function WalletModal({ isOpen, onClose, onSetup }: WalletModalProps) {
             </div>
 
             {/* Notification & Status Banners */}
-            {inBrowserWallet.statusMessage && (
+            {browserWalletAvailable && inBrowserWallet.statusMessage && (
               <div className="wallet-alert success">
                 <span>{inBrowserWallet.statusMessage}</span>
                 <button onClick={inBrowserWallet.clearMessages}>✕</button>
               </div>
             )}
-            {(faucetError || inBrowserWallet.errorMessage) && (
+            {browserWalletAvailable && (faucetError || inBrowserWallet.errorMessage) && (
               <div className="wallet-alert error" role="alert">
                 <span>{faucetError || inBrowserWallet.errorMessage}</span>
                 <button onClick={() => { setFaucetError(''); inBrowserWallet.clearMessages() }}>✕</button>
@@ -202,7 +207,7 @@ export function WalletModal({ isOpen, onClose, onSetup }: WalletModalProps) {
             )}
 
             {/* Localnet / Devnet Airdrop Faucet */}
-            {wallet.devMode && !inBrowserWallet.pending && <div className="wallet-faucet-card">
+            {wallet.devMode && browserWalletAvailable && !inBrowserWallet.pending && <div className="wallet-faucet-card">
               <span className="wallet-card-label">Localnet & Devnet Faucet</span>
               <p className="wallet-card-desc">
                 Instantly fund your browser keypair with test SOL and USDC.
@@ -230,77 +235,29 @@ export function WalletModal({ isOpen, onClose, onSetup }: WalletModalProps) {
               </div>
             </div>}
 
-            {/* Key Management: Generate / Export / Import */}
             <div className="wallet-management-card">
-              <span className="wallet-card-label">Keypair Management</span>
-              
-              <div className="wallet-actions-row">
-                <button
-                  type="button"
-                  className="btn-subtle"
-                  disabled={!browserWalletAvailable}
-                  onClick={() => setShowExport(!showExport)}
-                >
-                  {showExport ? 'Hide Export' : '📤 Export Secret Key'}
+              <span className="wallet-card-label">{saved && !browserWalletAvailable ? 'Wallet locked' : 'Wallet security'}</span>
+              {browserWalletAvailable ? <>
+                <p className="wallet-card-desc">Locks after five minutes of inactivity. Keep the encrypted backup and password separately.</p>
+                <div className="wallet-actions-row">
+                  <button className="btn-subtle" onClick={() => runWalletAction(() => downloadWalletBackup(inBrowserWallet.backup))}>Download encrypted wallet</button>
+                  <button className="btn-subtle" onClick={inBrowserWallet.lock}>Lock wallet</button>
+                </div>
+              </> : <>
+                {!saved && <>
+                  <label>Private key
+                    <input ref={importInput} type="password" className="import-input" autoComplete="off"
+                      placeholder="Paste encrypted JSON, Base58 or byte array" />
+                  </label>
+                  <small>For an encrypted backup, enter its original password twice.</small>
+                </>}
+                {inBrowserWallet.status === 'legacy' && <p>This wallet is stored in plaintext. Encrypt it before use.</p>}
+                <WalletPassword read={password} unlock={inBrowserWallet.status === 'locked'} />
+                <button type="button" className="import-btn" onClick={handleImport}>
+                  {saved ? inBrowserWallet.status === 'legacy' ? 'Encrypt wallet' : 'Unlock wallet' : 'Import Key'}
                 </button>
-              </div>
-
-              {/* Export Panel */}
-              {showExport && browserWalletAvailable && (
-                <div className="wallet-export-panel">
-                  <div className="export-field">
-                    <div className="export-field-head">
-                      <span>Base58 Private Key</span>
-                      <button
-                        type="button"
-                        className="copy-btn-mini"
-                        onClick={() => void copyToClipboard(inBrowserWallet.exportSecretBase58(), 'base58Key')}
-                      >
-                        {copiedField === 'base58Key' ? '✓ Copied' : 'Copy Base58'}
-                      </button>
-                    </div>
-                    <code className="export-secret-code">{inBrowserWallet.exportSecretBase58()}</code>
-                  </div>
-
-                  <div className="export-field">
-                    <div className="export-field-head">
-                      <span>JSON Array Format</span>
-                      <button
-                        type="button"
-                        className="copy-btn-mini"
-                        onClick={() => void copyToClipboard(inBrowserWallet.exportSecretJson(), 'jsonKey')}
-                      >
-                        {copiedField === 'jsonKey' ? '✓ Copied' : 'Copy JSON'}
-                      </button>
-                    </div>
-                    <code className="export-secret-code">{inBrowserWallet.exportSecretJson()}</code>
-                  </div>
-                  <small className="export-warning">⚠️ Store this secret key safely. Anyone with this key controls the wallet.</small>
-                </div>
-              )}
-
-              {/* Import Panel */}
-              {!browserWalletAvailable && <div className="wallet-import-panel">
-                <span className="wallet-sublabel">Restore ComFi wallet from backup</span>
-                <div className="import-row">
-                  <input
-                    type="password"
-                    className="import-input"
-                    aria-label="Private key"
-                    placeholder="Paste Base58 string or [1,2,3...] JSON array"
-                    value={importInput}
-                    onChange={e => setImportInput(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="import-btn"
-                    onClick={handleImport}
-                  >
-                    Import Key
-                  </button>
-                </div>
-                {importError && <p role="alert" className="import-error-msg">{importError}</p>}
-              </div>}
+              </>}
+              {importError && <p role="alert" className="import-error-msg">{importError}</p>}
             </div>
           </>
         ) : walletMode === 'phantom' ? (

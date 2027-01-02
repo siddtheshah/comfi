@@ -1,21 +1,18 @@
-import { beginAppWallet, bindAppWallet, readAppWallet } from '../src/app-setup.ts'
+import { openWallet, walletStatus, idleMs } from '../src/app-setup.ts'
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { Connection, Keypair, PublicKey } from '@solana/web3.js'
 import {
-  clearStoredWalletSecret,
   exportKeypair,
   fetchDeploymentUsdcMint,
   fetchSolBalance,
   fetchUsdcBalance,
   fromBase58,
   generateNewKeypair,
-  getOrCreateInBrowserKeypair,
   getStoredWalletSecret,
   importKeypairFromSecret,
   requestSolAirdrop,
   STORAGE_KEY_WALLET_SECRET,
-  storeWalletSecret,
   TOKEN_PROGRAM_ID,
 } from '../src/in-browser-wallet.ts'
 import { toBase58 } from '../src/solana.ts'
@@ -132,29 +129,6 @@ test('importKeypairFromSecret escalates on invalid secret key inputs', () => {
   })
 })
 
-test('mock storage persists and clears wallet secret', () => {
-  const store: Record<string, string> = {}
-  const mockStorage = {
-    getItem: (key: string) => store[key] ?? null,
-    setItem: (key: string, val: string) => { store[key] = val },
-    removeItem: (key: string) => { delete store[key] },
-    clear: () => { Object.keys(store).forEach(k => delete store[k]) },
-    key: (i: number) => Object.keys(store)[i] ?? null,
-    length: 0,
-  } as unknown as Storage
-
-  assert.equal(getStoredWalletSecret(mockStorage), null)
-
-  const original = Keypair.generate()
-  const secret = toBase58(original.secretKey)
-  storeWalletSecret(secret, mockStorage)
-
-  assert.equal(getStoredWalletSecret(mockStorage), secret)
-
-  clearStoredWalletSecret(mockStorage)
-  assert.equal(getStoredWalletSecret(mockStorage), null)
-})
-
 function walletStorage(t: TestContext, initial: string | null = null) {
   const entries = new Map<string, string>()
   if (initial !== null) entries.set(STORAGE_KEY_WALLET_SECRET, initial)
@@ -168,42 +142,26 @@ function walletStorage(t: TestContext, initial: string | null = null) {
   } satisfies Storage
 }
 
-test('getOrCreateInBrowserKeypair generates and persists a key when the slot is absent', t => {
-  const storage = walletStorage(t)
-  const keypair = getOrCreateInBrowserKeypair(storage)
-  assert.equal(storage.getItem(STORAGE_KEY_WALLET_SECRET), exportKeypair(keypair).secretKeyBase58)
-  assert.equal(storage.setItem.mock.callCount(), 1)
-})
-
-test('getOrCreateInBrowserKeypair loads valid stored formats without rewriting them', t => {
-  const keypair = Keypair.generate()
-  const { secretKeyBase58, secretKeyJson } = exportKeypair(keypair)
-  for (const stored of [secretKeyBase58, secretKeyJson]) {
-    const storage = walletStorage(t, stored)
-    assert.deepEqual(getOrCreateInBrowserKeypair(storage).secretKey, keypair.secretKey)
-    assert.equal(storage.getItem(STORAGE_KEY_WALLET_SECRET), stored)
-    assert.equal(storage.setItem.mock.callCount(), 0)
-  }
-})
-
-test('getOrCreateInBrowserKeypair rejects malformed, empty, and unsupported legacy data and preserves the value', t => {
+test('walletStatus rejects malformed, empty, and unsupported legacy data and preserves the value', t => {
   for (const [stored, error] of [
     ['', /Secret key input cannot be empty/],
     ['[1,invalid]', /Invalid JSON format/],
-    ['{"secretKey":[1,2]}', /Invalid base58 character/],
+    ['{"secretKey":[1,2]}', /Invalid pending wallet setup/],
   ] as const) {
     const storage = walletStorage(t, stored)
-    assert.throws(() => getOrCreateInBrowserKeypair(storage), error)
+    assert.throws(() => walletStatus(storage), error)
     assert.equal(storage.getItem(STORAGE_KEY_WALLET_SECRET), stored)
     assert.equal(storage.setItem.mock.callCount(), 0)
   }
 })
 
-test('getOrCreateInBrowserKeypair propagates decoder failures for an existing key', t => {
+test('walletStatus propagates decoder failures for an existing key', async t => {
   const stored = exportKeypair(Keypair.generate()).secretKeyBase58
   const storage = walletStorage(t, stored)
+  const backup = toBase58(Keypair.generate().secretKey.slice(0, 32))
   t.mock.method(Keypair, 'fromSecretKey', () => { throw new Error('Key decoder unavailable') })
-  assert.throws(() => getOrCreateInBrowserKeypair(storage), { message: 'Key decoder unavailable' })
+  assert.throws(() => walletStatus(storage), { message: 'Key decoder unavailable' })
+  await assert.rejects(openWallet(storage, password, { action: 'import', backup }, commit), { message: 'Key decoder unavailable' })
   assert.equal(storage.getItem(STORAGE_KEY_WALLET_SECRET), stored)
   assert.equal(storage.setItem.mock.callCount(), 0)
 })
@@ -356,41 +314,114 @@ test('requestSolAirdrop escalates on missing or invalid parameters', async () =>
   )
 })
 
-test('app onboarding pins an interrupted setup to the same key, profile, signer and chain', t => {
-  const address = () => Keypair.generate().publicKey.toBase58()
-  const genesis = address(), profile = address(), linkedWallet = address()
+const password = 'independent wallet password'
+const commit = async (write: () => void) => write()
+const address = () => Keypair.generate().publicKey.toBase58()
+const locked = { message: 'Wallet locked or changed. Unlock it again.' }
+const invalidBackup = { message: 'Invalid wallet backup or password.' }
+
+test('encrypted setup pins wallet, profile, signer and chain across reload and finish', async t => {
   const storage = walletStorage(t)
-  assert.equal(readAppWallet(storage).keypair, null)
-  assert.throws(() => beginAppWallet(storage, 'bad'), { message: 'Invalid public key input' })
-  assert.throws(() => beginAppWallet(storage, genesis, { profile, linkedWallet: '' }), { message: 'Invalid public key input' })
-  assert.equal(storage.length, 0)
-  const first = beginAppWallet(storage, genesis, { profile, linkedWallet })
-  const wallet = first.keypair.publicKey.toBase58()
-  bindAppWallet(storage, wallet, genesis, profile, linkedWallet)
+  const genesis = address(), profile = address(), linkedWallet = address()
+  const create = (chain: string) => openWallet(storage, password, {
+    action: 'create', pending: { genesis: chain, profile, linkedWallet },
+  }, commit)
+  assert.equal(walletStatus(storage), 'empty')
+  await assert.rejects(create('bad'), { message: 'Invalid public key input' })
+  const first = await create(genesis)
+  const wallet = first.address
+  assert.equal(walletStatus(storage), 'locked')
+  await assert.rejects(create(genesis), { message: 'A wallet is already saved. Reopen it to continue.' })
   const raw = getStoredWalletSecret(storage)
-  assert.throws(() => beginAppWallet(storage, genesis), { message: 'A wallet is already saved. Reopen it to continue.' })
   for (const [target, chain, account, payer] of [
     [address(), genesis, profile, linkedWallet], [wallet, address(), profile, linkedWallet],
     [wallet, genesis, address(), linkedWallet], [wallet, genesis, profile, address()], [wallet, genesis, profile],
   ]) {
-    assert.throws(() => bindAppWallet(storage, target, chain, account, payer), { message: 'Resume setup with the original wallet, profile and localnet.' })
+    await assert.rejects(first.bind(target, chain, account, payer), { message: 'Resume setup with the original wallet, profile and localnet.' })
   }
+  await assert.rejects(first.finish(wallet, genesis), { message: 'The pending wallet or profile changed. Reopen setup.' })
+  await assert.rejects(openWallet(storage, password + '!', { action: 'unlock' }, commit), invalidBackup)
   assert.equal(getStoredWalletSecret(storage), raw)
-  assert.deepEqual(readAppWallet(storage).keypair?.secretKey, first.keypair.secretKey)
-  assert.deepEqual(readAppWallet(storage).pending, { genesis, profile, linkedWallet })
-  const malformed = walletStorage(t, '{"pending":{}}')
-  assert.throws(() => readAppWallet(malformed), { message: 'Invalid pending wallet setup.' })
-  assert.equal(getStoredWalletSecret(malformed), '{"pending":{}}')
+  const resumed = await openWallet(storage, password, { action: 'unlock' }, commit)
+  assert.deepEqual(resumed.pending, { genesis, profile, linkedWallet })
+  await resumed.finish(wallet, profile)
+  assert.equal(first.active(), false)
+  await assert.rejects(first.backup(), locked)
+  assert.equal((await openWallet(storage, password, { action: 'unlock' }, commit)).pending, undefined)
 })
 
-test('new profile retries preserve the first selected profile and wallet', t => {
+test('setup retries preserve the first profile and wallet, concurrent writes fail closed', async t => {
   const storage = walletStorage(t)
-  const genesis = Keypair.generate().publicKey.toBase58()
-  const target = beginAppWallet(storage, genesis).keypair.publicKey.toBase58()
-  const profile = Keypair.generate().publicKey.toBase58()
-  bindAppWallet(storage, target, genesis, profile)
-  bindAppWallet(storage, target, genesis, profile)
-  assert.equal(readAppWallet(storage).pending?.profile, profile)
-  assert.throws(() => bindAppWallet(storage, target, genesis, genesis), { message: 'Resume setup with the original wallet, profile and localnet.' })
-  assert.equal(readAppWallet(storage).keypair?.publicKey.toBase58(), target)
+  const genesis = address(), profile = address()
+  const request = { action: 'create' as const, pending: { genesis } }
+  const results = await Promise.allSettled([1, 2].map(() => openWallet(storage, password, request, commit)))
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1)
+  assert.equal(results.find(result => result.status === 'rejected')?.reason.message, 'A wallet is already saved. Reopen it to continue.')
+  const saved = await openWallet(storage, password, { action: 'unlock' }, commit)
+  await saved.bind(saved.address, genesis, profile)
+  await saved.bind(saved.address, genesis, profile)
+  await assert.rejects(saved.bind(saved.address, genesis, genesis), { message: 'Resume setup with the original wallet, profile and localnet.' })
+  const resumed = await openWallet(storage, password, { action: 'unlock' }, commit)
+  assert.equal(resumed.pending?.profile, profile)
+  assert.equal(resumed.address, saved.address)
+})
+
+test('legacy keys require encryption, portable backups authenticate before writing', async t => {
+  const pair = Keypair.generate()
+  const { secretKeyBase58, secretKeyJson } = exportKeypair(pair)
+  for (const secret of [secretKeyJson, secretKeyBase58]) {
+    const storage = walletStorage(t, secret)
+    assert.equal(walletStatus(storage), 'legacy')
+    await assert.rejects(openWallet(storage, 'short', { action: 'unlock' }, commit), { message: 'Use at least 12 characters for the wallet password.' })
+    assert.equal(getStoredWalletSecret(storage), secret)
+    const wallet = await openWallet(storage, password, { action: 'unlock' }, commit)
+    const backup = await wallet.backup()
+    const raw = getStoredWalletSecret(storage)!
+    assert.notEqual(raw, backup)
+    for (const value of [backup, raw, JSON.stringify(wallet)]) {
+      for (const sensitive of [secretKeyBase58, secretKeyJson, password, Buffer.from(pair.secretKey).toString('base64')]) {
+        assert.ok(!value.includes(sensitive))
+      }
+    }
+    const target = walletStorage(t, 'damaged')
+    const restore = (backup: string, pass = password) => openWallet(target, pass, { action: 'import', backup }, commit)
+    for (const field of ['iv', 'salt', 'ciphertext', 'version']) {
+      const data = JSON.parse(backup)
+      data[field] = (data[field][0] === 'A' ? 'B' : 'A') + data[field].slice(1)
+      await assert.rejects(restore(JSON.stringify(data)), invalidBackup)
+    }
+    await assert.rejects(restore(backup, password + '!'), invalidBackup)
+    assert.equal(getStoredWalletSecret(target), 'damaged')
+    const restored = await restore(backup)
+    assert.equal(restored.address, pair.publicKey.toBase58())
+    await assert.rejects(restore(secret), { message: 'A wallet is already saved. Reopen it to continue.' })
+    restored.lock()
+    await assert.rejects(restored.backup(), locked)
+  }
+})
+
+test('late input cannot revive an idle signer even when timers are suspended', async t => {
+  const wallet = await openWallet(walletStorage(t), password, { action: 'create', pending: { genesis: address() } }, commit)
+  assert.throws(() => wallet.sign(null!), { message: 'Missing wallet transaction.' })
+  const start = Date.now()
+  const clock = t.mock.method(Date, 'now', () => start + idleMs - 100)
+  wallet.touch()
+  clock.mock.mockImplementation(() => start + idleMs)
+  assert.ok(wallet.active())
+  clock.mock.mockImplementation(() => start + idleMs * 2)
+  assert.throws(() => wallet.touch(), locked)
+  assert.throws(() => wallet.sign(null!), locked)
+  await assert.rejects(wallet.backup(), locked)
+})
+
+test('recovery preserves unknown wallet versions and incomplete stored JSON', async t => {
+  const backup = toBase58(Keypair.generate().secretKey)
+  for (const [raw, message] of [
+    ['{"version":2}', 'A wallet is already saved. Reopen it to continue.'],
+    ['{"secret":', 'Stored wallet is unreadable. Restore the backup in a separate browser profile.'],
+  ]) {
+    const storage = walletStorage(t, raw)
+    await assert.rejects(openWallet(storage, password, { action: 'import', backup }, commit), { message })
+    assert.equal(getStoredWalletSecret(storage), raw)
+  }
 })

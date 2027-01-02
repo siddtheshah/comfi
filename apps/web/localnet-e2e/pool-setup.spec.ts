@@ -1,3 +1,4 @@
+import { walletPassword } from '../e2e/wallet-password'
 import { expect, test, type Route } from '@playwright/test'
 import { Connection, PublicKey } from '@solana/web3.js'
 import { getAccount } from '@solana/spl-token'
@@ -9,6 +10,7 @@ test('recover a deployed pool after reload, deposit, pause and departure', async
   const connection = new Connection(rpc, 'confirmed'), program = new PublicKey('3vzvgpB5MWB2cHGPRzWtRmKeQtZVfkffu6uygjoNDDYP')
   await page.goto('/?dev=true')
   await page.getByRole('button', { name: 'User account', exact: true }).click()
+  await walletPassword(page)
   await page.getByRole('button', { name: 'Create ComFi wallet' }).click()
   await page.getByRole('button', { name: 'Download wallet key' }).click()
   const wallet = new PublicKey((await page.locator('.account-base code').innerText()).trim())
@@ -70,7 +72,9 @@ test('recover a deployed pool after reload, deposit, pause and departure', async
   await page.reload()
   // Select the same persisted browser wallet after reload.
   await page.getByRole('button', { name: 'User account', exact: true }).click()
-  await page.getByRole('button', { name: 'Use ComFi base wallet' }).click()
+  await walletPassword(page, false)
+  await page.getByRole('button', { name: 'Unlock ComFi wallet' }).click()
+  await expect(page.locator('.account-base code').first()).toHaveText(wallet.toBase58())
   await page.getByRole('button', { name: 'My pools', exact: true }).first().click()
   await expect(page.getByTestId(`pool-pool-${pool.id}`)).toContainText('Admin · Active')
   await page.getByTestId(`pool-pool-${pool.id}`).click()
@@ -91,7 +95,9 @@ test('recover a deployed pool after reload, deposit, pause and departure', async
 
   await page.reload()
   await page.getByRole('button', { name: 'User account', exact: true }).click()
-  await page.getByRole('button', { name: 'Use ComFi base wallet' }).click()
+  await walletPassword(page, false)
+  await page.getByRole('button', { name: 'Unlock ComFi wallet' }).click()
+  await expect(page.locator('.account-base code').first()).toHaveText(wallet.toBase58())
   await page.getByTestId('start-pool').click()
   await page.getByRole('button', { name: 'Check deployment' }).click()
   await expect(page.getByRole('status')).toContainText('Pool creation verified')

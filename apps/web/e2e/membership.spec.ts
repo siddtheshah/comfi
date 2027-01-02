@@ -1,3 +1,4 @@
+import { walletPassword } from './wallet-password'
 import { expect, test, type Page, type TestInfo } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { Keypair, PublicKey, Transaction } from '@solana/web3.js'
@@ -215,8 +216,10 @@ async function exerciseMembership(page: Page, extension: string, testInfo: TestI
   if (extension === 'ComFi') {
     await page.getByRole('button', { name: /In-Browser Wallet/ }).click()
     expect(await readSecret()).toBeNull()
+    await walletPassword(page)
     await page.getByLabel('Private key').fill(JSON.stringify(Array.from(keypair.secretKey)))
     await page.getByRole('button', { name: 'Import Key' }).click()
+    await expect(page.locator('.wallet-pubkey-display')).toHaveText(keypair.publicKey.toBase58())
   } else {
     await page.getByRole('button', { name: extension === 'Phantom' ? 'Phantom' : '🎒 Backpack', exact: true }).click()
     await page.getByRole('button', { name: `Connect ${extension}`, exact: true }).click()

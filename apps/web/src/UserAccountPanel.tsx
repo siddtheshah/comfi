@@ -1,7 +1,8 @@
+import { WalletPassword, downloadWalletBackup } from './WalletPassword'
 import { CopyAddress, CopyAddressButton } from './CopyAddress'
 import { useEffect, useRef, useState } from 'react'
 import { Connection, PublicKey } from '@solana/web3.js'
-import { bindAppWallet, walletStorageLock } from './app-setup'
+import { walletStorageLock } from './app-setup'
 import { getPhantomProvider, phantomAddress, type PhantomWindow } from './phantom-wallet'
 import { getBackpackProvider, backpackAddress, type BackpackWindow } from './backpack-wallet'
 import { useWallet } from './wallet'
@@ -13,6 +14,7 @@ import {
 
 export function UserAccountPanel() {
   const wallet = useWallet()
+  const password = useRef<() => string>(null)
   const app = wallet.inBrowserWallet
   const baseAddress = wallet.walletMode === 'in-browser' && app.pending ? app.publicKey : wallet.publicKey
   const [target, setTarget] = useState<{ mode: ProfileSetup['walletMode']; address: string }>()
@@ -74,7 +76,9 @@ export function UserAccountPanel() {
         const existing = account && baseAddress ? { profile: account.address, linkedWallet: baseAddress } : undefined
         if (app.pending && (app.pending.genesis !== genesis || app.pending.linkedWallet !== existing?.linkedWallet ||
           (existing && app.pending.profile !== existing.profile))) throw new Error('Resume setup with the original wallet, profile and localnet.')
-        address = app.publicKey ?? await app.begin(genesis, existing)
+        address = app.publicKey ?? (app.status === 'empty'
+          ? await app.begin(password.current!(), genesis, existing)
+          : await app.unlock(password.current!()))
         if (!alive.current) throw new Error('Wallet changed during setup.')
         if (!account) {
           if (app.publicKey && wallet.walletMode === mode && !app.pending) await wallet.connect()
@@ -141,7 +145,7 @@ export function UserAccountPanel() {
       const appTarget = action === 'link' ? target?.mode === 'in-browser' : wallet.walletMode === 'in-browser'
       if (appTarget && app.pending && !backedUp) throw new Error('Back up the wallet key before continuing.')
       const encrypted = !record || legacy ? await sealCredential(credential, suppliedPasscode, storageKey) : undefined
-      await navigator.locks.request(walletStorageLock, () => {
+      await navigator.locks.request(walletStorageLock, async () => {
         if (!alive.current) throw new Error('Wallet or network changed. Retry with the selected base wallet.')
         if (localStorage.getItem(storageKey) !== raw) throw new Error('The saved credential changed in another tab. Reopen User account.')
         // Save before signing so uncertain submissions can be retried at the same address.
@@ -150,7 +154,7 @@ export function UserAccountPanel() {
           setSaved(true)
         }
         if (appTarget && app.pending) {
-          bindAppWallet(localStorage, app.publicKey!, genesis, intended, action === 'link' ? baseAddress : undefined)
+          await app.bind(app.publicKey!, genesis, intended, action === 'link' ? baseAddress : undefined)
         }
       })
       if (!alive.current) return
@@ -247,15 +251,19 @@ export function UserAccountPanel() {
     finally { operation.current = false; if (alive.current) setBusy(false) }
   }
 
+  useEffect(() => {
+    if (target?.mode === 'in-browser' && target.address !== app.publicKey) {
+      setTarget(undefined)
+      setBackedUp(false)
+      setPasscode('')
+      setError('Wallet locked or changed. Unlock it again.')
+    }
+  }, [target, app.publicKey])
+
   const needsBackup = app.pending && (wallet.walletMode === 'in-browser' || target?.mode === 'in-browser')
-  const downloadWallet = () => {
-    const link = document.createElement('a')
-    link.href = URL.createObjectURL(new Blob([app.exportSecretJson()], { type: 'application/json' }))
-    link.download = 'comfi-localnet-wallet.json'
-    link.click()
-    URL.revokeObjectURL(link.href)
-    setBackedUp(true)
-  }
+  const walletAccess = !app.publicKey && !app.loadError &&
+    <WalletPassword read={password} unlock={app.status === 'locked'} />
+  const walletAction = app.status === 'empty' ? 'Create ComFi wallet' : app.status === 'legacy' ? 'Encrypt ComFi wallet' : 'Unlock ComFi wallet'
 
   return <section className="page user-account-page" aria-labelledby="user-account-title">
     <p className="eyebrow">Your ComFi identity</p>
@@ -267,19 +275,22 @@ export function UserAccountPanel() {
         <p className="account-base">Base wallet: {baseAddress ? <CopyAddress address={baseAddress} label="base wallet address" /> : 'Disconnected'}</p>
         {wallet.network === 'localnet' && (!baseAddress || wallet.walletMode === 'mock') && <>
           <p className="form-note">Connect Phantom or Backpack in the wallet manager, or start a ComFi wallet with a new profile here.</p>
-          <button className="primary" disabled={busy || Boolean(app.loadError)} onClick={() => void choose('in-browser')}>{app.publicKey ? 'Use ComFi base wallet' : 'Create ComFi wallet'}</button>
+          {walletAccess}
+          <button className="primary" disabled={busy || Boolean(app.loadError)} onClick={() => void choose('in-browser')}>{app.publicKey ? 'Use ComFi base wallet' : walletAction}</button>
         </>}
         {!target && app.pending?.linkedWallet && <p className="account-base">Resume with the original base wallet <code>{app.pending.linkedWallet}</code>. Load its profile and select the ComFi wallet.</p>}
         {account && !target && <div className="account-actions">
-          {wallet.walletMode !== 'in-browser' && <button disabled={busy} className="ghost" onClick={() => void choose('in-browser')}>{app.pending ? 'Resume ComFi wallet' : app.publicKey ? 'Link ComFi wallet' : 'Create ComFi wallet'}</button>}
+          {wallet.walletMode !== 'in-browser' && walletAccess}
+          {wallet.walletMode !== 'in-browser' && <button disabled={busy || Boolean(app.loadError)} className="ghost" onClick={() => void choose('in-browser')}>{app.pending ? 'Resume ComFi wallet' : app.publicKey ? 'Link ComFi wallet' : walletAction}</button>}
           {wallet.walletMode !== 'phantom' && <button disabled={busy} className="ghost" onClick={() => void choose('phantom')}>Link Phantom</button>}
           {wallet.walletMode !== 'backpack' && <button disabled={busy} className="ghost" onClick={() => void choose('backpack')}>Link Backpack</button>}
         </div>}
         {target && <p className="account-base">New wallet <code>{target.address}</code></p>}
         {needsBackup && backedUp && <p className="form-note">Keep your key offline. Download the encrypted profile backup separately once it is available.</p>}
         {needsBackup && !backedUp && <>
-          <p className="form-note">Save the wallet key before funding. Anyone with this file or access to this browser’s local storage can control the wallet. Keep the file offline and separate from your encrypted profile backup.</p>
-          <button type="button" className="ghost" onClick={downloadWallet}>Download wallet key</button>
+          <p className="form-note">Save your encrypted wallet backup before funding. Keep it offline and separate from your password and profile backup.</p>
+          <button type="button" className="ghost" onClick={() => void downloadWalletBackup(app.backup).then(
+            () => setBackedUp(true), error => setError(error.message))}>Download wallet key</button>
         </>}
         {baseAddress && wallet.walletMode !== 'mock' && !(wallet.walletMode === 'in-browser' && app.pending?.linkedWallet) && <form onSubmit={event => { event.preventDefault(); void run(target ? 'link' : account ? 'update' : canRecover ? 'recover' : 'create') }}>
           {account && !target && <label>Profile label
