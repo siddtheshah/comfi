@@ -40,7 +40,7 @@ pub struct CreatePoolArgs {
     pub spender_limit_execution_mode: ExecutionMode,
     pub withdrawal_execution_mode: ExecutionMode,
     pub config_modification_execution_mode: ExecutionMode,
-    pub closure_timing: Option<crate::ClosureTiming>,
+    pub closure_timing: Option<crate::ClosureSettings>,
 }
 
 pub fn validate_create_pool(paused_new_pools: bool, args: &CreatePoolArgs) -> Result<()> {
@@ -58,8 +58,7 @@ pub fn validate_create_pool(paused_new_pools: bool, args: &CreatePoolArgs) -> Re
         (0..=crate::pool::MAX_TIMELOCK_SECONDS).contains(&args.timelock_seconds),
         ComfiError::InvalidTimelock
     );
-    args.closure_timing.unwrap_or_default().deadline(0)?;
-    crate::pool::validate_cycle_duration(args.cycle_duration_seconds)?;
+    args.closure_timing.unwrap_or_default().resolve(args.cycle_duration_seconds)?;
     crate::pool::validate_proposal_deadlines(
         args.spender_limit_deadline_cycles,
         args.withdrawal_deadline_cycles,
@@ -250,7 +249,8 @@ pub mod deployer_handlers {
     pub fn create_pool(ctx: Context<CreatePool>, args: CreatePoolArgs) -> Result<()> {
         validate_create_pool(ctx.accounts.global.paused_new_pools, &args)?;
 
-        let timing = args.closure_timing.unwrap_or_default();
+        let settings = args.closure_timing.unwrap_or_default();
+        let timing = settings.resolve(args.cycle_duration_seconds)?;
         timing.deadline(Clock::get()?.unix_timestamp)?;
         let is_funded = args.initial_deposit >= args.member_obligation_amount;
         let initial_conferred = if is_funded { args.member_obligation_amount } else { 0 };
@@ -325,7 +325,7 @@ pub mod deployer_handlers {
         pool.pending_config_modification_execution_mode = args.config_modification_execution_mode;
         pool.is_closing = false;
         pool.total_non_conferred_capital = initial_surplus;
-        pool.close_deadline_cycles = args.withdrawal_deadline_cycles;
+        pool.close_deadline_cycles = settings.cycles;
         pool.close_execution_mode = ExecutionMode::OnDeadline;
         pool.total_escrowed_surplus = 0;
         pool.eviction_deadline_cycles = args.withdrawal_deadline_cycles;

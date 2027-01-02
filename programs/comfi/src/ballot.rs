@@ -10,21 +10,56 @@ pub struct ClosureTiming {
     pub notice: i64,
 }
 
-impl Default for ClosureTiming {
+/// Creation input. Pool keeps the cycle count and a seconds projection for readers.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
+pub struct ClosureSettings {
+    pub cycles: u64,
+    pub notice: i64,
+}
+
+impl Default for ClosureSettings {
     fn default() -> Self {
         Self {
-            duration: 86_400,
+            cycles: 3,
             notice: 86_400,
         }
+    }
+}
+
+impl ClosureSettings {
+    fn validate_cycles(self) -> Result<()> {
+        require!(
+            (1..=crate::pool::MAX_DEADLINE_CYCLES).contains(&self.cycles),
+            ComfiError::InvalidClosureTiming
+        );
+        Ok(())
+    }
+
+    pub(crate) fn resolve(self, cycle_seconds: i64) -> Result<ClosureTiming> {
+        self.validate_cycles()?;
+        crate::pool::validate_cycle_duration(cycle_seconds)?;
+        let timing = ClosureTiming {
+            duration: cycle_seconds
+                .checked_mul(self.cycles as i64)
+                .ok_or(ComfiError::MathOverflow)?,
+            notice: self.notice,
+        };
+        timing.deadline(0)?;
+        Ok(timing)
+    }
+
+    /// ADR 0013. Only the current funded cycle and fully prepaid cycles count.
+    pub fn funded_objection_weight(self, obligation: u64, surplus: u64) -> Result<u64> {
+        self.validate_cycles()?;
+        require!(obligation > 0, ComfiError::InvalidAmount);
+        Ok(1 + (surplus / obligation).min(self.cycles - 1))
     }
 }
 
 impl ClosureTiming {
     pub(crate) fn deadline(self, now: i64) -> Result<i64> {
         require!(
-            now >= 0
-                && (3_600..=604_800).contains(&self.duration)
-                && (0..=2_592_000).contains(&self.notice),
+            now >= 0 && self.duration > 0 && (0..=2_592_000).contains(&self.notice),
             ComfiError::InvalidClosureTiming
         );
         let deadline = now
@@ -35,6 +70,11 @@ impl ClosureTiming {
             .ok_or(ComfiError::MathOverflow)?;
         Ok(deadline)
     }
+}
+
+/// ADR 0013 requires at least one objection, even for an empty electorate.
+pub fn objections_required(total_weight: u64) -> u64 {
+    total_weight.div_ceil(10).max(1)
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Default)]
@@ -444,7 +484,12 @@ fn open_at(
         pool.vote_threshold <= 10_000,
         ComfiError::InvalidVoteThreshold
     );
-    let deadline = pool.closure_timing.deadline(now)?;
+    let deadline = ClosureSettings {
+        cycles: pool.close_deadline_cycles,
+        notice: pool.closure_timing.notice,
+    }
+    .resolve(pool.cycle_duration_seconds)?
+    .deadline(now)?;
     let ballot = ClosureBallot {
         schema: 1,
         bump,
@@ -528,31 +573,63 @@ mod tests {
     }
 
     #[test]
+    fn closure_objections_count_only_cycles_covered_in_the_window() -> Result<()> {
+        let settings = ClosureSettings::default();
+        assert_eq!(settings.funded_objection_weight(10, 9)?, 1);
+        assert_eq!(settings.funded_objection_weight(10, 10)?, 2);
+        assert_eq!(settings.funded_objection_weight(1, u64::MAX)?, 3);
+        assert_eq!(
+            settings.funded_objection_weight(0, 1).unwrap_err(),
+            ComfiError::InvalidAmount.into()
+        );
+        assert_eq!(
+            [0, 1, 10, 11, 30, 31].map(objections_required),
+            [1, 1, 1, 2, 3, 4]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closure_deadline_uses_committed_cycle_length_once() -> Result<()> {
+        let (mut pool, mut c, opener) = fixture(1, 1);
+        pool.cycle_duration_seconds = 60;
+        let ballot = open_at(&mut pool, &mut c, None, opener, 1, 2, 30)?;
+        pool.has_pending_config = true;
+        pool.pending_cycle_duration_seconds = 120;
+        pool.apply_pending_config();
+        assert_eq!(pool.closure_timing.duration, 360);
+        assert_eq!(ballot.deadline, 210);
+        Ok(())
+    }
+
+    #[test]
     fn timing_bounds_and_both_derived_clocks_are_checked() -> Result<()> {
-        assert_eq!(ClosureTiming::default().deadline(10)?, 86_410);
-        for (duration, notice) in [(3600, 0), (604800, 2592000)] {
-            let timing = ClosureTiming { duration, notice };
-            let start = i64::MAX - duration - notice.max(14400);
-            assert_eq!(timing.deadline(start)?, start + duration);
+        assert_eq!(
+            ClosureSettings::default().resolve(86_400)?.deadline(10)?,
+            259_210
+        );
+        for (cycles, notice) in [(1, 0), (366, 2592000)] {
+            let timing = ClosureSettings { cycles, notice }.resolve(366 * 86_400)?;
+            let start = i64::MAX - timing.duration - notice.max(14400);
+            assert_eq!(timing.deadline(start)?, start + timing.duration);
             assert_eq!(
                 timing.deadline(start + 1).unwrap_err(),
                 ComfiError::MathOverflow.into()
             );
         }
-        for (duration, notice, now) in [
-            (3599, 0, 1),
-            (604801, 0, 1),
-            (3600, -1, 1),
-            (3600, 2592001, 1),
-            (3600, 0, -1),
-        ] {
+        for (cycles, notice) in [(0, 0), (367, 0), (1, -1), (1, 2592001)] {
             assert_eq!(
-                ClosureTiming { duration, notice }
-                    .deadline(now)
-                    .unwrap_err(),
+                ClosureSettings { cycles, notice }.resolve(1).err().unwrap(),
                 ComfiError::InvalidClosureTiming.into()
             );
         }
+        assert_eq!(
+            ClosureSettings::default()
+                .resolve(1)?
+                .deadline(-1)
+                .unwrap_err(),
+            ComfiError::InvalidClosureTiming.into()
+        );
         Ok(())
     }
 
@@ -628,7 +705,9 @@ mod tests {
         let wallet = Pubkey::new_unique();
         ballot.cast(&mut receipt, wallet, 3, true, 1, true, &mut pool)?;
         assert_eq!(
-            ballot.cast(&mut receipt, wallet, 3, true, 2, true, &mut pool).unwrap_err(),
+            ballot
+                .cast(&mut receipt, wallet, 3, true, 2, true, &mut pool)
+                .unwrap_err(),
             ComfiError::DuplicateClosureVote.into()
         );
         ballot.finalize(ballot.deadline + 1)?;

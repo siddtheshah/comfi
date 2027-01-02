@@ -30,6 +30,7 @@ Architecture Decision Records (ADRs) capture important architectural decisions a
 | [0010](0010-pool-rebate-eligibility.md) | Pool Rebate Eligibility | Accepted | 2026-12-23 |
 | [0011](0011-rollover-liveness.md) | Rollover Liveness and Conditional Proposals | Proposed | 2026-12-29 |
 | [0012](0012-wallet-onboarding.md) | Wallet Onboarding and Retirement of Sponsored Enrollment | [Implemented on localnet](0012-verification.md) | 2027-01-01 |
+| [0013](0013-closure-objections.md) | Closure nominations and cycle-weighted objections | Proposed | 2027-01-02 |
 
 ## ADR Template
 

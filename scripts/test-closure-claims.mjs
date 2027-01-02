@@ -121,7 +121,7 @@ async function create(initial = 10) {
     ...settings, memberCap: 3, minimumDeposit: units(1), initialDeposit: units(initial),
     enrollmentFee: units(1), votingPeriodSeconds: new BN(60), timelockSeconds: new BN(0),
     creatorAliasHash: zeros, creatorEncryptionPublicKey: zeros, testingEnabled: true,
-    closureTiming: { duration: new BN(3600), notice: new BN(0) },
+    closureTiming: { cycles: new BN(1), notice: new BN(0) },
   }).accounts({
     global, pool: f.pool, vault: f.vault, usdcMint: mint, creator: creator.publicKey,
     creatorMember: f.member(creator), creatorUsdc: ata(creator), treasuryUsdc,
@@ -149,7 +149,7 @@ async function retime(f, { expired = false, notice = 0, active = false, owed = f
     }],
     [f.ballot, 'closureBallot', b => {
       b.deadline = win
-      b.openedAt = win.subn(3600)
+      b.openedAt = win.subn(86400)
       b.noticeSeconds = new BN(notice)
     }],
   ]
@@ -530,7 +530,7 @@ async function verifyAutomaticNotice(f) {
     assert(Number.isSafeInteger(now))
     await saveGenesis(program, [...external, vault], [[ballot, 'closureBallot', b => {
       b.deadline = new BN(now - 300)
-      b.openedAt = b.deadline.subn(3600)
+      b.openedAt = b.deadline.subn(86400)
     }]], 6)
   } else {
     await f.finalize()

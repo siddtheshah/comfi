@@ -1184,6 +1184,8 @@ impl Pool {
             self.rebate_cap = self.pending_rebate_cap;
             self.vote_threshold = self.pending_vote_threshold;
             self.cycle_duration_seconds = self.pending_cycle_duration_seconds.min(MAX_CYCLE_SECONDS);
+            // Both factors are bounded at creation and configuration validation.
+            self.closure_timing.duration = self.cycle_duration_seconds * self.close_deadline_cycles as i64;
             self.member_obligation_amount = self.pending_member_obligation_amount;
             self.spender_limit_deadline_cycles = self.pending_spender_limit_deadline_cycles;
             self.withdrawal_deadline_cycles = self.pending_withdrawal_deadline_cycles;
@@ -3813,7 +3815,7 @@ pub(crate) mod tests {
             pending_config_modification_execution_mode: ExecutionMode::OnDeadline,
             is_closing: false,
             total_non_conferred_capital: 0,
-            close_deadline_cycles: 1,
+            close_deadline_cycles: crate::ClosureSettings::default().cycles,
             close_execution_mode: ExecutionMode::OnDeadline,
             total_settled_capital: 0,
             funded_member_count: 1,
@@ -3855,7 +3857,7 @@ pub(crate) mod tests {
             pending_approvals: 0,
             electorate: crate::ClosureRoster { version: 1, ..Default::default() },
             ballot: Default::default(),
-            closure_timing: Default::default(),
+            closure_timing: crate::ClosureSettings::default().resolve(1000).unwrap(),
         }
     }
 

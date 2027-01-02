@@ -61,7 +61,7 @@ async function scenario(name) {
     memberCap: 3, minimumDeposit: units(1), memberObligationAmount: obligation, initialDeposit: obligation,
     enrollmentFee: units(1), voteThreshold: 5001, votingPeriodSeconds: new BN(60), timelockSeconds: new BN(0),
     cycleDurationSeconds: new BN(86400), creatorAliasHash: zeros, creatorEncryptionPublicKey: zeros,
-    closureTiming: { duration: new BN(3600), notice: new BN(0) }, testingEnabled: true,
+    closureTiming: { cycles: new BN(1), notice: new BN(0) }, testingEnabled: true,
     spenderLimitDeadlineCycles: new BN(1), withdrawalDeadlineCycles: new BN(1), configModificationDeadlineCycles: new BN(1),
     spenderLimitExecutionMode: { onDeadline: {} }, withdrawalExecutionMode: { onDeadline: {} },
     configModificationExecutionMode: { onDeadline: {} },
@@ -131,7 +131,7 @@ async function scenario(name) {
       const w = new BN(await rpc.getBlockTime(await rpc.getSlot()))
       await saveGenesis(program, [wallet, treasuryUsdc, mint, vault, destination], [
         [pool, 'pool', p => { p.ballot.winningDeadline = w; p.cycleStartedAt = w.sub(p.cycleDurationSeconds); p.autoCloseCyclesThreshold = new BN(1) }],
-        [ballot, 'closureBallot', b => { b.deadline = w; b.openedAt = w.subn(3600) }],
+        [ballot, 'closureBallot', b => { b.deadline = w; b.openedAt = w.subn(86400) }],
       ])
       await writeFile(terminalFile, JSON.stringify({ pool, vault, member, approvals, delayed }))
       return
