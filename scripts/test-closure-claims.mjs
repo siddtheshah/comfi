@@ -97,9 +97,10 @@ function fixture(pool) {
     const result = await runRollover(program, pool, await state(), admin, { chunkSize })
     assert(result.published, result.errors.join('\n'))
   }
-  const elect = async (voters = [creator]) => {
-    await rolloverOperator(program, pool, creator).ballotAction('open')
-    for (const w of voters) await rolloverOperator(program, pool, w).ballotAction('approve')
+  const elect = async (nominator = creator) => {
+    await rolloverOperator(program, pool, nominator).ballotAction('open')
+    const opened = await program.account.closureBallot.fetch(ballot)
+    assert(opened.nominator.equals(nominator.publicKey) && opened.yes.isZero() && opened.no.isZero())
     assert((await state()).ballot.winningDeadline.gtn(0))
   }
   const reconcile = () => reconcileClosureJournal(rpc, program.programId, pool, vault, tx => provider.sendAndConfirm(tx))
@@ -290,7 +291,7 @@ async function verifyActive(f, { publish, paymentFirst, notice = 0 }) {
   await assert.rejects(pay(1, ata(peer)), /RecipientMismatch/)
   await reserves(unpaid, earned)
   if (notice) await assert.rejects(f.claim(), /ClosureNoticePending/)
-  else {
+  else if (!paymentFirst) {
     await f.claim()
     assert.equal(await balance(ata(creator)) - before, expected)
     assert.equal(await balance(vault), BigInt(unpaid) * 1_000_000n + BigInt(earned))
@@ -307,6 +308,11 @@ async function verifyActive(f, { publish, paymentFirst, notice = 0 }) {
     assert.equal(await balance(treasuryUsdc) - beforeRebate, BigInt(earned))
     await reserves(0)
   } else assert.equal(await rpc.getAccountInfo(rebate), null)
+  if (paymentFirst) {
+    assert.equal(await balance(vault), expected)
+    await f.claim()
+    assert.equal(await balance(ata(creator)) - before, expected)
+  }
   const final = await f.state()
   assert.equal(final.closingVaultBasis.toString(), String(expected))
   assert(final.cumulativeBenefitPerMember.eq(closed.cumulativeBenefitPerMember))
@@ -369,6 +375,7 @@ async function admitRoster(f) {
 async function seedRoster(f, eviction) {
   const { pool, vault, member } = f
   await admitRoster(f)
+  await assert.rejects(rolloverOperator(program, pool, small).ballotAction('open'), /NoUnrealizedBenefit/)
   await f.deposit()
   await f.deposit(peer)
   await f.roll()
@@ -405,7 +412,18 @@ async function seedRoster(f, eviction) {
     assert(target.status.evicted && target.claimableSurplusEscrow.eq(units(2)))
     assert(s.totalEscrowedSurplus.eq(units(2)))
   } else assert((await publishedMember(f, peer)).status.exited)
-  await f.elect(evict ? [creator, peer] : [creator])
+  const nominate = (signer, owner) => program.methods.openClosureBallot(new BN(1)).accounts({
+    pool, control: f.control, ballot: f.ballot, previous: null, signer: signer.publicKey, voter: member(owner),
+  }).signers([signer]).rpc()
+  await assert.rejects(nominate(peer, creator), /ConstraintSeeds|Unauthorized/)
+  const inactive = eviction ? small : peer
+  await f.elect(inactive)
+  // Serialize a competing transaction built for the same sequence, then a fresh open.
+  await assert.rejects(nominate(creator, creator), /already in use/)
+  assert((await program.account.closureBallot.fetch(f.ballot)).nominator.equals(inactive.publicKey))
+  await assert.rejects(rolloverOperator(program, pool, inactive).ballotAction('reject'), /Unauthorized/)
+  await assert.rejects(rolloverOperator(program, pool, creator).ballotAction('open'), /ClosureBallotLive/)
+  assert((await f.state()).ballot.sequence.eqn(1))
 }
 
 async function seedCases() {
@@ -568,6 +586,8 @@ async function verifyAutomaticNotice(f) {
 async function verifyRoster(f, eviction, reverse) {
   const { pool, member, vault } = f
   await f.finalize()
+  const decided = await program.account.closureBallot.fetch(f.ballot)
+  assert(decided.result.won && decided.yes.isZero() && decided.no.isZero())
   const head = eviction ? peer : small
   if (!reverse) {
     await f.reconcile()
