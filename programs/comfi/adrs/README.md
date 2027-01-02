@@ -31,6 +31,7 @@ Architecture Decision Records (ADRs) capture important architectural decisions a
 | [0011](0011-rollover-liveness.md) | Rollover Liveness and Conditional Proposals | Proposed | 2026-12-29 |
 | [0012](0012-wallet-onboarding.md) | Wallet Onboarding and Retirement of Sponsored Enrollment | [Implemented on localnet](0012-verification.md) | 2027-01-01 |
 | [0013](0013-closure-objections.md) | Closure nominations and cycle-weighted objections | Proposed | 2027-01-02 |
+| [0014](0014-proposal-voting.md) | Count proposal votes one funded cycle at a time | Proposed | 2027-01-02 |
 
 ## ADR Template
 
